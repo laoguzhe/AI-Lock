@@ -501,7 +501,8 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
                                  isCommandKey: isCommandKey,
                                  commandDown: event.modifierFlags.contains(.command),
                                  otherKey: isKeyDown || !isCommandKey || !event.modifierFlags.intersection(otherFlags).isEmpty,
-                                 timestamp: event.timestamp)
+                                 timestamp: event.timestamp,
+                                 detectDoubleTap: false)
                 return event
             }
         }
@@ -572,7 +573,8 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
     static var globalShortcutsActive: Bool { commandEventTap != nil }
 
     private static func handleInputEvent(isKeyDown: Bool, keyCode: Int64, modifiers: Int, isRepeat: Bool,
-                                         isCommandKey: Bool, commandDown: Bool, otherKey: Bool, timestamp: TimeInterval) {
+                                         isCommandKey: Bool, commandDown: Bool, otherKey: Bool, timestamp: TimeInterval,
+                                         detectDoubleTap: Bool = true) {
         if isKeyDown, keyCode == Int64(kVK_Escape) {
             DisplayPrivacyManager.shared.cancelBlackoutTest()
             return
@@ -585,6 +587,7 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
             commandDetector.reset()
             return
         }
+        guard detectDoubleTap else { return }
         if isCommandKey, !isKeyDown, CommandLine.arguments.contains("--diagnose-hotkeys") {
             log("Command 手势：\(commandDown ? "按下" : "松开")，附加修饰键=\(otherKey)，事件时间=\(timestamp)")
         }
@@ -604,10 +607,17 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
         let commandDown = event.flags.contains(.maskCommand)
         let timestamp = Double(event.timestamp) / 1_000_000_000
         DispatchQueue.main.async {
-            // While AI Lock is active, the local monitor has already seen this event.
-            guard !NSApp.isActive else { return }
-            handleInputEvent(isKeyDown: isKeyDown, keyCode: keyCode, modifiers: modifiers, isRepeat: isRepeat,
-                             isCommandKey: isCommandKey, commandDown: commandDown, otherKey: otherKey, timestamp: timestamp)
+            if NSApp.isActive {
+                // Keep double-tap timing on CGEvent timestamps even after the launcher activates AI Lock.
+                guard !hasCustomQuickActionShortcut else {
+                    commandDetector.reset()
+                    return
+                }
+                handleCommandDoubleTap(commandDown: commandDown, otherKey: otherKey, timestamp: timestamp)
+            } else {
+                handleInputEvent(isKeyDown: isKeyDown, keyCode: keyCode, modifiers: modifiers, isRepeat: isRepeat,
+                                 isCommandKey: isCommandKey, commandDown: commandDown, otherKey: otherKey, timestamp: timestamp)
+            }
         }
     }
 
