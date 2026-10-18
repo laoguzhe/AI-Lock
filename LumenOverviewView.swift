@@ -211,8 +211,7 @@ struct LumenOverviewView: View {
         snapshot.diskTotal > 0 ? Double(snapshot.diskUsed) / Double(snapshot.diskTotal) : 0
     }
     private var memoryAlert: Bool {
-        snapshot.memoryPressure == "偏高" || snapshot.memoryPressure == "严重"
-            || memoryFraction * 100 >= alerts.threshold(for: .memory)
+        snapshot.memoryTotal > 0 && memoryFraction * 100 >= alerts.threshold(for: .memory)
     }
     private var diskLow: Bool {
         let free = snapshot.diskTotal > snapshot.diskUsed ? snapshot.diskTotal - snapshot.diskUsed : 0

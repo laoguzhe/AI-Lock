@@ -224,7 +224,14 @@ expect(alerts.evaluate(value) == Set([.cpu, .memory, .disk, .network]), "all res
 value = .empty
 expect(alerts.evaluate(value).isEmpty, "recovered alerts clear immediately")
 value.memoryPressure = "偏高"
-expect(alerts.evaluate(value) == [.memory], "memory pressure alone triggers the memory indicator")
+expect(alerts.evaluate(value).isEmpty, "macOS memory pressure alone does not trigger the memory alert")
+value.memoryTotal = 100
+value.memoryUsed = 84
+defaults.set(95, forKey: "alert.memory")
+expect(!alerts.evaluate(value).contains(.memory), "memory alert follows the configured threshold even when macOS reports elevated pressure")
+value.memoryUsed = 95
+expect(alerts.evaluate(value).contains(.memory), "memory alert triggers once usage reaches the configured threshold")
+defaults.removeObject(forKey: "alert.memory")
 value = .empty
 value = .empty
 value.swapUsed = 4_000_000_000

@@ -959,7 +959,7 @@ struct DashboardOverviewView: View {
 
             HStack(spacing: 10) {
                 metric("CPU", symbol: "cpu", value: String(format: "%.0f%%", snapshot.cpuUsage * 100), isAlert: snapshot.cpuUsage * 100 >= alerts.threshold(for: .cpu))
-                metric("内存", symbol: "memorychip", value: percent(snapshot.memoryUsed, snapshot.memoryTotal), isAlert: snapshot.memoryPressure == "偏高" || snapshot.memoryPressure == "严重" || (snapshot.memoryTotal > 0 && Double(snapshot.memoryUsed) / Double(snapshot.memoryTotal) * 100 >= alerts.threshold(for: .memory)))
+                metric("内存", symbol: "memorychip", value: percent(snapshot.memoryUsed, snapshot.memoryTotal), isAlert: snapshot.memoryTotal > 0 && Double(snapshot.memoryUsed) / Double(snapshot.memoryTotal) * 100 >= alerts.threshold(for: .memory))
                 metric("硬盘", symbol: "internaldrive", value: percent(snapshot.diskUsed, snapshot.diskTotal), isAlert: diskIsLow)
             }
 

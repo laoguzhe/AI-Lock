@@ -25,8 +25,7 @@ final class ResourceAlerts {
         var active = Set<Metric>()
         if snapshot.cpuUsage * 100 >= value("alert.cpu", fallback: 90) { active.insert(.cpu) }
         let memoryUsage = snapshot.memoryTotal > 0 ? Double(snapshot.memoryUsed) / Double(snapshot.memoryTotal) * 100 : 0
-        if snapshot.memoryPressure == "偏高" || snapshot.memoryPressure == "严重" ||
-            (snapshot.memoryTotal > 0 && memoryUsage >= value("alert.memory", fallback: 80)) { active.insert(.memory) }
+        if snapshot.memoryTotal > 0 && memoryUsage >= value("alert.memory", fallback: 80) { active.insert(.memory) }
         let freeDisk = snapshot.diskTotal > snapshot.diskUsed ? snapshot.diskTotal - snapshot.diskUsed : 0
         let freeDiskPercent = snapshot.diskTotal > 0 ? Double(freeDisk) / Double(snapshot.diskTotal) * 100 : 100
         if snapshot.diskTotal > 0 && freeDiskPercent <= diskFreePercentThreshold { active.insert(.disk) }
