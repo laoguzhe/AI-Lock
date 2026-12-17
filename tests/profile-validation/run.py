@@ -33,7 +33,7 @@ def check(name, host, extension, mode='filter', embedded=False, succeeds=False):
             (root / (label + '.plist')).write_bytes(plistlib.dumps(value))
         app = root / 'Fixture.app'
         if embedded:
-            (app / 'Contents/Library/SystemExtensions/FilterPrototype.systemextension').mkdir(parents=True)
+            (app / 'Contents/Library/SystemExtensions/com.laogu.ailock.filterprototype.systemextension').mkdir(parents=True)
         result = subprocess.run([sys.executable, '-c', preflight, str(root), mode, str(app)], capture_output=True, text=True)
         assert (result.returncode == 0) == succeeds, name + ': ' + result.stderr
         if succeeds:

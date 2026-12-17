@@ -7,10 +7,10 @@ APP="${1:-build/AILock.app}"
 MODE="${2:-filter}"
 if [[ "$MODE" == 'filter' ]]; then
     : "${AILOCK_FILTER_PROFILE:?Set AILOCK_FILTER_PROFILE to the approved filter provisioning profile}"
-    EXTENSION_PROFILE="$AILOCK_FILTER_PROFILE"; TARGET=FilterPrototype
+    EXTENSION_PROFILE="$AILOCK_FILTER_PROFILE"; TARGET=FilterPrototype; IDENTIFIER=com.laogu.ailock.filterprototype
 elif [[ "$MODE" == 'audit' ]]; then
     : "${AILOCK_AUDIT_PROFILE:?Set AILOCK_AUDIT_PROFILE to the approved audit provisioning profile}"
-    EXTENSION_PROFILE="$AILOCK_AUDIT_PROFILE"; TARGET=AuditPrototype
+    EXTENSION_PROFILE="$AILOCK_AUDIT_PROFILE"; TARGET=AuditPrototype; IDENTIFIER=com.laogu.ailock.auditprototype
 else
     echo 'Unknown extension mode' >&2; exit 1
 fi
@@ -34,13 +34,13 @@ for name, identifier in [('host','com.laogu.ailock'),('filter','com.laogu.ailock
     if not team or team not in profile.get('TeamIdentifier', []): raise SystemExit(name+': invalid team')
     app_id = ent.get('com.apple.application-identifier', ent.get('application-identifier'))
     if app_id != team+'.'+identifier: raise SystemExit(name+': profile must match the exact bundle identifier')
-    if (mode == 'filter' or (name == 'host' and pathlib.Path(sys.argv[3]+'/Contents/Library/SystemExtensions/FilterPrototype.systemextension').exists())) and 'content-filter-provider-systemextension' not in ent.get('com.apple.developer.networking.networkextension', []):
+    if (mode == 'filter' or (name == 'host' and pathlib.Path(sys.argv[3]+'/Contents/Library/SystemExtensions/com.laogu.ailock.filterprototype.systemextension').exists())) and 'content-filter-provider-systemextension' not in ent.get('com.apple.developer.networking.networkextension', []):
         raise SystemExit(name+': profile lacks content filter capability')
     if name == 'host' and ent.get('com.apple.developer.system-extension.install') is not True:
         raise SystemExit('host: profile lacks system extension installation capability')
     if name == 'filter' and mode == 'audit' and ent.get('com.apple.developer.endpoint-security.client') is not True:
         raise SystemExit('audit: profile lacks approved Endpoint Security capability')
-    if mode == 'filter' or (name == 'host' and pathlib.Path(sys.argv[3]+'/Contents/Library/SystemExtensions/FilterPrototype.systemextension').exists()):
+    if mode == 'filter' or (name == 'host' and pathlib.Path(sys.argv[3]+'/Contents/Library/SystemExtensions/com.laogu.ailock.filterprototype.systemextension').exists()):
         group = team+'.com.laogu.ailock.filterprototype'
         if group not in ent.get('com.apple.security.application-groups', []):
             raise SystemExit(name+': profile lacks filter IPC application group '+group)
@@ -80,7 +80,8 @@ for name in ['host','filter']:
 PY
 mkdir -p "$APP/Contents/Library/SystemExtensions"
 # Copy only after validation succeeds; final signing failure remains an explicit build failure.
-/usr/bin/ditto "$EXTENSION" "$APP/Contents/Library/SystemExtensions/$TARGET.systemextension"
+# sysextd only activates an embedded extension whose bundle name equals its bundle identifier.
+/usr/bin/ditto "$EXTENSION" "$APP/Contents/Library/SystemExtensions/$IDENTIFIER.systemextension"
 cp "$AILOCK_HOST_PROFILE" "$APP/Contents/embedded.provisionprofile"
 codesign --force --options runtime --timestamp --entitlements "$PACKAGE_DIR/host.entitlements" --sign "$SIGN_ID" "$APP"
 codesign --verify --deep --strict "$APP"

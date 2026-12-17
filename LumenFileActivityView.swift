@@ -137,6 +137,10 @@ struct LumenFileActivityView: View {
                 activityPanel
                 scopeSummary
                 if !audit.active { inactiveNotice }
+                if extensions.status != "尚未查询系统扩展" {
+                    NoticeBar(level: extensions.status.contains("失败") || extensions.status.contains("请先") ? .caution : .info,
+                              text: extensions.status, symbol: "puzzlepiece.extension")
+                }
                 if !audit.gaps.isEmpty { gapsNotice }
                 if audit.filtered > 0 {
                     NoticeBar(level: .info, text: L10n.format("全机审计只保留敏感路径访问和 AI 进程树的文件活动；扩展已过滤 %{0} 条其他事件，这不是丢失。",
@@ -670,7 +674,6 @@ struct LumenFileActivityView: View {
                 Text(L10n.text(audit.historyStatus))
                 if !audit.active {
                     Text(L10n.text("全机采集需要包含审计扩展的签名构建：在「更多操作」中安装审计扩展，于系统设置批准，并为 AI Lock 审计扩展开启完全磁盘访问后开始。下方历史记录不代表当前正在监测。"))
-                    Text(L10n.text(extensions.status))
                 }
                 Text(L10n.text("记录打开、创建、写入、关闭、修改后关闭、删除与移动事件；不能证明逐次 read/write、正文内容或数据外传。全机模式只保留敏感路径访问和 AI 进程树活动，跳过系统目录和重复事件。敏感标签按路径规则匹配，需人工核实。历史仅存本机路径和事件元数据，不保存文件正文；保留期、数量上限及系统事件缺口会影响完整性。"))
                 Text(L10n.text("AI 归属按扩展实时追踪的进程启动、派生和系统责任进程判断：AI 程序本身仍按名称规则识别，它启动的 shell、脚本和命令归入同一进程树。审计开始前已运行的进程按当时的父进程快照归属。由 AI 应用派生的进程也可能来自用户在该应用中的手动操作。"))
