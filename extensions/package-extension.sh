@@ -70,7 +70,7 @@ fi
 codesign --force --options runtime --timestamp --entitlements "$PACKAGE_DIR/filter.entitlements" --sign "$SIGN_ID" "$EXTENSION"
 codesign --verify --strict "$EXTENSION"
 # Ensure the actual signing certificate is authorized by each profile.
-codesign --display --extract-certificates "$PACKAGE_DIR/cert-" "$EXTENSION" 2>/dev/null
+codesign --display --extract-certificates="$PACKAGE_DIR/cert-" "$EXTENSION"
 python3 - "$PACKAGE_DIR" <<'PY'
 import pathlib, plistlib, sys
 root=pathlib.Path(sys.argv[1]); certificate=(root/'cert-0').read_bytes()
