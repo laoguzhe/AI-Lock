@@ -111,7 +111,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 	<key>LSMinimumSystemVersion</key><string>14.0</string>
 	<key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
 	<key>NSHumanReadableCopyright</key><string>Copyright © 2026 gu lao. All rights reserved.</string>
-	<key>NSSystemExtensionUsageDescription</key><string>When enabled, AI Lock audits file operations in selected directories and filters connections.</string>
+	<key>NSSystemExtensionUsageDescription</key><string>When enabled, AI Lock audits file operations by AI tools and on sensitive locations, can block AI tools from credential folders as you configure, and filters connections.</string>
 	<key>NSAppleEventsUsageDescription</key><string>When a startup item cannot be removed due to system permissions, AI Lock asks Finder to move the startup item you confirmed to Trash.</string>
 	<key>LSUIElement</key><true/>
 </dict>

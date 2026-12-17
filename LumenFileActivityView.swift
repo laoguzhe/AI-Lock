@@ -29,6 +29,8 @@ struct LumenFileActivityView: View {
     @State private var frozen: [FileAuditRecord] = []
     @State private var exportError = ""
     @State private var showingNotes = false
+    @State private var exceptionsDraft = ""
+    @State private var confirmEnforce = false
 
     private var records: [FileAuditRecord] {
         (paused ? frozen : audit.events).filter {
@@ -42,7 +44,8 @@ struct LumenFileActivityView: View {
                     || (operation == "修改" && ($0.operation == "修改后关闭" || $0.kind == "write"))
                     || (operation == "创建" && $0.kind == "create")
                     || (operation == "删除" && $0.kind == "unlink")
-                    || (operation == "移动" && $0.kind == "rename"))
+                    || (operation == "移动" && $0.kind == "rename")
+                    || (operation == "拦截 / 演练" && $0.kind == "auth"))
         }
     }
 
@@ -71,6 +74,17 @@ struct LumenFileActivityView: View {
         } message: {
             Text(L10n.text("删除本地事件和核实标记。采集会继续，已导出的文件不会删除。"))
         }
+        .alert(L10n.text("开启拦截？"), isPresented: $confirmEnforce) {
+            Button(L10n.text("取消"), role: .cancel) {}
+            Button(L10n.text("开启拦截")) {
+                var settings = audit.protection
+                settings.mode = .enforce
+                audit.updateProtection(settings)
+            }
+        } message: {
+            Text(L10n.text("AI 进程树中的程序（包括它启动的 ssh、git、docker 等命令）访问所选位置时会收到“不允许操作”错误。建议先用演练模式确认影响。"))
+        }
+        .onAppear { exceptionsDraft = audit.protection.exceptions.joined(separator: "\n") }
         .onAppear { ModuleBadgeCenter.shared.report(.files, audit.events.count) }
         .onAppear { activity.start() }
         .onDisappear { activity.stop() }
@@ -124,6 +138,11 @@ struct LumenFileActivityView: View {
                 scopeSummary
                 if !audit.active { inactiveNotice }
                 if !audit.gaps.isEmpty { gapsNotice }
+                if audit.filtered > 0 {
+                    NoticeBar(level: .info, text: L10n.format("全机审计只保留敏感路径访问和 AI 进程树的文件活动；扩展已过滤 %{0} 条其他事件，这不是丢失。",
+                                                              arguments: [String(audit.filtered)]))
+                }
+                protectionPanel
                 filterPanel
                 eventTable
                 if let record = selectedRecord { detailPanel(record) }
@@ -311,11 +330,78 @@ struct LumenFileActivityView: View {
 
     private var inactiveNotice: some View {
         NoticeBar(level: .caution,
-                  text: "文件审计需要已签名并获批的 Endpoint Security 扩展及完全磁盘访问。当前未采集文件事件；下方历史记录不代表正在监测。")
+                  text: "文件审计需要安装审计扩展、在系统设置中批准，并为扩展开启完全磁盘访问。当前未采集文件事件；下方历史记录不代表正在监测。")
     }
 
     private var gapsNotice: some View {
         NoticeBar(level: .caution, text: audit.gaps.map { L10n.text($0) }.joined(separator: " · "))
+    }
+
+    // ---------------------------------------------------------------- 保护
+
+    private var protectionPanel: some View {
+        LumenPanel("敏感目录保护", code: "PROTECTION") {
+            VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
+                Text(L10n.text("对归属到 AI 进程树的程序，按策略拒绝其打开、复制、移动、链接或改写所选凭据位置；其他程序不受影响。仅在 AI Lock 运行且文件审计开启时生效。"))
+                    .font(Lumen.Typo.caption())
+                    .foregroundStyle(Lumen.Palette.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: Lumen.Metrics.s3) {
+                    MicroText("模式")
+                    Picker("", selection: Binding(get: { audit.protection.mode }, set: { mode in
+                        if mode == .enforce { confirmEnforce = true; return }
+                        var settings = audit.protection
+                        settings.mode = mode
+                        audit.updateProtection(settings)
+                    })) {
+                        ForEach(AuditProtectionMode.allCases, id: \.self) { Text(L10n.text($0.title)).tag($0) }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 320)
+                    .id(localizationState.revision)
+                    Spacer(minLength: 0)
+                }
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 2), alignment: .leading, spacing: 6) {
+                    ForEach(AuditProtectedCategory.allCases) { category in
+                        Toggle(L10n.text(category.title), isOn: Binding(get: { audit.protection.categories.contains(category) }, set: { enabled in
+                            var settings = audit.protection
+                            settings.categories.removeAll { $0 == category }
+                            if enabled { settings.categories.append(category) }
+                            audit.updateProtection(settings)
+                        }))
+                        .toggleStyle(.checkbox)
+                        .font(Lumen.Typo.dense())
+                    }
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    MicroText("例外程序（每行一个绝对路径）")
+                    TextEditor(text: $exceptionsDraft)
+                        .font(Lumen.Typo.mono(10))
+                        .scrollContentBackground(.hidden)
+                        .frame(height: 48)
+                        .padding(4)
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Lumen.Palette.hairlineSoft))
+                    HStack(alignment: .top, spacing: Lumen.Metrics.s3) {
+                        Button(L10n.text("保存例外")) {
+                            var settings = audit.protection
+                            settings.exceptions = exceptionsDraft.split(whereSeparator: \.isNewline)
+                                .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                            audit.updateProtection(settings)
+                        }
+                        .lumenButton(.secondary, compact: true)
+                        Text(L10n.text("默认例外 /usr/bin/ssh：SSH 认证需要读取密钥目录，移除后 AI 发起的 git push 等 SSH 操作会失败。"))
+                            .font(Lumen.Typo.caption())
+                            .foregroundStyle(Lumen.Palette.textFaint)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Text(L10n.text(audit.protectionStatus))
+                    .font(Lumen.Typo.caption())
+                    .foregroundStyle(audit.protection.mode == .off ? Lumen.Palette.textMuted : Lumen.Palette.text)
+                NoticeBar(level: .caution, text: "拦截会让 AI 调用的命令在访问所选位置时失败，建议先用演练模式观察。通过其他应用间接打开文件（例如让访达或文本编辑打开）不在归属范围内；拒绝也不能撤销此前已经发生的读取。")
+            }
+        }
     }
 
     // ---------------------------------------------------------------- 筛选
@@ -340,7 +426,7 @@ struct LumenFileActivityView: View {
                     }
                     filterField("操作") {
                         Picker("", selection: $operation) {
-                            ForEach(["全部操作", "打开 / 可能读取", "创建", "修改", "删除", "移动"], id: \.self) {
+                            ForEach(["全部操作", "打开 / 可能读取", "创建", "修改", "删除", "移动", "拦截 / 演练"], id: \.self) {
                                 Text(L10n.text($0)).tag($0)
                             }
                         }.id(localizationState.revision)
@@ -424,6 +510,7 @@ struct LumenFileActivityView: View {
                         FileEventRow(
                             record: record,
                             reviewed: audit.reviewed.contains(record.id),
+                            correlated: audit.correlated.contains(record.id),
                             selected: selected == record.id,
                             onTap: { selected = record.id }
                         )
@@ -453,6 +540,12 @@ struct LumenFileActivityView: View {
                     if let reason = record.sensitiveReason {
                         DetailPair(key: "敏感规则", value: L10n.text(reason))
                     }
+                    if record.kind == "auth" {
+                        DetailPair(key: "保护策略", value: L10n.text(record.decision == "denied" ? "已拒绝" : "演练：本应拒绝，实际已放行"))
+                        if let action = record.actionTitle {
+                            DetailPair(key: "系统动作", value: L10n.text(action))
+                        }
+                    }
                 }
 
                 if !record.processMetadata.isEmpty {
@@ -469,9 +562,11 @@ struct LumenFileActivityView: View {
 
                 VStack(alignment: .leading, spacing: 5) {
                     MicroText("AI 关联")
-                    Text(L10n.text(record.aiEvidence))
+                    let evidence = record.aiEvidenceParts
+                    Text(L10n.format(evidence.template, arguments: evidence.arguments))
                         .font(Lumen.Typo.caption())
                         .foregroundStyle(Lumen.Palette.textMuted)
+                        .fixedSize(horizontal: false, vertical: true)
                     if let usage = aiUsage.likelyMatch(for: record) {
                         Text(L10n.format("可能关联的模型会话：%{0} · %{1} · %{2} tokens",
                                          arguments: [usage.tool, usage.model, usage.totalTokens.formatted()]))
@@ -489,6 +584,8 @@ struct LumenFileActivityView: View {
                             .foregroundStyle(Lumen.Palette.textFaint)
                     }
                 }
+
+                if record.attribution?.rootKey != nil { networkFollowUps(record) }
 
                 Divider().overlay(Lumen.Palette.hairlineSoft)
 
@@ -515,7 +612,49 @@ struct LumenFileActivityView: View {
                         .disabled(audit.reviewed.contains(record.id))
                 }
 
-                Text(L10n.text("若访问不符合预期，可在进程管理中退出对应应用，并检查网络活动。退出应用不能撤销已经发生的读取；已核实只是人工标记，不表示事件安全。当前审计不会拦截文件访问。"))
+                Text(L10n.text("若访问不符合预期，可在进程管理中退出对应应用，并检查网络活动。退出应用不能撤销已经发生的读取；已核实只是人工标记，不表示事件安全。"))
+                    .font(Lumen.Typo.caption())
+                    .foregroundStyle(Lumen.Palette.textFaint)
+                    .fixedSize(horizontal: false, vertical: true)
+                if audit.protection.mode != .enforce {
+                    Text(L10n.text("当前未开启拦截；可在上方「敏感目录保护」中开启。"))
+                        .font(Lumen.Typo.caption())
+                        .foregroundStyle(Lumen.Palette.textFaint)
+                }
+            }
+        }
+    }
+
+    private func networkFollowUps(_ record: FileAuditRecord) -> some View {
+        let followUps = AuditCorrelation.networkAfter(record, in: audit.network)
+        return VStack(alignment: .leading, spacing: 5) {
+            MicroText("访问后联网")
+            if followUps.isEmpty {
+                Text(L10n.text("访问后 2 分钟内未观察到同一 AI 进程树的新连接。每 2 秒采样一次，极短连接和已有长连接上的后续传输不会出现在这里。"))
+                    .font(Lumen.Typo.caption())
+                    .foregroundStyle(Lumen.Palette.textFaint)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ForEach(followUps.prefix(8)) { connection in
+                    HStack(spacing: 8) {
+                        MonoText(text: "+\(Int(connection.date.timeIntervalSince(record.date)))s", size: 10, color: Lumen.Palette.textFaint)
+                            .frame(width: 44, alignment: .leading)
+                        Text("\(connection.application) · PID \(connection.pid)")
+                            .font(Lumen.Typo.caption())
+                            .foregroundStyle(Lumen.Palette.text)
+                            .lineLimit(1)
+                        MonoText(text: connection.protocolName + " " + connection.remote, size: 10, color: Lumen.Palette.textMuted)
+                            .textSelection(.enabled)
+                        if connection.isLoopback { Pill("本机回环", tone: .neutral) }
+                        Spacer(minLength: 0)
+                    }
+                }
+                if followUps.count > 8 {
+                    Text(L10n.format("另有 %{0} 条连接，可导出 JSON 查看。", arguments: [String(followUps.count - 8)]))
+                        .font(Lumen.Typo.caption())
+                        .foregroundStyle(Lumen.Palette.textFaint)
+                }
+                Text(L10n.text("同一 AI 进程树在访问后 2 分钟内建立的新连接，只说明时间先后，不能证明文件内容被发送。回环地址通常是本机代理或本地服务，真实目标不可见。"))
                     .font(Lumen.Typo.caption())
                     .foregroundStyle(Lumen.Palette.textFaint)
                     .fixedSize(horizontal: false, vertical: true)
@@ -530,10 +669,12 @@ struct LumenFileActivityView: View {
             VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
                 Text(L10n.text(audit.historyStatus))
                 if !audit.active {
-                    Text(L10n.text("Endpoint Security 授权申请已提交。获批并完成扩展签名、安装、系统批准及完全磁盘访问后，才能开始全机采集。下方历史记录不代表当前正在监测。"))
+                    Text(L10n.text("全机采集需要包含审计扩展的签名构建：在「更多操作」中安装审计扩展，于系统设置批准，并为 AI Lock 审计扩展开启完全磁盘访问后开始。下方历史记录不代表当前正在监测。"))
                     Text(L10n.text(extensions.status))
                 }
-                Text(L10n.text("记录打开、创建、写入、关闭、修改后关闭、删除与移动事件；不能证明逐次 read/write、正文内容或数据外传。AI 标签按程序路径或签名标识推测，敏感标签按路径规则匹配，均需人工核实。AI 子进程可能无法归属。历史仅存本机路径和事件元数据，不保存文件正文；保留期、数量上限及系统事件缺口会影响完整性。"))
+                Text(L10n.text("记录打开、创建、写入、关闭、修改后关闭、删除与移动事件；不能证明逐次 read/write、正文内容或数据外传。全机模式只保留敏感路径访问和 AI 进程树活动，跳过系统目录和重复事件。敏感标签按路径规则匹配，需人工核实。历史仅存本机路径和事件元数据，不保存文件正文；保留期、数量上限及系统事件缺口会影响完整性。"))
+                Text(L10n.text("AI 归属按扩展实时追踪的进程启动、派生和系统责任进程判断：AI 程序本身仍按名称规则识别，它启动的 shell、脚本和命令归入同一进程树。审计开始前已运行的进程按当时的父进程快照归属。由 AI 应用派生的进程也可能来自用户在该应用中的手动操作。"))
+                Text(L10n.text("「访问后联网」列出同一 AI 进程树在文件访问后 2 分钟内新建的连接，每 2 秒采样，只表示时间先后；已有长连接上的传输与极短连接无法观察。"))
                 Text(L10n.text("模型用量仅从本机 Codex 与 Claude Code 会话日志读取。文件事件与模型会话只按项目目录和时间窗口作启发式关联，不代表因果关系；提示词、回复正文和凭据不会被保存。"))
             }
             .font(Lumen.Typo.caption())
@@ -554,6 +695,7 @@ struct LumenFileActivityView: View {
             trailing: [
                 L10n.format("显示 %{0} / %{1} 条", arguments: [String(records.count), String(audit.events.count)]),
                 L10n.format("AI 敏感访问 %{0} 条", arguments: [String(aiSensitiveCount)]),
+                L10n.format("已拦截 %{0} 次", arguments: [String(audit.events.filter { $0.decision == "denied" }.count)]),
                 selectedRecord == nil ? "选中事件查看详情" : "已选中 1 项"
             ]
         )
@@ -597,6 +739,31 @@ struct LumenFileActivityView: View {
             row["explanation"] = record.explanation
             if let destination = record.destination { row["destinationPath"] = destination }
             if let reason = record.sensitiveReason { row["sensitivePathRule"] = reason }
+            if let attribution = record.attribution {
+                row["attribution"] = attribution.kind
+                row["lineage"] = attribution.lineage
+                if let key = attribution.rootKey { row["aiRootKey"] = key }
+                if let executable = attribution.rootExecutable { row["aiRootExecutable"] = executable }
+            }
+            if let decision = record.decision { row["protectionDecision"] = decision }
+            if let action = record.action { row["protectionAction"] = action }
+            let followUps = AuditCorrelation.networkAfter(record, in: audit.network)
+            if !followUps.isEmpty { row["networkAfterAccess"] = followUps.map(\.id.uuidString) }
+            return row
+        }
+        let networkRows: [[String: Any]] = audit.network.map { connection in
+            var row: [String: Any] = [
+                "id": connection.id.uuidString,
+                "time": ISO8601DateFormatter().string(from: connection.date),
+                "pid": connection.pid,
+                "executable": connection.executable,
+                "protocol": connection.protocolName,
+                "local": connection.local,
+                "remote": connection.remote,
+                "state": connection.state,
+                "preexisting": connection.preexisting
+            ]
+            if let key = connection.rootKey { row["aiRootKey"] = key }
             return row
         }
         let activityRows: [[String: Any]] = activity.events.map { event in
@@ -627,19 +794,24 @@ struct LumenFileActivityView: View {
         do {
             let data = try JSONSerialization.data(withJSONObject: [
                 "events": rows,
+                "aiProcessTreeConnections": networkRows,
                 "applicationActivity": activityRows,
                 "aiToolActivity": agentRows,
                 "gaps": audit.gaps,
+                "filteredOutOfScope": String(audit.filtered),
                 "scope": scope,
                 "operation": operation,
                 "sensitiveOnly": sensitiveOnly,
-                "limit": 10000,
+                "limit": AuditExtensionClient.eventLimit,
                 "retentionDays": 7,
                 "storageStatus": audit.historyStatus,
                 "application": application,
                 "period": period,
                 "unreviewedOnly": unreviewedOnly,
-                "blocksAccess": false
+                "protectionMode": audit.protection.mode.rawValue,
+                "protectedCategories": audit.protection.categories.map(\.rawValue),
+                "protectionExceptions": audit.protection.exceptions,
+                "blocksAccess": audit.active && audit.protection.mode == .enforce
             ], options: [.prettyPrinted, .sortedKeys])
             try data.write(to: url, options: .atomic)
             exportError = ""
@@ -779,6 +951,7 @@ private extension ColumnSpec {
 private struct FileEventRow: View {
     let record: FileAuditRecord
     let reviewed: Bool
+    let correlated: Bool
     let selected: Bool
     let onTap: () -> Void
 
@@ -819,11 +992,14 @@ private struct FileEventRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 HStack(spacing: 4) {
-                    let labels = [record.isAI ? L10n.text("AI（推测）") : nil,
-                                  record.sensitiveReason.map { L10n.text($0) }].compactMap { $0 }
-                    ForEach(labels, id: \.self) { label in
+                    if let label = record.aiLabel {
                         Pill(label, tone: record.sensitiveReason == nil ? .neutral : .caution)
                     }
+                    if record.kind == "auth" {
+                        Pill(record.decision == "denied" ? "已拦截" : "演练拦截", tone: record.decision == "denied" ? .danger : .caution)
+                    }
+                    if correlated { Pill("访问后联网", tone: .caution, symbol: "network") }
+                    if let reason = record.sensitiveReason { Pill(reason, tone: .caution) }
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 10)

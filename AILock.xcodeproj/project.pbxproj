@@ -309,6 +309,16 @@
 			"isa" = "PBXBuildFile";
 			"fileRef" = "AB32A00F947683DEE98A45D0";
 		};
+		"B7E1A0C4D2F35A6E8B9C0D12" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "B7E1A0C4D2F35A6E8B9C0D11";
+		};
+		"B7E1A0C4D2F35A6E8B9C0D11" = {
+			"path" = "extensions/AuditLineage.swift";
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"sourceTree" = "<group>";
+		};
 		"C2AD78E8F51EE42A1AF03AED" = {
 			"isa" = "PBXBuildFile";
 			"fileRef" = "507ECA777695197E27454A9C";
@@ -877,6 +887,7 @@
 			"name" = "AuditPrototype";
 			"children" = (
 				"AB32A00F947683DEE98A45D0",
+				"B7E1A0C4D2F35A6E8B9C0D11",
 				"3FF23AD4F0150B221CEE6FC4",
 				"20EE5E2B53279B1A895BAD42",
 				"7AFFEEF15DF520F4AE2299E4",
@@ -946,6 +957,7 @@
 			"buildActionMask" = "2147483647";
 			"files" = (
 				"AB32A00F947683DEE98A45D1",
+				"B7E1A0C4D2F35A6E8B9C0D12",
 				"E0E520877D100F9CEAD7517B",
 				"3BCCCEDF13D76C23DFC756F8",
 				"13B8DAEFDEBFF58B8A86E23C",

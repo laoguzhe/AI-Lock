@@ -58,6 +58,10 @@ xcodebuild -project AILock.xcodeproj -scheme "$TARGET" -configuration Release \
 }
 EXTENSION="$PACKAGE_DIR/derived/Build/Products/Release/$TARGET.systemextension"
 cp "$EXTENSION_PROFILE" "$EXTENSION/Contents/embedded.provisionprofile"
+# macOS only replaces an installed extension whose version differs, so follow the host version.
+for key in CFBundleShortVersionString CFBundleVersion; do
+    /usr/libexec/PlistBuddy -c "Set :$key $(/usr/libexec/PlistBuddy -c "Print :$key" "$APP/Contents/Info.plist")" "$EXTENSION/Contents/Info.plist"
+done
 if [[ "$MODE" == 'audit' ]]; then
     /usr/libexec/PlistBuddy -c "Set :NSEndpointSecurityMachServiceName $TEAM_ID.com.laogu.ailock.auditprototype" "$EXTENSION/Contents/Info.plist"
 else

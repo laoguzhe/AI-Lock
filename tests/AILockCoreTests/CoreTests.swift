@@ -179,13 +179,167 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(first["deliveryGap"] as? String, "2")
         XCTAssertEqual(first["cursor"] as? String, "4")
         XCTAssertEqual((first["events"] as? [[String: Any]])?.count, 2)
-        let second = try JSONSerialization.jsonObject(with: buffer.snapshot(after: 4)) as! [String: Any]
+        let second = try JSONSerialization.jsonObject(with: buffer.snapshot(after: 4, extra: ["filtered": "7", "cursor": "spoofed"])) as! [String: Any]
         XCTAssertEqual(second["deliveryGap"] as? String, "0")
-        XCTAssertEqual(second["cursor"] as? String, "5")
+        XCTAssertEqual(second["cursor"] as? String, "5", "Extra fields must not override delivery fields")
+        XCTAssertEqual(second["filtered"] as? String, "7")
         buffer.clear()
         let reset = try JSONSerialization.jsonObject(with: buffer.snapshot(after: 5)) as! [String: Any]
         XCTAssertEqual(reset["reset"] as? Bool, true)
         XCTAssertEqual(reset["cursor"] as? String, "0")
+    }
+
+    private func facts(_ pid: Int32, _ version: UInt32, _ executable: String, parent: AuditProcessKey? = nil, responsible: AuditProcessKey? = nil,
+                       signingID: String = "", start: Int64 = 5_000_000, script: String? = nil) -> AuditProcessFacts {
+        AuditProcessFacts(key: AuditProcessKey(pid: pid, version: version), parent: parent, responsible: responsible,
+                          executable: executable, signingID: signingID, start: start, script: script)
+    }
+
+    func testProcessTreeAttributesForkExecChainToAIRoot() {
+        let tree = AuditProcessTree()
+        tree.reset(baseline: [], startedAt: 1_000_000)
+        let claude = facts(100, 1, "/Users/u/.local/bin/claude", start: 2_000_000)
+        XCTAssertEqual(tree.resolve(claude).kind, "self")
+        // fork keeps the image; exec swaps it under a new pidversion.
+        tree.fork(parent: claude, child: facts(200, 1, "/Users/u/.local/bin/claude", parent: claude.key, start: 3_000_000))
+        tree.exec(from: facts(200, 1, "/Users/u/.local/bin/claude", parent: claude.key, start: 3_000_000),
+                  to: facts(200, 2, "/bin/zsh", parent: claude.key, start: 3_000_000))
+        let shell = facts(200, 2, "/bin/zsh", parent: claude.key, start: 3_000_000)
+        tree.fork(parent: shell, child: facts(300, 1, "/bin/zsh", parent: shell.key, start: 4_000_000))
+        tree.exec(from: facts(300, 1, "/bin/zsh", parent: shell.key, start: 4_000_000), to: facts(300, 2, "/bin/cat", parent: shell.key, start: 4_000_000))
+        let cat = tree.resolve(facts(300, 2, "/bin/cat", parent: shell.key, start: 4_000_000))
+        XCTAssertEqual(cat.kind, "descendant")
+        XCTAssertEqual(cat.root?.id, "100@2000000")
+        XCTAssertEqual(cat.lineage, ["claude", "zsh", "cat"])
+        XCTAssertNil(tree.resolve(facts(400, 1, "/bin/cat", start: 4_500_000)).root, "Unrelated processes stay unattributed")
+        XCTAssertEqual(Set(tree.attributedProcesses().map(\.pid)), [100, 200, 300])
+        tree.exit(facts(300, 2, "/bin/cat", start: 4_000_000))
+        XCTAssertEqual(Set(tree.attributedProcesses().map(\.pid)), [100, 200])
+    }
+
+    func testProcessTreeHelpersShareRootAndResponsibleAttribution() {
+        let tree = AuditProcessTree()
+        tree.reset(baseline: [], startedAt: 1_000_000)
+        let app = facts(10, 1, "/Applications/Claude.app/Contents/MacOS/Claude", start: 2_000_000)
+        _ = tree.resolve(app)
+        let helper = tree.resolve(facts(11, 1, "/Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper",
+                                        parent: app.key, start: 2_100_000))
+        XCTAssertEqual(helper.kind, "self")
+        XCTAssertEqual(helper.root?.id, "10@2000000", "Helpers must share the app's root so file and network events correlate")
+        let service = tree.resolve(facts(50, 1, "/System/Library/Frameworks/Some.framework/XPCServices/svc", parent: AuditProcessKey(pid: 1, version: 1),
+                                         responsible: app.key, start: 2_200_000))
+        XCTAssertEqual(service.kind, "responsible")
+        XCTAssertEqual(service.root?.id, "10@2000000")
+        let node = tree.resolve(facts(60, 1, "/opt/homebrew/bin/node", start: 2_300_000, script: "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js"))
+        XCTAssertEqual(node.root?.evidence, "script")
+        XCTAssertNil(tree.resolve(facts(61, 1, "/opt/homebrew/bin/node", start: 2_300_000, script: "/tmp/server.js")).root)
+    }
+
+    func testProcessTreeBaselineUsesStartTimeNotBarePID() {
+        let tree = AuditProcessTree()
+        tree.reset(baseline: [
+            AuditBaselineProcess(pid: 70, ppid: 1, executable: "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT", script: nil, start: 100),
+            AuditBaselineProcess(pid: 71, ppid: 70, executable: "/bin/zsh", script: nil, start: 200),
+            AuditBaselineProcess(pid: 72, ppid: 1, executable: "/usr/bin/vim", script: nil, start: 300)
+        ], startedAt: 1_000)
+        XCTAssertEqual(Set(tree.attributedProcesses().map(\.pid)), [70, 71])
+        let shell = tree.resolve(facts(71, 9, "/bin/zsh", start: 200))
+        XCTAssertEqual(shell.kind, "baseline")
+        XCTAssertEqual(shell.root?.id, "70@100")
+        XCTAssertNil(tree.resolve(facts(71, 10, "/bin/zsh", start: 5_000)).root, "A reused PID with another start time must not inherit")
+        XCTAssertEqual(AuditProcessTree.capped((1...12).map(String.init)), ["1", "…", "7", "8", "9", "10", "11", "12"])
+    }
+
+    func testProtectionPolicyDecisionsAndValidation() throws {
+        var settings = AuditProtectionSettings()
+        XCTAssertEqual(settings.mode, .off)
+        settings.mode = .enforce
+        let policy = try settings.policy(home: "/Users/test").validated()
+        XCTAssertTrue(policy.protects("/Users/test/.ssh/id_ed25519"))
+        XCTAssertFalse(policy.protects("/Users/test/.sshx/key"), "Prefix rules respect directory boundaries")
+        XCTAssertTrue(policy.protects("/System/Volumes/Data/Users/test/.ssh/id_rsa"), "Firmlinked Data-volume paths are the same file")
+        XCTAssertTrue(policy.protects("/Users/test/.netrc"))
+        XCTAssertFalse(policy.protects("/Users/test/.npmrc"), "Package tokens are not protected by default")
+        XCTAssertEqual(policy.decision(paths: ["/Users/test/.ssh/id_rsa"], executable: "/bin/cat", attributedToAI: true), .deny)
+        XCTAssertEqual(policy.decision(paths: ["/tmp/copy", "/Users/test/.aws/credentials"], executable: "/bin/cp", attributedToAI: true), .deny)
+        XCTAssertEqual(policy.decision(paths: ["/Users/test/.ssh/id_rsa"], executable: "/usr/bin/ssh", attributedToAI: true), .allow)
+        XCTAssertEqual(policy.decision(paths: ["/Users/test/.ssh/id_rsa"], executable: "/bin/cat", attributedToAI: false), .allow)
+        XCTAssertEqual(policy.decision(paths: ["/Users/test/project/.env"], executable: "/bin/cat", attributedToAI: true), .allow)
+        var observe = policy; observe.mode = .observe
+        XCTAssertEqual(observe.decision(paths: ["/Users/test/.ssh/id_rsa"], executable: "/bin/cat", attributedToAI: true), .observe)
+        let decoded = try JSONDecoder().decode(AuditProtectionPolicy.self, from: JSONEncoder().encode(policy))
+        XCTAssertEqual(decoded, policy)
+        for broken in [AuditProtectionPolicy(mode: .enforce, directories: ["/Users"], files: [], exceptions: []),
+                       AuditProtectionPolicy(mode: .enforce, directories: ["/Users/test/../x"], files: [], exceptions: []),
+                       AuditProtectionPolicy(mode: .enforce, directories: [], files: ["relative/.netrc"], exceptions: []),
+                       AuditProtectionPolicy(mode: .enforce, directories: [], files: [], exceptions: []),
+                       AuditProtectionPolicy(mode: .observe, directories: ["/Users/test/.ssh"], files: [], exceptions: ["ssh"])] {
+            XCTAssertThrowsError(try broken.validated(), "\(broken)")
+        }
+        XCTAssertNoThrow(try AuditProtectionPolicy(mode: .off, directories: [], files: [], exceptions: []).validated())
+    }
+
+    func testWholeMachineFocusAndRepeatFilter() {
+        XCTAssertTrue(AuditFocus.keeps(kind: "open", path: "/Users/u/.ssh/id_rsa", modified: nil, sensitive: true, attributed: false))
+        XCTAssertFalse(AuditFocus.keeps(kind: "open", path: "/Users/u/notes.txt", modified: nil, sensitive: false, attributed: false))
+        XCTAssertTrue(AuditFocus.keeps(kind: "write", path: "/Users/u/project/main.swift", modified: nil, sensitive: false, attributed: true))
+        XCTAssertFalse(AuditFocus.keeps(kind: "close", path: "/Users/u/project/main.swift", modified: false, sensitive: false, attributed: true))
+        XCTAssertTrue(AuditFocus.keeps(kind: "close", path: "/Users/u/project/main.swift", modified: true, sensitive: false, attributed: true))
+        XCTAssertFalse(AuditFocus.keeps(kind: "open", path: "/usr/lib/libSystem.B.dylib", modified: nil, sensitive: false, attributed: true))
+        let repeats = AuditRepeatFilter(window: 10, capacity: 2)
+        XCTAssertFalse(repeats.isRepeat("a", now: 0))
+        XCTAssertTrue(repeats.isRepeat("a", now: 5))
+        XCTAssertFalse(repeats.isRepeat("a", now: 11))
+        XCTAssertFalse(repeats.isRepeat("b", now: 11))
+        XCTAssertFalse(repeats.isRepeat("c", now: 11), "A full table resets instead of growing")
+    }
+
+    func testAttributedRecordsCorrelateWithLaterNetworkOnly() throws {
+        let base: [String: Any] = ["kind": "open", "path": "/Users/u/.ssh/id_rsa", "executable": "/bin/cat", "pid": 300, "receivedAt": 1_000.0,
+                                   "attribution": "descendant", "aiRootPID": 100, "aiRootKey": "100@2000000",
+                                   "aiRootExecutable": "/Applications/Claude.app/Contents/MacOS/Claude", "lineage": ["Claude", "zsh", "cat"]]
+        let record = try XCTUnwrap(FileAuditRecord(base))
+        XCTAssertTrue(record.isAI, "Process-tree attribution marks /bin/cat as AI activity")
+        XCTAssertEqual(record.aiLabel, "AI 子进程")
+        XCTAssertTrue(record.aiEvidence.contains("Claude → zsh → cat"))
+        XCTAssertEqual(try JSONDecoder().decode(FileAuditRecord.self, from: JSONEncoder().encode(record)).attribution, record.attribution)
+        var unattributed = base; unattributed["attribution"] = "none"; unattributed["aiRootKey"] = nil
+        XCTAssertFalse(try XCTUnwrap(FileAuditRecord(unattributed)).isAI)
+        func connection(_ time: Double, root: String = "100@2000000", preexisting: Bool = false) -> NetworkAuditRecord {
+            NetworkAuditRecord(["kind": "network", "remote": "1.2.3.4:443", "executable": "/x", "pid": 1, "receivedAt": time,
+                                "aiRootKey": root, "preexisting": preexisting])!
+        }
+        let network = [connection(990), connection(1_010), connection(1_050, root: "9@9"), connection(1_060, preexisting: true), connection(1_200)]
+        XCTAssertEqual(AuditCorrelation.networkAfter(record, in: network).map(\.date.timeIntervalSince1970), [1_010])
+        XCTAssertEqual(AuditCorrelation.correlatedIDs(files: [record], network: network), [record.id])
+        XCTAssertTrue(AuditCorrelation.correlatedIDs(files: [record], network: [connection(990), connection(1_200)]).isEmpty)
+        var auth = base; auth["kind"] = "auth"; auth["decision"] = "denied"; auth["authEvent"] = "open"
+        let blocked = try XCTUnwrap(FileAuditRecord(auth))
+        XCTAssertEqual(blocked.operation, "已拦截访问")
+        XCTAssertEqual(blocked.actionTitle, "打开")
+        XCTAssertTrue(blocked.explanation.contains("拒绝不代表此前没有读取"))
+    }
+
+    func testRetentionKeepsSensitiveAndBlockedEventsFirst() throws {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        func record(_ path: String, kind: String = "open", age: Double) -> FileAuditRecord {
+            FileAuditRecord(["kind": kind, "path": path, "executable": "/bin/cat", "pid": 1, "receivedAt": now.timeIntervalSince1970 - age])!
+        }
+        let events = [record("/tmp/new", age: 1), record("/Users/u/.ssh/key", age: 2), record("/tmp/mid", age: 3),
+                      record("/tmp/blocked", kind: "auth", age: 4), record("/tmp/old", age: 5), record("/tmp/expired", age: 8 * 86400)]
+        XCTAssertEqual(AuditRetention.trim(events, limit: 3, now: now).map(\.path), ["/tmp/new", "/Users/u/.ssh/key", "/tmp/blocked"])
+        XCTAssertEqual(AuditRetention.trim(events, limit: 10, now: now).count, 5)
+    }
+
+    func testSystemProbeSeesCurrentProcess() throws {
+        let pid = getpid()
+        let info = try XCTUnwrap(AuditSystemProbe.bsdInfo(pid: pid))
+        XCTAssertEqual(info.ppid, getppid())
+        XCTAssertNotNil(AuditSystemProbe.sockets(pid: pid, start: info.start))
+        XCTAssertNil(AuditSystemProbe.sockets(pid: pid, start: info.start + 1), "A different start time means another process instance")
+        XCTAssertTrue(AuditSystemProbe.baseline().contains { $0.pid == pid && $0.start == info.start })
+        XCTAssertNotNil(AuditSystemProbe.selfAuditToken())
+        XCTAssertEqual(AuditSystemProbe.firstOperand(["node", "--inspect", "/x/cli.js", "run"]), "/x/cli.js")
     }
 
     func testRejectedFilterSaveDoesNotRewriteUnchangedOriginal() {

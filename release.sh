@@ -58,6 +58,14 @@ log "✓ Apple 公证凭据可用"
 
 run_step "编译并正式签名应用" env VERSION="$VERSION" BUILD_NUM="$BUILD_NUM" SIGN_ID="$SIGN_ID" BUILD_DIR="$BUILD_DIR" ./build.sh --release
 
+# 设置了两个 profile 时嵌入 Endpoint Security 审计扩展，并用 host profile 重新签名主应用；之后的公证覆盖二者。
+#   AILOCK_HOST_PROFILE=/abs/host.provisionprofile AILOCK_AUDIT_PROFILE=/abs/audit.provisionprofile ./release.sh
+if [[ -n "${AILOCK_HOST_PROFILE:-}" || -n "${AILOCK_AUDIT_PROFILE:-}" ]]; then
+	run_step "嵌入并签名 Endpoint Security 审计扩展" env SIGN_ID="$SIGN_ID" ./extensions/package-audit.sh "$APP"
+else
+	log "未设置 AILOCK_HOST_PROFILE / AILOCK_AUDIT_PROFILE，本次发行包不含审计扩展"
+fi
+
 # ---- 第一轮：公证 .app 本体 ----
 # notarytool 不吃 .app 目录，必须先压成 zip；用 ditto -c -k --keepParent 才能保住签名结构
 run_step "压缩 .app 并保留签名目录结构" ditto -c -k --keepParent "$APP" "$BUILD_DIR/AILock.zip"

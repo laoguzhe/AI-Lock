@@ -19,10 +19,9 @@ struct ExtensionSettingsView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 Text(L10n.text("系统扩展")).font(.headline)
-                Pill("待上线", tone: .caution, symbol: "clock")
                 Spacer(minLength: 0)
             }
-            Text(L10n.text("系统扩展所需的 Apple 权限尚未获批，相关能力暂未开放。"))
+            Text(L10n.text("扩展需随已签名的构建嵌入，AI Lock 位于「应用程序」文件夹时才能安装，并需在系统设置中批准。"))
                 .font(.caption).foregroundStyle(.secondary)
             Text(L10n.text("连接过滤")).font(.headline)
             Text(L10n.text("按精确远端主机或 IP 阻断连接。端点可能是 IP，域名规则不保证覆盖 DNS/CDN 或代理。没有主机和应用规则时允许所有连接。")).font(.caption).foregroundStyle(.secondary)
@@ -74,7 +73,7 @@ struct ExtensionSettingsView: View {
             Text(L10n.text(health.status)).font(.caption).foregroundStyle(health.healthy ? .green : .secondary)
             Divider()
             Text(L10n.text("文件审计扩展")).font(.headline)
-            Text(L10n.text("NOTIFY 元数据事件，不读取正文；最多显示 500 条，交付窗口可能遗漏，不是持久完整审计日志。")).font(.caption).foregroundStyle(.secondary)
+            Text(L10n.text("Endpoint Security 元数据事件，不读取正文。扩展还需在系统设置中开启完全磁盘访问；交付窗口可能遗漏，不是持久完整审计日志。")).font(.caption).foregroundStyle(.secondary)
             HStack {
                 Button(L10n.text("查询审计扩展")) { extensions.queryAudit() }
                 Button(L10n.text("安装 / 更新审计")) { extensions.activateAudit() }

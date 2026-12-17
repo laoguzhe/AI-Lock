@@ -11,6 +11,9 @@ final class SystemExtensionController: NSObject, ObservableObject, OSSystemExten
     private var request: OSSystemExtensionRequest?
     static func preflight(bundleID: String) -> String? {
         let audit = bundleID == AuditIPCIdentity.bundleID
+        guard Bundle.main.bundleURL.deletingLastPathComponent().path == "/Applications" else {
+            return "请先将 AI Lock 移到「应用程序」文件夹，系统只允许从那里安装扩展"
+        }
         let directory = Bundle.main.bundleURL.appendingPathComponent("Contents/Library/SystemExtensions", isDirectory: true)
         guard let urls = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil),
               let url = urls.first(where: { $0.pathExtension == "systemextension" && Bundle(url: $0)?.bundleIdentifier == bundleID }) else {

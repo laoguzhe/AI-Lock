@@ -26,15 +26,52 @@ SIGN_ID='Developer ID Application: your identity' ./extensions/package-audit.sh
 
 ## Endpoint Security
 
-仅订阅 NOTIFY_OPEN/CLOSE/CREATE/WRITE/UNLINK/RENAME，不订阅 AUTH，不读取正文、不阻断访问。OPEN/CLOSE.modified 不能解释为每次 read/write 调用。重命名包含来源与目标路径，跨目录移入/移出也会匹配。
+Apple 已批准本团队的 Endpoint Security 能力（2026-12）。批准只代表可以生成带 `com.apple.developer.endpoint-security.client` 的 profile；扩展仍需按下文打包、安装、系统批准并授予完全磁盘访问。
 
-CLI 模式仍需显式绝对目录，向 stdout 输出 JSON Lines；有界异步写入最多 500 条等待记录，输出失败会停止写入。退出不等待阻塞的 stdout。
+### 采集与进程归属
 
-系统扩展模式无 CLI 参数，通过 `NSEndpointSecurityMachServiceName` 的 NSXPC 服务收取目录配置。主应用和扩展双向设置同一 Team ID、准确 Bundle ID 与 Apple 签名链 requirement，macOS 检查每条消息的签名身份；不使用易复用 PID 作身份认证。未配置目录时不创建 ES 客户端；最后一个会话失效后删除客户端。最多 16 个连接、4 个活动目录会话。
+NOTIFY 客户端订阅 OPEN/CLOSE/CREATE/WRITE/UNLINK/RENAME 和 EXEC/FORK/EXIT，不读取正文。OPEN/CLOSE.modified 不能解释为每次 read/write 调用。重命名包含来源与目标路径，跨目录移入/移出也会匹配。
 
-每会话保留最多 500 条内存事件，每次 fetch 至多 100 条，游标和交付缺口以字符串编码。目录切换使旧回调失效并清空窗口。序列缺口按客户端、事件类型、在目录过滤之前检测，是 ES 客户端流诊断，不是所选目录准确丢失数。主应用关闭连接或退出后会停止该会话。交付窗口不跨重启保存，不保证完整可靠审计。
+进程树按 audit token（PID + pidversion）记录 FORK/EXEC/EXIT：AI 程序本身仍按名称规则识别（可执行路径、签名 ID，node/python 等解释器看脚本路径），它派生的 shell、脚本和命令继承同一个 AI 根；AI 应用的 Helper 也挂在最上层 AI 根下，文件与网络事件因此共用一个根标识（PID@启动时间）。经 launchd 启动的辅助服务按系统责任进程（`responsible_audit_token`）归属。客户端创建前已运行的进程用一次 libproc 快照按父进程链归属，并用启动时间核对身份，不信任单独的 PID。归属类型随事件导出：`self`、`descendant`、`responsible`、`baseline`、`none`。由 AI 应用派生的进程也可能来自用户在该应用中的手动操作（例如 Cursor 内置终端）。
 
-真实运行需要获批 ES 能力、签名、系统批准与所需 Full Disk Access；这些尚未在授权设备验收。匿名 NSXPC 检查仅验证协议与序列化传输，不验证部署服务发现、签名授权或真实 ES 事件。
+根目录 `/` 是全机模式：任何进程的敏感路径访问都保留；AI 进程树的其他文件事件跳过系统目录、未修改的 CLOSE 和 10 秒内的重复事件。被过滤的事件按会话计数并随 fetch 返回 `filtered`，与交付遗漏、内核序列缺口分开显示。其他根目录仍保留目录内全部事件。
+
+### 访问后联网
+
+扩展每 2 秒用 libproc 读取 AI 进程树成员的 TCP/UDP socket，读取后再用启动时间核对 PID 未被复用，新连接以 `network` 事件交付；审计开始时已存在的连接标记 `preexisting`。主应用把文件事件与同一 AI 根在其后 2 分钟内的新连接关联为“访问后联网”，只表示时间先后。回环地址（常见于本机代理）不会被过滤，但真实目标不可见；已有长连接上的后续传输和极短连接观察不到。
+
+### 敏感目录保护（AUTH）
+
+默认关闭。开启后创建独立的 AUTH 客户端，用反向目标路径静音只接收受保护位置的事件，避免全机 open 都等待决策。订阅 AUTH_OPEN/CREATE/RENAME/LINK/CLONE/COPYFILE/EXCHANGEDATA/UNLINK/TRUNCATE，覆盖经复制、克隆和硬链接绕开路径规则的方式。归属到 AI 进程树、路径命中所选位置且可执行文件不在例外列表时：拦截模式拒绝，演练模式放行并记录。所有回应都不缓存，因为 ES 缓存键是文件而判断取决于进程。处理器总是立即回应；扩展退出或主应用断开后 AUTH 客户端随之删除，系统回到放行。
+
+可选位置：SSH（默认）、AWS/Azure/GCloud（默认）、.git-credentials/.netrc（默认）、GPG、Docker/Kubernetes、.npmrc/.pypirc。默认例外 `/usr/bin/ssh`。目录规则要求至少三级绝对路径。按文件名判断的规则（如任意目录的 `.env`）和浏览器、钥匙串数据库只记录不拦截：这些路径的系统进程访问频繁，放进 AUTH 会拖慢系统。通过其他应用间接打开文件（访达、文本编辑等由 LaunchServices 启动的应用）不在归属范围内。
+
+### IPC
+
+系统扩展模式无 CLI 参数，通过 `NSEndpointSecurityMachServiceName` 的 NSXPC 服务收取目录配置和 JSON 保护策略。主应用和扩展双向设置同一 Team ID、准确 Bundle ID 与 Apple 签名链 requirement；不使用易复用 PID 作身份认证。未配置目录时不创建 ES 客户端；最后一个会话失效后删除全部客户端。最多 16 个连接、4 个活动目录会话；保护策略取最近配置的活动会话。
+
+每会话保留最多 5000 条内存事件，每次 fetch 至多 500 条，取满时主应用立即续取。目录切换使旧回调失效并清空窗口。主应用历史保留 7 天、最多 10000 条文件事件和 5000 条连接，超出时先淘汰非敏感、非拦截事件。交付窗口不跨重启保存，不保证完整可靠审计。
+
+CLI 模式仍需显式绝对目录（`/` 为全机模式），向 stdout 输出 JSON Lines；有界异步写入最多 500 条等待记录，输出失败会停止写入。
+
+### 打包前准备 profile
+
+在 Apple Developer → Certificates, Identifiers & Profiles：
+
+1. Identifiers：`com.laogu.ailock` 勾选 System Extension；`com.laogu.ailock.auditprototype` 在 Additional Capabilities 中勾选 Endpoint Security。
+2. Profiles：分别为两个 App ID 生成 **Developer ID** 类型 profile，选择 `Developer ID Application: gu lao (TQ74Z4L53F)` 证书，下载为 host / audit 两个 `.provisionprofile`（仓库 `.gitignore` 已排除该扩展名，请放在仓库外）。
+3. 打包：`AILOCK_HOST_PROFILE=… AILOCK_AUDIT_PROFILE=… ./release.sh` 会在公证前嵌入扩展；只验证本机时可 `./build.sh --release` 后运行 `package-audit.sh`。
+
+### 实机验收清单
+
+只用临时虚构文件，不要用真实密钥。
+
+1. 把应用放到 `/Applications`，文件活动 → 更多操作 → 安装 / 更新审计扩展，在系统设置批准；为“AI Lock 审计扩展”开启完全磁盘访问。
+2. 开始文件审计：状态应为“全机审计已开始”。未授权时应显示具体原因（完全磁盘访问、签名能力等）。
+3. 在 Claude Code / Codex 等 Agent 中执行 `cat ~/.ssh/ailock-test-key`（预先创建的虚构文件）：事件应标为“AI 子进程”，归属链包含 Agent → shell → cat。在普通终端执行同一命令：不应归属到 AI。
+4. 让 Agent 执行 `curl https://example.com`：相关敏感事件详情应出现“访问后联网”。
+5. 保护选演练：Agent 再读虚构文件应成功，并记录“演练拦截”；切到拦截：应收到 Operation not permitted，并记录“已拦截”；`cp`、`ln`、`mv` 同一文件同样被拒；普通终端不受影响；`ssh -T git@github.com` 在默认例外下仍可用。
+6. 停止审计后拦截应立即解除；大量编译期间检查交付遗漏和序列缺口提示是否可见。
 
 ## Content Filter
 
@@ -48,7 +85,7 @@ NEFilterDataProvider 通过 `vendorConfiguration.policyData` 收取带 UUID 版�
 
 主应用通过 NEFilterManager 加载原配置、保存后读取核对；失败时检查当前来源、恢复并再次核对。原先未配置时用 removeFromPreferences，停用保留规则，不覆盖其他应用配置。授权和实机验收仍未执行。
 
-健康服务使用 `NetworkExtension.NEMachServiceName = <TEAM>.com.laogu.ailock.filterprototype`。host 与 NE profile/实际签名都需包含同名 `com.apple.security.application-groups`；打包脚本和安装前检查会拒绝缺失项，打包时写入准确服务名。此配置须在开发者账号和真实签名设备验收，不能由本地无签名编译证明。ES 能力目前仍待申请批准，NE 的准备工作不依赖 ES 批准。
+健康服务使用 `NetworkExtension.NEMachServiceName = <TEAM>.com.laogu.ailock.filterprototype`。host 与 NE profile/实际签名都需包含同名 `com.apple.security.application-groups`；打包脚本和安装前检查会拒绝缺失项，打包时写入准确服务名。此配置须在开发者账号和真实签名设备验收，不能由本地无签名编译证明。
 
 受控验收步骤见 [网络扩展验收清单](../docs/网络扩展验收清单.md)。
 

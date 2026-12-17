@@ -3,6 +3,8 @@ import Security
 
 @objc(AILockAuditIPC) protocol AILockAuditIPC {
     func configure(root: String?, reply: @escaping (Bool, String) -> Void)
+    /// JSON-encoded AuditProtectionPolicy; mode "off" removes this session's policy.
+    func configureProtection(_ policy: Data, reply: @escaping (Bool, String) -> Void)
     func fetch(after cursor: String, reply: @escaping (Data?, String?) -> Void)
 }
 

@@ -33,4 +33,18 @@ try Data().write(to: impossible)
 let failure = AuditExtensionClient(historyURL: impossible.appendingPathComponent("history.json"))
 failure.clearHistory()
 waitFor { failure.historyStatus.contains("保存失败") }
-print("PASS: retention, review restore, private permissions, clear history, corrupt data and write failure")
+let suite = "ailock-audit-test-" + UUID().uuidString
+let defaults = UserDefaults(suiteName: suite)!
+defer { defaults.removePersistentDomain(forName: suite) }
+let policyURL = root.appendingPathComponent("policy-history.json")
+let protected = AuditExtensionClient(historyURL: policyURL, defaults: defaults)
+precondition(protected.protection == AuditProtectionSettings() && protected.protectionStatus == "敏感目录保护未启用")
+var settings = protected.protection
+settings.mode = .observe; settings.exceptions = ["ssh"]
+protected.updateProtection(settings)
+precondition(protected.protection.mode == .off && protected.protectionStatus == "例外程序必须是绝对路径", "Invalid policies must not be saved")
+settings.exceptions = ["/usr/bin/ssh"]
+protected.updateProtection(settings)
+precondition(protected.protectionStatus == "保护策略已保存；开始文件审计后生效")
+precondition(AuditExtensionClient(historyURL: policyURL, defaults: defaults).protection.mode == .observe)
+print("PASS: retention, review restore, private permissions, clear history, corrupt data, write failure and protection settings")

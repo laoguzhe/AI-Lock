@@ -4,7 +4,7 @@
 
 # AI Lock
 
-AI Lock is a free, native Swift/AppKit utility for macOS. It is primarily designed to monitor AI tools and ensure they don't misbehave. (Endpoint Security permissions were not granted, so functionality is temporarily limited.) It also integrates system monitoring, network diagnostics, clipboard management, quick launch, Dock locking during multi-display collaboration, menu bar icon crowding solutions, screen recording, and multi-display assistance features. It requires macOS 14 or later. Only Apple Silicon Macs (M-series chips, arm64) are supported.
+AI Lock is a free, native Swift/AppKit utility for macOS. It is primarily designed to monitor AI tools and ensure they don't misbehave. (Apple has approved the Endpoint Security capability; system-wide file auditing and sensitive-location blocking require the audit extension embedded in a signed build.) It also integrates system monitoring, network diagnostics, clipboard management, quick launch, Dock locking during multi-display collaboration, menu bar icon crowding solutions, screen recording, and multi-display assistance features. It requires macOS 14 or later. Only Apple Silicon Macs (M-series chips, arm64) are supported.
 
 Local files, app settings, and clipboard history stay on your Mac. At launch, the app attempts to refresh the public speed-test node catalog from GitHub; other diagnostics and online lookups connect to external services when used.
 
@@ -66,7 +66,7 @@ The supplemental local index includes hidden files and folders. The quick-action
 
 - **Unified floating search:** Search local apps, files and folders indexed by Spotlight, and AI Lock actions. Open a result or reveal it in Finder. The app also keeps a bounded local name cache for common folders.
 - **Quick action bar:** Double-press Command to open it. Search apps, files, and actions; navigate with the keyboard and sort by recent use. Enter `> command` to explicitly choose running a command in Terminal. Ordinary search text is never executed automatically.
-- **File activity audit:** Filter and inspect file-access events and export JSON. Endpoint Security reports metadata supplied by macOS: OPEN does not prove file contents were read, and CLOSE.modified does not capture every write call. Full-machine auditing requires Apple's approval for the Endpoint Security entitlement, a signed and activated system extension, and user authorization. **The default release does not include the extension and does not guarantee full-machine auditing.**
+- **File activity audit and sensitive-location protection:** The Endpoint Security audit extension tracks process launches and spawns live, so shells, scripts and commands started by an AI program join the same AI process tree. System-wide mode keeps only sensitive-path access and AI process-tree activity. Event details list connections the same AI process tree opened within 2 minutes after an access, which shows timing only. Optional sensitive-location protection denies AI process-tree access to SSH keys, cloud credentials and similar locations, with a dry-run mode and program exceptions; it is off by default. OPEN does not prove file contents were read, and CLOSE.modified does not capture every write call. The audit extension must be installed, approved in System Settings and given Full Disk Access. **Only releases packaged with the approved profiles include the extension.**
 - **Agent Hooks:** Configure hooks for Claude Code, Codex, and Cursor to record sessions, tools, paths or commands, and completion, failure, or block status for calls that pass through those hooks. Rules can block some writes to sensitive paths or dangerous command patterns. Event metadata and rules stay on the Mac; file contents and tool output are not stored. Hooks cover only calls that trigger the configured hooks and are not a full-machine monitor.
 
 ![Quick action bar showing Network Activity and Network Diagnostics for the “network” query](screenshots/quick-search.png)
@@ -114,7 +114,7 @@ Most AI Lock data stays on the Mac. Clipboard history and Agent Hooks events are
 - **Input Monitoring:** Required for some global shortcut listeners. Open the authorization page from the shortcut settings in the app.
 - **Full Disk Access:** Extends file search. App and action search remain available without it.
 - **Screen & System Audio Recording:** Required for screen recording.
-- **Endpoint Security / Network Extension:** Needed only for system-wide auditing or filtering. These features also depend on Apple's capability approval, extension signing, and system authorization; ordinary privacy permissions alone cannot enable them.
+- **Endpoint Security / Network Extension:** Needed only for system-wide auditing, blocking or filtering. Extensions must be signed with a provisioning profile that carries the capability, embedded, and approved by the system; ordinary privacy permissions alone cannot enable them.
 
 AI Lock does not represent an unauthorized feature as successfully collecting data. Clipboard history, file activity history, and Agent Hooks data can be deleted from their respective modules. Review each feature's description and choose an appropriate collection scope and retention period.
 
@@ -158,7 +158,7 @@ This script creates a local DMG and does not create a GitHub Release. Public rel
 
 The repository does not include the automated publishing script; maintainers manage release credentials and publishing locally.
 
-Other development checks are listed in [`tests/`](tests/). Real Endpoint Security authorization and system extension operation still require an approved entitlement and validation on an authorized Mac. A local prototype build does not replace that validation.
+Other development checks are listed in [`tests/`](tests/). Packaging the audit extension is described in [`extensions/README.md`](extensions/README.md); a local prototype build does not replace installation and validation on a signed Mac.
 
 ## License and attribution
 

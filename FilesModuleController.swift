@@ -91,7 +91,7 @@ private struct FileAuditPage: View {
             if !audit.active {
                 HStack(spacing: 8) {
                     Image(systemName: "info.circle").foregroundStyle(.secondary)
-                    Text(L10n.text("授权申请已提交，完成扩展授权后可开始采集。")).foregroundStyle(.secondary)
+                    Text(L10n.text("安装审计扩展并在系统设置中批准后可开始采集。")).foregroundStyle(.secondary)
                     Spacer()
                 }
             }
@@ -149,7 +149,7 @@ private struct FileAuditPage: View {
                             Button(L10n.text("管理运行进程")) { _ = DashboardWindow.open(.processes) }
                             Button(L10n.text("标记已核实")) { audit.markReviewed(record) }.disabled(audit.reviewed.contains(record.id))
                         }
-                        Text(L10n.text("若访问不符合预期，可在进程管理中退出对应应用，并检查网络活动。退出应用不能撤销已经发生的读取；已核实只是人工标记，不表示事件安全。当前审计不会拦截文件访问。"))
+                        Text(L10n.text("若访问不符合预期，可在进程管理中退出对应应用，并检查网络活动。退出应用不能撤销已经发生的读取；已核实只是人工标记，不表示事件安全。"))
                             .foregroundStyle(.secondary)
                     }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                 }.frame(maxHeight: 240)
@@ -168,10 +168,10 @@ private struct FileAuditPage: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(L10n.text(audit.historyStatus))
                     if !audit.active {
-                        Text(L10n.text("Endpoint Security 授权申请已提交。获批并完成扩展签名、安装、系统批准及完全磁盘访问后，才能开始全机采集。下方历史记录不代表当前正在监测。"))
+                        Text(L10n.text("全机采集需要包含审计扩展的签名构建：在「更多操作」中安装审计扩展，于系统设置批准，并为 AI Lock 审计扩展开启完全磁盘访问后开始。下方历史记录不代表当前正在监测。"))
                         Text(L10n.text(extensions.status))
                     }
-                    Text(L10n.text("记录打开、创建、写入、关闭、修改后关闭、删除与移动事件；不能证明逐次 read/write、正文内容或数据外传。AI 标签按程序路径或签名标识推测，敏感标签按路径规则匹配，均需人工核实。AI 子进程可能无法归属。历史仅存本机路径和事件元数据，不保存文件正文；保留期、数量上限及系统事件缺口会影响完整性。"))
+                    Text(L10n.text("记录打开、创建、写入、关闭、修改后关闭、删除与移动事件；不能证明逐次 read/write、正文内容或数据外传。全机模式只保留敏感路径访问和 AI 进程树活动，跳过系统目录和重复事件。敏感标签按路径规则匹配，需人工核实。历史仅存本机路径和事件元数据，不保存文件正文；保留期、数量上限及系统事件缺口会影响完整性。"))
                     Text(L10n.text("模型用量仅从本机 Codex 与 Claude Code 会话日志读取。文件事件与模型会话只按项目目录和时间窗口作启发式关联，不代表因果关系；提示词、回复正文和凭据不会被保存。"))
                 }.foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.top, 6)
             }

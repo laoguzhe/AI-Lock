@@ -2,9 +2,11 @@ import Foundation
 
 final class TestService: NSObject, AILockAuditIPC {
     let buffer = AuditEventBuffer(capacity: 3)
+    var policy = Data()
     func configure(root: String?, reply: @escaping (Bool, String) -> Void) { buffer.clear(); reply(true, root ?? "stopped") }
+    func configureProtection(_ policy: Data, reply: @escaping (Bool, String) -> Void) { self.policy = policy; reply(true, String(policy.count)) }
     func fetch(after cursor: String, reply: @escaping (Data?, String?) -> Void) {
-        do { reply(try buffer.snapshot(after: UInt64(cursor) ?? 0), nil) } catch { reply(nil, error.localizedDescription) }
+        do { reply(try buffer.snapshot(after: UInt64(cursor) ?? 0, extra: ["filtered": "3"]), nil) } catch { reply(nil, error.localizedDescription) }
     }
 }
 final class TestListener: NSObject, NSXPCListenerDelegate {
@@ -35,8 +37,13 @@ var delivered = false
 proxy.fetch(after: "0") { data, error in DispatchQueue.main.async {
     let payload = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
     delivered = error == nil && payload?["cursor"] as? String == "1" && (payload?["events"] as? [[String: Any]])?.first?["destinationPath"] as? String == "/isolated-fixture/b"
+        && payload?["filtered"] as? String == "3"
 } }
 check("bounded event data crosses NSXPC transport") { delivered }
+let policy = Data(#"{"mode":"observe","directories":["/Users/fixture/.ssh"],"files":[],"exceptions":["/usr/bin/ssh"]}"#.utf8)
+var protectionApplied = false
+proxy.configureProtection(policy) { ok, value in DispatchQueue.main.async { protectionApplied = ok && value == String(policy.count) } }
+check("protection policy data crosses NSXPC transport") { protectionApplied && delegate.service.policy == policy }
 var stopped = false
 proxy.configure(root: nil) { ok, value in DispatchQueue.main.async { stopped = ok && value == "stopped" } }
 check("nil root stops and clears a session through NSXPC") { stopped }
