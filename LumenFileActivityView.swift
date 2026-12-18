@@ -101,6 +101,7 @@ struct LumenFileActivityView: View {
             Text(L10n.text("AI 进程树中的程序（包括它启动的 ssh、git、docker 等命令）访问所选位置时会收到“不允许操作”错误。建议先用演练模式确认影响。"))
         }
         .onAppear { exceptionsDraft = audit.protection.exceptions.joined(separator: "\n") }
+        .onAppear { if !audit.active && !audit.busy { audit.start(root: URL(fileURLWithPath: "/")) } }
         .onAppear { ModuleBadgeCenter.shared.report(.files, audit.events.count) }
         .onAppear { activity.start(); telemetry.acquire("security") }
         .onDisappear { activity.stop(); telemetry.release("security") }
@@ -115,12 +116,6 @@ struct LumenFileActivityView: View {
 
     @ViewBuilder
     private func headerActions(_ records: [FileAuditRecord]) -> some View {
-        Button(L10n.text(audit.active ? "停止文件审计" : "开始文件审计")) {
-            if audit.active { audit.stop() } else { audit.start(root: URL(fileURLWithPath: "/")) }
-        }
-        .lumenButton(audit.active ? .secondary : .primary, icon: audit.active ? "stop.fill" : "play.fill")
-        .disabled(audit.busy)
-
         Menu {
             Button(L10n.text(paused ? "继续显示" : "暂停显示")) {
                 if !paused { frozen = audit.events }
@@ -409,7 +404,7 @@ struct LumenFileActivityView: View {
             tile("事件总数", "\(audit.events.count)", symbol: "doc.text")
             tile("AI 敏感访问", "\(audit.summary.aiSensitive)", tone: audit.summary.aiSensitive > 0 ? Lumen.Palette.cautionInk : Lumen.Palette.text,
                  symbol: "exclamationmark.triangle")
-            tile("待核实", "\(audit.summary.unreviewed)", tone: audit.summary.unreviewed > 0 ? Lumen.Palette.cautionInk : Lumen.Palette.text,
+            tile("待核实风险操作", "\(audit.summary.unreviewed)", tone: audit.summary.unreviewed > 0 ? Lumen.Palette.cautionInk : Lumen.Palette.text,
                  symbol: "checkmark.circle")
             tile("当前显示", "\(records.count) / \(audit.events.count)", symbol: "line.3.horizontal.decrease")
         }

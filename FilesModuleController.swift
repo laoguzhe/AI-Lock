@@ -43,9 +43,6 @@ private struct FileAuditPage: View {
                 Circle().fill(audit.active ? Color.green : Color.orange).frame(width: 8, height: 8)
                 Text(L10n.text(audit.status)).lineLimit(1).help(L10n.text(audit.status))
                 Spacer(minLength: 12)
-                Button(L10n.text(audit.active ? "停止采集" : "开始全机审计")) {
-                    if audit.active { audit.stop() } else { audit.start(root: URL(fileURLWithPath: "/")) }
-                }.disabled(audit.busy)
                 Menu(L10n.text("更多操作")) {
                     Button(L10n.text(paused ? "继续显示" : "暂停显示")) {
                         if !paused { frozen = audit.events }; paused.toggle()

@@ -63,8 +63,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         DispatchQueue.main.async {
             QuickSearch.shared.warmUp()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            self?.showOverview()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            _ = DashboardWindow.open(.files)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
             self?.promptForFullDiskAccessIfNeeded()
@@ -89,7 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         MenuBarOrganizer.shared.expandForArrangement()
-        showOverview()
+        _ = DashboardWindow.open(.files)
         return true
     }
 

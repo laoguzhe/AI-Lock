@@ -457,8 +457,23 @@ struct AuditSummaryCard: View {
                 HStack(spacing: 4) {
                     count("AI 敏感访问", audit.summary.aiSensitive, Lumen.Palette.cautionInk)
                     count("已拦截", audit.summary.denied, Lumen.Palette.danger)
-                    count("待核实", audit.summary.unreviewed, Lumen.Palette.cautionInk)
+                    count("待核实风险操作", audit.summary.unreviewed, Lumen.Palette.cautionInk)
                     count("事件总数", audit.events.count, Lumen.Palette.text)
+                }
+                if !audit.summary.aiRiskByApplication.isEmpty {
+                    HStack(spacing: 8) {
+                        Text(L10n.text("AI 风险来源"))
+                            .foregroundStyle(Lumen.Palette.textMuted)
+                        ForEach(audit.summary.aiRiskByApplication.sorted { lhs, rhs in
+                            lhs.value == rhs.value ? lhs.key < rhs.key : lhs.value > rhs.value
+                        }.prefix(3), id: \.key) { item in
+                            Text("\(item.key) · \(item.value)")
+                                .foregroundStyle(Lumen.Palette.cautionInk)
+                                .lineLimit(1)
+                        }
+                    }
+                    .font(.system(size: 10, weight: .medium))
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .font(.system(size: 11))

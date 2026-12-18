@@ -234,6 +234,7 @@ final class AuditExtensionClient: ObservableObject {
         var denied = 0
         var unreviewed = 0
         var executables: [String] = []
+        var aiRiskByApplication: [String: Int] = [:]
     }
     @Published private(set) var summary = Summary()
     @Published private(set) var historyStatus = "本地历史加载中"
@@ -285,7 +286,10 @@ final class AuditExtensionClient: ObservableObject {
         for record in events {
             if record.isAI && record.sensitiveReason != nil { next.aiSensitive += 1 }
             if record.decision == "denied" { next.denied += 1 }
-            if !reviewed.contains(record.id) { next.unreviewed += 1 }
+            if record.sensitiveReason != nil && !reviewed.contains(record.id) { next.unreviewed += 1 }
+            if record.isAI, record.sensitiveReason != nil {
+                next.aiRiskByApplication[record.application, default: 0] += 1
+            }
             executables.insert(record.executable)
         }
         next.executables = executables.sorted()
