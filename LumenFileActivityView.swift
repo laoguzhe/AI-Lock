@@ -133,14 +133,15 @@ struct LumenFileActivityView: View {
     private var content: some View {
         ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: Lumen.Metrics.s3) {
-                aiBehaviorPanel
-                activityPanel
-                scopeSummary
-                if !audit.active { inactiveNotice }
+                // Shown first: the install action lives in the header menu, so its result must be visible without scrolling.
                 if extensions.status != "尚未查询系统扩展" {
                     NoticeBar(level: extensions.status.contains("失败") || extensions.status.contains("请先") ? .caution : .info,
                               text: extensions.status, symbol: "puzzlepiece.extension")
                 }
+                aiBehaviorPanel
+                activityPanel
+                scopeSummary
+                if !audit.active { inactiveNotice }
                 if !audit.gaps.isEmpty { gapsNotice }
                 if audit.filtered > 0 {
                     NoticeBar(level: .info, text: L10n.format("全机审计只保留敏感路径访问和 AI 进程树的文件活动；扩展已过滤 %{0} 条其他事件，这不是丢失。",

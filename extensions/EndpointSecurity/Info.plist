@@ -16,6 +16,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>NSEndpointSecurityMachServiceName</key>
 	<string>$(TeamIdentifierPrefix)com.laogu.ailock.auditprototype</string>
+	<key>NSSystemExtensionUsageDescription</key>
+	<string>AI Lock audits file operations by AI tools and on sensitive locations, and can block AI tools from credential folders as you configure.</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 </dict>
