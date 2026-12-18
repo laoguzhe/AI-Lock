@@ -6,6 +6,13 @@ import Security
     /// JSON-encoded AuditProtectionPolicy; mode "off" removes this session's policy.
     func configureProtection(_ policy: Data, reply: @escaping (Bool, String) -> Void)
     func fetch(after cursor: String, reply: @escaping (Data?, String?) -> Void)
+    /// Process telemetry without file auditing: keeps the process tree alive (EXEC/FORK/EXIT and system
+    /// events only) so `processSnapshot` can describe every process with identity and AI attribution.
+    func configureTelemetry(_ enabled: Bool, reply: @escaping (Bool, String) -> Void)
+    /// JSON `AuditProcessSnapshot`; requires telemetry or an active audit root on this connection.
+    func processSnapshot(reply: @escaping (Data?, String?) -> Void)
+    /// JSON `AuditConnectionSnapshot`: every TCP/UDP socket of every process, read as root. Same gate as processSnapshot.
+    func connectionSnapshot(reply: @escaping (Data?, String?) -> Void)
 }
 
 enum AuditIPCIdentity {

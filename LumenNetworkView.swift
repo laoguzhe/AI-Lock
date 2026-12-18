@@ -25,6 +25,9 @@ final class NetworkActivityPage: ObservableObject {
         stop()
         guard !model.paused else { return }
         traffic.start()
+        // Prefer the extension's root-level socket table while this page is open; lsof remains the fallback.
+        ProcessTelemetryClient.shared.acquire("network")
+        NetworkObservationService.shared.alternateSource = { ProcessTelemetryClient.shared.freshConnectionSnapshot().map(NetworkConnection.from) }
         refresh()
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
@@ -38,6 +41,8 @@ final class NetworkActivityPage: ObservableObject {
         timer?.invalidate()
         timer = nil
         traffic.stop()
+        ProcessTelemetryClient.shared.release("network")
+        NetworkObservationService.shared.alternateSource = nil
         inProgress = false
         model.sampling = false
         model.rates = [:]
@@ -74,7 +79,9 @@ final class NetworkActivityPage: ObservableObject {
                 case .success(let observation):
                     self.model.history.ingest(observation.connections, at: observation.sampledAt)
                     self.model.sampledAt = observation.sampledAt
-                    self.model.status = "每 5 秒采样 · 已结束连接保留 30 秒 · 最近变化为 60 秒 · 历史最多 1,000 条"
+                    self.model.status = observation.fromExtension
+                        ? "审计扩展提供全机连接 · 每 5 秒采样 · 已结束连接保留 30 秒 · 最近变化为 60 秒 · 历史最多 1,000 条"
+                        : "每 5 秒采样 · 已结束连接保留 30 秒 · 最近变化为 60 秒 · 历史最多 1,000 条"
                     ModuleBadgeCenter.shared.report(.network, observation.connections.count)
                 case .failure(let error):
                     self.model.status = "采样失败，保留上次结果：\(error.localizedDescription)"
@@ -434,8 +441,12 @@ private struct NetworkRow: View {
                         .foregroundStyle(Lumen.Palette.text)
                         .lineLimit(1)
                     MonoText(text: String(record.connection.pid), size: 9.5, color: Lumen.Palette.textGhost)
+                    if let root = record.connection.aiRootExecutable {
+                        Pill("AI", tone: .caution).help(L10n.format("归属到 AI 进程树：%{0}", arguments: [FileAuditRecord.applicationName(for: root)]))
+                    }
                     Spacer(minLength: 0)
                 }
+                .help(record.connection.executable ?? "")
                 .padding(.horizontal, 10)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -512,7 +523,8 @@ private struct NetworkRow: View {
     }
 
     private var icon: NSImage? {
-        NSRunningApplication(processIdentifier: record.connection.pid)?.icon
+        // The extension supplies the executable path, so command-line tools get their parent app's icon too.
+        ApplicationArtwork.process(pid: record.connection.pid, path: record.connection.executable ?? "")
     }
 }
 

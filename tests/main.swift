@@ -27,6 +27,27 @@ expect(connections[1].remote == "[::2]:443" && connections[2].state == "LISTEN",
 let changed = NetworkInspector.parse(sockets.replacingOccurrences(of: "CLOSE_WAIT", with: "ESTABLISHED"))
 expect(connections.map(\.id) == changed.map(\.id), "state change does not invent a new connection")
 expect(NetworkInspector.parse("").isEmpty, "empty socket result")
+let converted = NetworkConnection.from(AuditConnectionSnapshot(generatedAt: 1, connections: [
+    AuditConnectionDescriptor(pid: 7, start: 5_000_000, executable: "/Applications/Cursor.app/Contents/MacOS/Cursor", protocolName: "TCP", local: "192.168.1.2:50000", remote: "1.1.1.1:443", state: "ESTABLISHED", descriptor: 12, aiRootExecutable: "/Applications/Cursor.app/Contents/MacOS/Cursor", attribution: "self"),
+    AuditConnectionDescriptor(pid: 8, start: 6_000_000, executable: "", protocolName: "UDP", local: "*:5353", remote: "*", state: "UNCONNECTED", descriptor: 3)]))
+expect(converted.count == 2 && converted[0].process == "Cursor" && converted[0].aiRootExecutable != nil && converted[0].id == "7|12|192.168.1.2:50000|1.1.1.1:443|TCP", "extension rows convert with app names and stable socket identity")
+expect(converted[0].processStartTime == Date(timeIntervalSince1970: 5) && converted[1].process == "未归属" && converted[1].executable == nil, "start time and missing executables survive conversion")
+// The observation service prefers an alternate (extension) source and reports provenance; nil falls back to the command backend.
+var fetchCalls = 0
+var clockValue: TimeInterval = 100
+let alternateRows = [NetworkConnection(id: "1|5|*:8080|*|TCP", pid: 1, process: "svc", protocolName: "TCP", local: "*:8080", remote: "*", state: "LISTEN", executable: "/usr/local/bin/svc", aiRootExecutable: "/Users/u/.local/bin/claude")]
+let observationService = NetworkObservationService(fetch: { fetchCalls += 1; return connections }, clock: { clockValue })
+var alternate: [NetworkConnection]? = alternateRows
+observationService.alternateSource = { alternate }
+let viaExtension = try observationService.observation(maxAge: 0)
+expect(viaExtension.fromExtension && viaExtension.connections.first?.aiRootExecutable != nil && fetchCalls == 0, "extension rows replace the command backend")
+expect(viaExtension.coverage.contains("审计扩展"), "coverage text names the extension source")
+clockValue = 101
+let cachedObservation = try observationService.observation(maxAge: 3)
+expect(cachedObservation.fromExtension, "cached observation keeps its provenance")
+alternate = nil; clockValue = 110
+let viaCommand = try observationService.observation(maxAge: 0)
+expect(!viaCommand.fromExtension && fetchCalls == 1 && viaCommand.connections.count == 3, "nil alternate source falls back to lsof")
 
 var commandGesture = CommandDoubleTapDetector()
 expect(!commandGesture.update(commandDown: true, otherKey: false, timestamp: 1), "first Command down waits")

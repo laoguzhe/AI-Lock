@@ -48,3 +48,26 @@ protected.updateProtection(settings)
 precondition(protected.protectionStatus == "保护策略已保存；开始文件审计后生效")
 precondition(AuditExtensionClient(historyURL: policyURL, defaults: defaults).protection.mode == .observe)
 print("PASS: retention, review restore, private permissions, clear history, corrupt data, write failure and protection settings")
+
+// Security timeline: merges security records from any session, deduplicates by event ID, persists, trims to 7 days.
+let timelineURL = root.appendingPathComponent("security-timeline.json")
+let timeline = SecurityTimeline(url: timelineURL)
+precondition(timeline.events.isEmpty)
+func security(_ kind: String, age: Double, id: UUID = UUID(), detail: String = "sudo guzhe → root") -> FileAuditRecord {
+    FileAuditRecord(["eventID": id.uuidString, "kind": kind, "path": "/usr/bin/true", "executable": "/bin/zsh", "receivedAt": Date().addingTimeInterval(-age).timeIntervalSince1970,
+                     "pid": 9, "category": "security", "detail": detail])!
+}
+let shared = UUID()
+let login = security("privilege", age: 10, id: shared)
+timeline.ingest([login, security("privilege", age: 20, id: shared), security("ssh", age: 8 * 86400),
+                 FileAuditRecord(["eventID": UUID().uuidString, "kind": "open", "path": "/tmp/x", "executable": "/bin/cat", "receivedAt": Date().timeIntervalSince1970, "pid": 3])!])
+precondition(timeline.events.count == 1 && timeline.events[0].id == shared, "Duplicates, stale events and plain file events are not kept")
+precondition(timeline.events[0].isSecurity && timeline.events[0].operation == "提权" && timeline.events[0].detail == "sudo guzhe → root")
+waitFor { (try? JSONDecoder().decode([FileAuditRecord].self, from: Data(contentsOf: timelineURL)))?.count == 1 }
+let reopened = SecurityTimeline(url: timelineURL)
+precondition(reopened.events.first?.id == shared && reopened.events.first?.category == "security")
+reopened.ingest([login])
+precondition(reopened.events.count == 1, "Reloaded IDs still deduplicate")
+timeline.clear()
+waitFor { (try? JSONDecoder().decode([FileAuditRecord].self, from: Data(contentsOf: timelineURL)))?.isEmpty == true }
+print("PASS: security timeline merge, deduplication, persistence and retention")

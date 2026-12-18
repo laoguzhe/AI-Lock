@@ -279,6 +279,137 @@ final class CoreTests: XCTestCase {
         XCTAssertNoThrow(try AuditProtectionPolicy(mode: .off, directories: [], files: [], exceptions: []).validated())
     }
 
+    func testProtectionPolicyCoversAgentSocketsAndRestrictedCommands() throws {
+        var settings = AuditProtectionSettings()
+        settings.mode = .enforce
+        let policy = try settings.policy(home: "/Users/test").validated()
+        // Default categories: ssh-agent and privilege commands on; docker, keychain, launchctl and osascript off.
+        XCTAssertEqual(policy.decision(.socket("/private/var/run/com.apple.launchd.dEIUEUn9dz/Listeners"), executable: "/usr/bin/ssh-add", attributedToAI: true), .deny)
+        XCTAssertEqual(policy.decision(.socket("/private/tmp/com.apple.launchd.abc123/Listeners"), executable: "/usr/bin/ssh-add", attributedToAI: true), .deny)
+        XCTAssertEqual(policy.decision(.socket("/System/Volumes/Data/Users/test/.gnupg/S.gpg-agent.ssh"), executable: "/usr/bin/gpg", attributedToAI: true), .deny, "Firmlinked path and gpg-agent name prefix")
+        XCTAssertEqual(policy.decision(.socket("/private/var/run/com.apple.launchd.dEIUEUn9dz/Listeners"), executable: "/usr/bin/ssh", attributedToAI: true), .allow, "ssh stays excepted so git push keeps working")
+        XCTAssertEqual(policy.decision(.socket("/private/var/run/com.apple.launchd.dEIUEUn9dz/Render"), executable: "/usr/bin/ssh-add", attributedToAI: true), .allow, "Other launchd sockets in the same directory are not agents")
+        XCTAssertEqual(policy.decision(.socket("/private/var/run/docker.sock"), executable: "/usr/local/bin/docker", attributedToAI: true), .allow, "Docker socket is opt-in")
+        XCTAssertEqual(policy.decision(.socket("/private/var/run/mDNSResponder"), executable: "/usr/bin/curl", attributedToAI: true), .allow)
+        XCTAssertEqual(policy.decision(.socket("/Users/test/.ssh/agent.sock"), executable: "/usr/bin/ssh-add", attributedToAI: true), .deny, "A socket inside a protected folder is covered by the folder rule")
+        XCTAssertEqual(policy.decision(.exec("/usr/bin/sudo"), executable: "/bin/zsh", attributedToAI: true), .deny)
+        XCTAssertEqual(policy.decision(.exec("/usr/bin/sudo"), executable: "/bin/zsh", attributedToAI: false), .allow)
+        XCTAssertEqual(policy.decision(.exec("/usr/bin/security"), executable: "/bin/zsh", attributedToAI: true), .allow, "Keychain commands are opt-in because Claude Code uses security itself")
+        XCTAssertEqual(policy.decision(.exec("/bin/launchctl"), executable: "/bin/zsh", attributedToAI: true), .allow)
+        settings.categories += [.dockerSocket, .credentialCommands, .systemConfigurationCommands, .automationCommands]
+        let full = try settings.policy(home: "/Users/test").validated()
+        XCTAssertEqual(full.decision(.socket("/Users/test/.colima/default/docker.sock"), executable: "/usr/local/bin/docker", attributedToAI: true), .deny)
+        XCTAssertEqual(full.decision(.exec("/usr/bin/osascript"), executable: "/bin/zsh", attributedToAI: true), .deny)
+        XCTAssertEqual(full.decision(.exec("/bin/launchctl"), executable: "/bin/zsh", attributedToAI: true), .deny)
+        XCTAssertEqual(full.decision(.exec("/bin/ls"), executable: "/bin/zsh", attributedToAI: true), .allow)
+        XCTAssertTrue(AuditNotableCommands.all.isSuperset(of: full.executables))
+        // Startup item folders: reading is allowed, every modifying access is denied; the system folders are two levels deep.
+        XCTAssertEqual(policy.decision(.read(["/Users/test/Library/LaunchAgents/com.example.plist"]), executable: "/bin/cat", attributedToAI: true), .allow)
+        XCTAssertEqual(policy.decision(.files(["/Users/test/Library/LaunchAgents/com.example.plist"]), executable: "/usr/bin/tee", attributedToAI: true), .deny)
+        XCTAssertEqual(policy.decision(.files(["/tmp/com.example.plist", "/Library/LaunchDaemons/com.example.plist"]), executable: "/bin/cp", attributedToAI: true), .deny)
+        XCTAssertEqual(policy.decision(.files(["/Users/test/Library/LaunchAgents/com.example.plist", "/tmp/gone"]), executable: "/bin/mv", attributedToAI: true), .deny)
+        XCTAssertEqual(policy.decision(.read(["/Users/test/.ssh/id_rsa"]), executable: "/bin/cat", attributedToAI: true), .deny, "Credential folders deny reads too")
+        XCTAssertEqual(policy.decision(.files(["/Users/test/Library/Preferences/x.plist"]), executable: "/usr/bin/tee", attributedToAI: true), .allow)
+        XCTAssertEqual(try JSONDecoder().decode(AuditProtectionPolicy.self, from: Data(#"{"mode":"enforce","directories":["/Users/test/.ssh"],"files":[],"exceptions":[]}"#.utf8)).writeDirectories, [])
+        XCTAssertNoThrow(try AuditProtectionPolicy(mode: .enforce, directories: [], files: [], exceptions: [], writeDirectories: ["/Library/LaunchAgents"]).validated())
+        XCTAssertThrowsError(try AuditProtectionPolicy(mode: .enforce, directories: [], files: [], exceptions: [], writeDirectories: ["/Library"]).validated())
+        // Round trip, and a policy from an older host without socket/command keys still decodes.
+        XCTAssertEqual(try JSONDecoder().decode(AuditProtectionPolicy.self, from: JSONEncoder().encode(full)), full)
+        let legacy = try JSONDecoder().decode(AuditProtectionPolicy.self, from: Data(#"{"mode":"enforce","directories":["/Users/test/.ssh"],"files":[],"exceptions":[]}"#.utf8))
+        XCTAssertEqual(legacy.sockets, [])
+        XCTAssertEqual(legacy.executables, [])
+        XCTAssertEqual(try legacy.validated().decision(.exec("/usr/bin/sudo"), executable: "/bin/zsh", attributedToAI: true), .allow)
+        // Commands or sockets alone are a valid policy; relative command paths are not.
+        XCTAssertNoThrow(try AuditProtectionPolicy(mode: .enforce, directories: [], files: [], exceptions: [], executables: ["/usr/bin/sudo"]).validated())
+        XCTAssertThrowsError(try AuditProtectionPolicy(mode: .enforce, directories: [], files: [], exceptions: [], executables: ["sudo"]).validated())
+        XCTAssertThrowsError(try AuditProtectionPolicy(mode: .enforce, directories: [], files: [], exceptions: [], sockets: [AuditSocketRule(prefix: "relative", name: "")]).validated())
+        XCTAssertThrowsError(try AuditProtectionPolicy(mode: .enforce, directories: [], files: [], exceptions: [], sockets: [AuditSocketRule(prefix: "/private/var/run/x", name: "a/b")]).validated())
+    }
+
+    func testBehaviorRecordsCarryTheirOwnReason() throws {
+        let base: [String: Any] = ["eventID": UUID().uuidString, "executable": "/bin/zsh", "receivedAt": Date().timeIntervalSince1970, "pid": 7,
+                                   "attribution": "descendant", "aiRootKey": "1@2", "aiRootPID": 1, "aiRootExecutable": "/Users/u/.local/bin/claude", "lineage": ["claude", "zsh"]]
+        let exec = try XCTUnwrap(FileAuditRecord(base.merging(["kind": "exec", "path": "/usr/bin/sudo", "detail": "launchctl", "cwd": "/Users/u/project", "tty": "/dev/ttys003"]) { $1 }))
+        XCTAssertTrue(exec.isBehavior)
+        XCTAssertEqual(exec.operation, "执行命令")
+        XCTAssertEqual(exec.sensitiveReason, "提权 / 账户命令")
+        XCTAssertEqual(exec.detail, "launchctl")
+        XCTAssertEqual(exec.processMetadata["cwd"], "/Users/u/project")
+        XCTAssertEqual(exec.processMetadata["tty"], "/dev/ttys003")
+        XCTAssertTrue(exec.isAI)
+        let socket = try XCTUnwrap(FileAuditRecord(base.merging(["kind": "socket", "path": "/private/var/run/com.apple.launchd.x/Listeners"]) { $1 }))
+        XCTAssertEqual(socket.sensitiveReason, "凭据代理 / 容器 socket")
+        let deniedExec = try XCTUnwrap(FileAuditRecord(base.merging(["kind": "auth", "authEvent": "exec", "decision": "denied", "path": "/usr/bin/sudo"]) { $1 }))
+        XCTAssertTrue(deniedExec.isBehavior)
+        XCTAssertEqual(deniedExec.actionTitle, "执行命令")
+        XCTAssertEqual(deniedExec.sensitiveReason, "提权 / 账户命令")
+        XCTAssertTrue(deniedExec.explanation.contains("受限命令"))
+        let clone = try XCTUnwrap(FileAuditRecord(base.merging(["kind": "clone", "path": "/Users/u/.ssh/id_ed25519", "destinationPath": "/tmp/k"]) { $1 }))
+        XCTAssertFalse(clone.isBehavior)
+        XCTAssertEqual(clone.operation, "克隆")
+        XCTAssertEqual(clone.sensitiveReason, "密钥目录")
+        // Behaviour events survive retention trimming like other sensitive records, and round-trip the detail field.
+        let kept = AuditRetention.trim([exec, clone], limit: 1)
+        XCTAssertEqual(kept.count, 1)
+        let decoded = try JSONDecoder().decode([FileAuditRecord].self, from: JSONEncoder().encode([exec]))
+        XCTAssertEqual(decoded.first?.detail, "launchctl")
+        XCTAssertEqual(decoded.first?.sensitiveReason, "提权 / 账户命令")
+    }
+
+    func testProcessSnapshotDescriptorsAndNodeLookup() throws {
+        // A minimal row from an older extension decodes; derived flags read the optional fields safely.
+        let minimal = try JSONDecoder().decode(AuditProcessDescriptor.self, from: Data(#"{"pid":7,"parentPID":1,"uid":501,"start":9,"executable":"/bin/zsh"}"#.utf8))
+        XCTAssertEqual(minimal.id, "7@9")
+        XCTAssertFalse(minimal.isUnsigned, "Unknown identity is not reported as unsigned")
+        XCTAssertFalse(minimal.isAdHoc)
+        XCTAssertFalse(minimal.isAttributedToAI)
+        var described = minimal
+        described.identitySource = "security"; described.signingID = ""; described.teamID = ""; described.codeSigningFlags = 0x2
+        XCTAssertTrue(described.isUnsigned)
+        XCTAssertTrue(described.isAdHoc)
+        described.aiRootPID = 3
+        XCTAssertTrue(described.isAttributedToAI)
+        let snapshot = AuditProcessSnapshot(generatedAt: 1, portsScannedAt: nil, processes: [described])
+        XCTAssertEqual(try JSONDecoder().decode(AuditProcessSnapshot.self, from: JSONEncoder().encode(snapshot)), snapshot)
+        // nodesByPID prefers the tracked instance over the baseline entry and the newest pidversion.
+        let tree = AuditProcessTree()
+        tree.reset(baseline: [AuditBaselineProcess(pid: 70, ppid: 1, executable: "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT", script: nil, start: 100),
+                              AuditBaselineProcess(pid: 80, ppid: 1, executable: "/usr/bin/vim", script: nil, start: 300)], startedAt: 1_000)
+        _ = tree.resolve(facts(70, 2, "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT", start: 100))
+        tree.exec(from: facts(90, 1, "/bin/zsh", start: 2_000), to: facts(90, 2, "/usr/bin/sudo", start: 2_000))
+        let nodes = tree.nodesByPID()
+        XCTAssertEqual(nodes[70]?.root?.id, "70@100")
+        XCTAssertEqual(nodes[80]?.executable, "/usr/bin/vim")
+        XCTAssertEqual(nodes[90]?.executable, "/usr/bin/sudo")
+        XCTAssertNil(nodes[91])
+    }
+
+    func testProcessTreeUsesEnvironmentMarkerAndInheritsWorkingDirectory() {
+        let tree = AuditProcessTree()
+        tree.reset(baseline: [], startedAt: 1_000_000)
+        XCTAssertTrue(AuditAIRules.environmentMarker(name: "CLAUDECODE"))
+        XCTAssertFalse(AuditAIRules.environmentMarker(name: "CLAUDE_CONFIG_DIR"), "User-exported configuration variables must not mark processes")
+        XCTAssertEqual(AuditAIRules.evidence(executable: "/opt/homebrew/bin/node", signingID: "", script: "/tmp/app.js", environment: "CLAUDECODE"), "environment")
+        XCTAssertEqual(AuditAIRules.evidence(executable: "/Users/u/.local/bin/claude", signingID: "", script: nil, environment: "CLAUDECODE"), "executable", "Name rules win over the environment")
+        var agent = facts(500, 1, "/opt/homebrew/bin/node", start: 2_000_000)
+        agent.environment = "CLAUDECODE"; agent.cwd = "/Users/u/project"
+        let root = tree.resolve(agent)
+        XCTAssertEqual(root.kind, "self")
+        XCTAssertEqual(root.root?.evidence, "environment")
+        XCTAssertEqual(root.cwd, "/Users/u/project")
+        // fork inherits cwd; exec without a cwd keeps it; exec with a cwd replaces it.
+        tree.fork(parent: agent, child: facts(501, 1, "/opt/homebrew/bin/node", parent: agent.key, start: 3_000_000))
+        tree.exec(from: facts(501, 1, "/opt/homebrew/bin/node", parent: agent.key, start: 3_000_000), to: facts(501, 2, "/bin/zsh", parent: agent.key, start: 3_000_000))
+        let shell = tree.resolve(facts(501, 2, "/bin/zsh", parent: agent.key, start: 3_000_000))
+        XCTAssertEqual(shell.kind, "descendant")
+        XCTAssertEqual(shell.cwd, "/Users/u/project")
+        var moved = facts(501, 3, "/usr/bin/sudo", parent: agent.key, start: 3_000_000)
+        moved.cwd = "/Users/u/other"
+        tree.exec(from: facts(501, 2, "/bin/zsh", parent: agent.key, start: 3_000_000), to: moved)
+        XCTAssertEqual(tree.resolve(moved).cwd, "/Users/u/other")
+        XCTAssertNil(tree.resolve(facts(600, 1, "/opt/homebrew/bin/node", start: 2_500_000)).root, "Without a marker a plain node process stays unattributed")
+    }
+
     func testWholeMachineFocusAndRepeatFilter() {
         XCTAssertTrue(AuditFocus.keeps(kind: "open", path: "/Users/u/.ssh/id_rsa", modified: nil, sensitive: true, attributed: false))
         XCTAssertFalse(AuditFocus.keeps(kind: "open", path: "/Users/u/notes.txt", modified: nil, sensitive: false, attributed: false))

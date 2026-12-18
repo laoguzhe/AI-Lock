@@ -14,6 +14,8 @@ struct MonitoredProcess: Identifiable {
     var ports: [Int] = []
     var networkDown: Double = 0
     var networkUp: Double = 0
+    /// Signing identity, AI attribution and lineage from the audit extension; nil without the extension.
+    var identity: AuditProcessDescriptor? = nil
 
     var id: Int32 { pid }
 }

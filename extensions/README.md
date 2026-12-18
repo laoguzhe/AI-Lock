@@ -73,6 +73,28 @@ CLI 模式仍需显式绝对目录（`/` 为全机模式），向 stdout 输出 
 5. 保护选演练：Agent 再读虚构文件应成功，并记录“演练拦截”；切到拦截：应收到 Operation not permitted，并记录“已拦截”；`cp`、`ln`、`mv` 同一文件同样被拒；普通终端不受影响；`ssh -T git@github.com` 在默认例外下仍可用。
 6. 停止审计后拦截应立即解除；大量编译期间检查交付遗漏和序列缺口提示是否可见。
 
+### 2026-12-18 ES 能力扩展
+
+**NOTIFY 清单补齐**：新增 CLONE / COPYFILE / LINK / EXCHANGEDATA / TRUNCATE，与 AUTH 清单一致；`cp -c`、clonefile 和硬链接复制敏感文件不再只在保护开启时可见。
+
+**进程行为事件（只记录 AI 进程树）**：执行值得注意的命令（`AuditNotableCommands`：sudo / su / dscl / sysadminctl / visudo、security / ssh-add、launchctl / profiles / spctl / tccutil / nvram / systemsetup / kmutil / csrutil / crontab、osascript / xattr；只存命令路径和首个不含空白的子命令，不存参数值）、UIPC_CONNECT（连接本机 socket）、SIGNAL（目标不在同一 AI 树）、SETUID 到 root、GET_TASK / REMOTE_THREAD_CREATE / TRACE（目标不在同一 AI 树）、DELETEEXTATTR 删除 `com.apple.quarantine`。事件类型 `exec / socket / signal / privilege / inject / dequarantine`，不经重复过滤；目录会话只收路径落在目录内的行为事件。
+
+**AI 识别补充**：名称规则不命中时，EXEC 事件扫描环境变量名（`AuditAIRules.environmentMarkers`，如 `CLAUDECODE`、`CURSOR_TRACE_ID`），命中则作为证据 `environment` 建立 AI 根；只记录变量名。事件附带进程的 `cwd`（exec 时记录，fork 继承）与 `tty`。
+
+**保护策略扩展**（`AuditProtectionPolicy` 新增 `sockets` / `executables` / `writeDirectories`，旧版策略缺少这些键仍可解码）：
+- 受限命令：AUTH_EXEC 按目标可执行文件字面路径静音，只收所选命令；AI 树执行时按模式拒绝或记录。默认只开提权类；security 默认关闭，因为 Claude Code 自身用它读写钥匙串。
+- 密钥代理与容器 socket：AUTH_UIPC_CONNECT 按前缀静音（launchd 的 ssh-agent 目录名随机，规则为前缀 + 文件名前缀），覆盖 ssh-agent、gpg-agent、1Password 代理，Docker / Colima / OrbStack / Rancher socket 单独一类默认关闭。`/usr/bin/ssh` 默认例外，git push 不受影响。
+- 只限写入的启动项目录：`~/Library/LaunchAgents`、`/Library/LaunchAgents`、`/Library/LaunchDaemons`。AUTH_OPEN 按 `fflag & FWRITE` 区分只读与写入，只读放行；创建、改写、重命名、链接、复制、删除、截断拒绝。
+- 例外列表仍按发起进程的可执行路径匹配，对三类规则一致。
+
+**系统安全事件（全机，不限 AI）**：BTM_LAUNCH_ITEM_ADD / REMOVE（归属到 instigator 或注册应用，含类型、legacy、MDM、uid、可执行路径）、SUDO / SU、MOUNT / UNMOUNT、KEXTLOAD、AUTHENTICATION、LOGIN_LOGIN / LOGOUT、LW_SESSION_*、SCREENSHARING_ATTACH / DETACH、OPENSSH_LOGIN / LOGOUT、PROFILE_ADD / REMOVE、OD_*（用户、用户组、密码、启停用）、XP_MALWARE_DETECTED / REMEDIATED；macOS 15 起 GATEKEEPER_USER_OVERRIDE，15.4 起 TCC_MODIFY，这两项单独 `es_subscribe` 并做运行时版本判断。事件带 `category: security`，同时投递给文件审计会话和遥测会话；主应用合并去重后保存在 `security-timeline.json`（7 天、3000 条）。
+
+**遥测模式**：IPC 新增 `configureTelemetry(_:)`、`processSnapshot`、`connectionSnapshot`。开启遥测的会话让 NOTIFY 客户端常驻，但只订阅 EXEC / FORK / EXIT、行为与系统事件；文件事件只在有审计根目录时通过 `es_subscribe` 追加，最后一个根目录停止时 `es_unsubscribe`。`processSnapshot` 以 root 枚举全部进程：pid、ppid、uid、启动时间、可执行路径、前 16 个参数（每个截 256 字符）、签名 ID / Team ID / 平台标记 / 签名标志（ES 在 exec 时记录的优先，早于客户端的进程通过 Security 框架按运行代码读取并缓存，每次快照最多 40 次查询）、AI 归属与派生链、cwd / tty、监听端口（每 10 秒重扫）。快照 1 秒内复用；`connectionSnapshot` 枚举全部进程的 TCP / UDP socket（含 LISTEN 与未连接 UDP），2 秒内复用。主应用进程页与网络活动页在扩展可用时改用这两个快照，不可用时回退到 libproc / lsof，失败后 60 秒再试。
+
+**订阅保护**：核心生命周期事件订阅失败才算失败；行为、系统和版本化事件分别订阅，单个类型不被内核接受不影响其他。
+
+验收补充（只用虚构文件）：在 Agent 中执行 `ssh-add -l` 应出现 `socket` 事件，开启拦截后应被拒绝而 `ssh -T git@github.com` 仍可用；`sudo -n true` 应出现 `privilege` 事件并在受限命令拦截下被拒绝；向 `~/Library/LaunchAgents` 写入 plist 应被拒绝而 `ls` 该目录成功，系统设置里新增登录项应在「最近启动项变更」出现；锁屏再解锁应在安全事件中出现会话事件；进程页应显示签名 Team ID 与 AI 归属，网络活动页状态应显示「审计扩展提供全机连接」。
+
 ## Content Filter
 
 NEFilterDataProvider 通过 `vendorConfiguration.policyData` 收取带 UUID 版本的规则；保留旧 `blockedHosts` 配置的读取兼容。至多 256 条全局精确主机/IP 和 128 条应用规则。拒绝通配符、URL、端口及畸形主机；无效配置启动失败。只读取连接元数据，不订阅或解密载荷。

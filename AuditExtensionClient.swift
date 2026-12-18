@@ -1,6 +1,218 @@
 import Foundation
 import Combine
 
+/// System-wide security events (logins, sudo, screen sharing, profiles, startup items, XProtect…) merged from
+/// every extension session and kept on disk for 7 days. Not tied to the AI focus of the file audit.
+final class SecurityTimeline: ObservableObject {
+    static let shared = SecurityTimeline()
+    static let limit = 3000
+    @Published private(set) var events: [FileAuditRecord] = []
+    @Published private(set) var status = "本地安全事件：最近 7 天"
+    private let url: URL
+    private let queue = DispatchQueue(label: "com.laogu.ailock.security-timeline")
+    private var known = Set<UUID>()
+    private var persistScheduled = false
+    init(url: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("AILock/security-timeline.json")) {
+        self.url = url
+        if FileManager.default.fileExists(atPath: url.path), let data = try? Data(contentsOf: url), data.count <= 16 * 1024 * 1024,
+           let stored = try? JSONDecoder().decode([FileAuditRecord].self, from: data) {
+            events = Self.retained(stored)
+            known = Set(events.map(\.id))
+        }
+    }
+    private static func retained(_ records: [FileAuditRecord]) -> [FileAuditRecord] {
+        let cutoff = Date().addingTimeInterval(-7 * 86400)
+        return Array(records.filter { $0.date > cutoff }.sorted { $0.date > $1.date }.prefix(limit))
+    }
+    /// Newest first; duplicates from the audit and telemetry sessions share the extension's event ID.
+    func ingest(_ records: [FileAuditRecord]) {
+        let fresh = records.filter { $0.isSecurity && known.insert($0.id).inserted }
+        guard !fresh.isEmpty else { return }
+        events = Self.retained(fresh + events)
+        schedulePersist()
+    }
+    func clear() { events = []; known = []; persist() }
+    private func schedulePersist() {
+        guard !persistScheduled else { return }
+        persistScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.persistScheduled = false; self?.persist() }
+    }
+    private func persist() {
+        let snapshot = events, url = url
+        queue.async { [weak self] in
+            do {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                try JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                DispatchQueue.main.async { self?.status = "本地安全事件：最近 7 天" }
+            } catch { DispatchQueue.main.async { self?.status = "安全事件保存失败：" + error.localizedDescription } }
+        }
+    }
+}
+
+/// Lightweight telemetry session with the audit extension: process identity for the process page and the
+/// security timeline, without file auditing. Optional: when the extension is not installed or approved the
+/// pages keep their local sampling, and this client backs off instead of retrying hard. Owners are page names;
+/// the connection lives while at least one owner holds it.
+final class ProcessTelemetryClient: ObservableObject {
+    static let shared = ProcessTelemetryClient()
+    @Published private(set) var snapshot: AuditProcessSnapshot?
+    @Published private(set) var status = "未连接审计扩展；使用本地采样"
+    @Published private(set) var connected = false
+    private var connection: NSXPCConnection?
+    private var generation = UUID()
+    private var owners = Set<String>()
+    private var timer: Timer?
+    private var fetching = false
+    private var fetchingEvents = false
+    private var fetchingConnections = false
+    private var cursor = "0"
+    private var retryAt: TimeInterval = 0
+    private let retryInterval: TimeInterval = 60
+    private var wantsSnapshot: Bool { owners.contains("processes") }
+    private var wantsConnections: Bool { owners.contains("network") }
+    /// Latest socket table from the extension; guarded because the observation service reads it from its own queue.
+    private let connectionsLock = NSLock()
+    private var latestConnections: (at: TimeInterval, snapshot: AuditConnectionSnapshot)?
+
+    /// The extension's socket table when it is fresh; nil tells the observation service to use lsof.
+    func freshConnectionSnapshot(maxAge: TimeInterval = 6) -> AuditConnectionSnapshot? {
+        connectionsLock.lock(); defer { connectionsLock.unlock() }
+        guard let latestConnections, ProcessInfo.processInfo.systemUptime - latestConnections.at <= maxAge else { return nil }
+        return latestConnections.snapshot
+    }
+
+    func acquire(_ owner: String) {
+        owners.insert(owner)
+        if timer == nil {
+            let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.tick() }
+            self.timer = timer; RunLoop.main.add(timer, forMode: .common)
+        }
+        tick()
+    }
+
+    func release(_ owner: String) {
+        owners.remove(owner)
+        if owner == "processes" { snapshot = nil }
+        if owner == "network" { connectionsLock.lock(); latestConnections = nil; connectionsLock.unlock() }
+        guard owners.isEmpty else { return }
+        timer?.invalidate(); timer = nil
+        disconnect(status: "进程遥测已停止")
+    }
+
+    /// Kept for callers that drive their own refresh loop; equivalent to one timer tick.
+    func refresh() { tick() }
+
+    func stop() { release("processes") }
+
+    private func tick() {
+        guard !owners.isEmpty else { return }
+        if connection == nil {
+            guard ProcessInfo.processInfo.systemUptime >= retryAt else { return }
+            connect()
+            return
+        }
+        if wantsSnapshot { fetch() }
+        if wantsConnections { fetchConnections() }
+        fetchEvents()
+    }
+
+    private func fetchConnections() {
+        guard connected, !fetchingConnections, let connection else { return }
+        let current = generation; fetchingConnections = true
+        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ [weak self] error in DispatchQueue.main.async {
+            guard let self, self.generation == current else { return }
+            self.disconnect(status: "进程遥测中断：" + error.localizedDescription)
+            self.retryAt = ProcessInfo.processInfo.systemUptime + self.retryInterval
+        } }) as? AILockAuditIPC else { return }
+        proxy.connectionSnapshot { [weak self] data, _ in DispatchQueue.main.async {
+            guard let self, self.generation == current else { return }
+            self.fetchingConnections = false
+            guard let data, data.count <= 32 * 1024 * 1024, let snapshot = try? JSONDecoder().decode(AuditConnectionSnapshot.self, from: data) else { return }
+            self.connectionsLock.lock(); self.latestConnections = (ProcessInfo.processInfo.systemUptime, snapshot); self.connectionsLock.unlock()
+        } }
+    }
+
+    /// Rows are matched by PID and start time so a reused PID never inherits another process's identity.
+    func descriptor(for pid: pid_t, start: Date?) -> AuditProcessDescriptor? {
+        guard let descriptor = snapshot?.processes.first(where: { $0.pid == pid }), let start else { return nil }
+        let expected = Int64((start.timeIntervalSince1970 * 1_000_000).rounded())
+        return abs(descriptor.start - expected) <= 1_000 ? descriptor : nil
+    }
+
+    private func connect() {
+        guard let team = AuditIPCIdentity.team() else { status = "进程遥测需要有效团队签名"; retryAt = .infinity; return }
+        let current = UUID(); generation = current
+        let connection = NSXPCConnection(machServiceName: team + "." + AuditIPCIdentity.bundleID, options: .privileged)
+        connection.setCodeSigningRequirement(AuditIPCIdentity.requirement(bundleID: AuditIPCIdentity.bundleID, team: team))
+        connection.remoteObjectInterface = NSXPCInterface(with: AILockAuditIPC.self)
+        let failed: (String) -> Void = { [weak self] message in DispatchQueue.main.async {
+            guard let self, self.generation == current else { return }
+            self.disconnect(status: message)
+            self.retryAt = ProcessInfo.processInfo.systemUptime + self.retryInterval
+        } }
+        connection.interruptionHandler = { failed("进程遥测连接中断；使用本地采样") }
+        connection.invalidationHandler = { failed("未连接审计扩展；使用本地采样") }
+        self.connection = connection; connection.resume()
+        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ failed("未连接审计扩展；使用本地采样（\($0.localizedDescription)）") }) as? AILockAuditIPC else { failed("审计服务不可用"); return }
+        status = "正在连接审计扩展…"
+        proxy.configureTelemetry(true) { [weak self] success, message in DispatchQueue.main.async {
+            guard let self, self.generation == current else { return }
+            guard success else { failed(message); return }
+            self.connected = true; self.status = message; self.cursor = "0"
+            if self.wantsSnapshot { self.fetch() }
+            if self.wantsConnections { self.fetchConnections() }
+            self.fetchEvents()
+        } }
+    }
+
+    /// Security events delivered to this telemetry session; file events never arrive here.
+    private func fetchEvents() {
+        guard connected, !fetchingEvents, let connection else { return }
+        let current = generation; fetchingEvents = true
+        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ [weak self] error in DispatchQueue.main.async {
+            guard let self, self.generation == current else { return }
+            self.disconnect(status: "进程遥测中断：" + error.localizedDescription)
+            self.retryAt = ProcessInfo.processInfo.systemUptime + self.retryInterval
+        } }) as? AILockAuditIPC else { return }
+        proxy.fetch(after: cursor) { [weak self] data, _ in DispatchQueue.main.async {
+            guard let self, self.generation == current else { return }
+            self.fetchingEvents = false
+            guard let data, data.count <= 16 * 1024 * 1024, let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let cursor = payload["cursor"] as? String, let events = payload["events"] as? [[String: Any]] else { return }
+            self.cursor = cursor
+            SecurityTimeline.shared.ingest(events.compactMap { FileAuditRecord($0) })
+            if events.count == 500 { DispatchQueue.main.async { [weak self] in self?.fetchEvents() } }
+        } }
+    }
+
+    private func fetch() {
+        guard connected, !fetching, let connection else { return }
+        let current = generation; fetching = true
+        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ [weak self] error in DispatchQueue.main.async {
+            guard let self, self.generation == current else { return }
+            self.disconnect(status: "进程遥测中断：" + error.localizedDescription)
+            self.retryAt = ProcessInfo.processInfo.systemUptime + self.retryInterval
+        } }) as? AILockAuditIPC else { return }
+        proxy.processSnapshot { [weak self] data, failure in DispatchQueue.main.async {
+            guard let self, self.generation == current else { return }
+            self.fetching = false
+            guard let data, data.count <= 32 * 1024 * 1024, let snapshot = try? JSONDecoder().decode(AuditProcessSnapshot.self, from: data) else {
+                self.status = failure ?? "进程遥测返回的数据无效"; return
+            }
+            self.snapshot = snapshot
+            self.status = "审计扩展提供签名身份与 AI 归属"
+        } }
+    }
+
+    private func disconnect(status: String) {
+        generation = UUID(); fetching = false; fetchingEvents = false; fetchingConnections = false; connected = false
+        connectionsLock.lock(); latestConnections = nil; connectionsLock.unlock()
+        connection?.invalidationHandler = nil; connection?.interruptionHandler = nil; connection?.invalidate(); connection = nil
+        self.status = status
+    }
+}
+
 /// Connects only after an explicit UI action. Both peers require the same Team ID.
 final class AuditExtensionClient: ObservableObject {
     static let shared = AuditExtensionClient()
@@ -204,6 +416,7 @@ final class AuditExtensionClient: ObservableObject {
             }
         }
         if !newLines.isEmpty { lines = Array((newLines.reversed() + lines).prefix(500)) }
+        SecurityTimeline.shared.ingest(newFiles)
         if gaps.count > 20 { gaps = Array(gaps.suffix(20)) }
         if pendingFiltered > 0 { filtered &+= pendingFiltered; pendingFiltered = 0 }
         if !newFiles.isEmpty { self.events = AuditRetention.trim(newFiles.reversed() + self.events, limit: Self.eventLimit) }

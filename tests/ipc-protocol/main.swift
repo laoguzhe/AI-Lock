@@ -8,6 +8,16 @@ final class TestService: NSObject, AILockAuditIPC {
     func fetch(after cursor: String, reply: @escaping (Data?, String?) -> Void) {
         do { reply(try buffer.snapshot(after: UInt64(cursor) ?? 0, extra: ["filtered": "3"]), nil) } catch { reply(nil, error.localizedDescription) }
     }
+    var telemetry = false
+    func configureTelemetry(_ enabled: Bool, reply: @escaping (Bool, String) -> Void) { telemetry = enabled; reply(true, enabled ? "on" : "off") }
+    func processSnapshot(reply: @escaping (Data?, String?) -> Void) {
+        guard telemetry else { reply(nil, "telemetry off"); return }
+        reply(Data(#"{"generatedAt":1.5,"portsScannedAt":null,"processes":[{"pid":42,"parentPID":1,"uid":501,"start":7,"executable":"/bin/zsh","listeningPorts":[8080]}]}"#.utf8), nil)
+    }
+    func connectionSnapshot(reply: @escaping (Data?, String?) -> Void) {
+        guard telemetry else { reply(nil, "telemetry off"); return }
+        reply(Data(#"{"generatedAt":2.5,"connections":[{"pid":42,"start":7,"executable":"/bin/zsh","protocolName":"TCP","local":"*:8080","remote":"*","state":"LISTEN","descriptor":5}]}"#.utf8), nil)
+    }
 }
 final class TestListener: NSObject, NSXPCListenerDelegate {
     let service = TestService()
@@ -47,6 +57,26 @@ check("protection policy data crosses NSXPC transport") { protectionApplied && d
 var stopped = false
 proxy.configure(root: nil) { ok, value in DispatchQueue.main.async { stopped = ok && value == "stopped" } }
 check("nil root stops and clears a session through NSXPC") { stopped }
+var snapshotRefused = false
+proxy.processSnapshot { data, error in DispatchQueue.main.async { snapshotRefused = data == nil && error == "telemetry off" } }
+check("process snapshot is refused until telemetry is enabled") { snapshotRefused }
+var telemetryOn = false
+proxy.configureTelemetry(true) { ok, value in DispatchQueue.main.async { telemetryOn = ok && value == "on" } }
+check("telemetry toggle crosses NSXPC transport") { telemetryOn && delegate.service.telemetry }
+var snapshotDelivered = false
+proxy.processSnapshot { data, error in DispatchQueue.main.async {
+    let payload = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    let first = (payload?["processes"] as? [[String: Any]])?.first
+    snapshotDelivered = error == nil && first?["pid"] as? Int == 42 && (first?["listeningPorts"] as? [Int]) == [8080]
+} }
+check("process snapshot data crosses NSXPC transport") { snapshotDelivered }
+var connectionsDelivered = false
+proxy.connectionSnapshot { data, error in DispatchQueue.main.async {
+    let payload = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    let first = (payload?["connections"] as? [[String: Any]])?.first
+    connectionsDelivered = error == nil && first?["state"] as? String == "LISTEN" && first?["descriptor"] as? Int == 5
+} }
+check("connection snapshot data crosses NSXPC transport") { connectionsDelivered }
 
 final class HealthFixture: NSObject, AILockFilterHealthIPC {
     var revision = ""

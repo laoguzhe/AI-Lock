@@ -5,6 +5,7 @@ final class AuditIPCSession: NSObject, AILockAuditIPC {
     weak var service: AuditIPCService?
     let events = AuditEventBuffer(capacity: 5000)
     fileprivate var root: String?
+    fileprivate var telemetry = false
     fileprivate var generation = UUID()
     fileprivate var filtered: UInt64 = 0
     fileprivate var protection: AuditProtectionPolicy?
@@ -16,15 +17,20 @@ final class AuditIPCSession: NSObject, AILockAuditIPC {
         let filtered = service?.takeFiltered(self) ?? 0
         do { reply(try events.snapshot(after: cursor, limit: 500, extra: ["filtered": String(filtered)]), nil) } catch { reply(nil, error.localizedDescription) }
     }
+    func configureTelemetry(_ enabled: Bool, reply: @escaping (Bool, String) -> Void) { service?.configureTelemetry(self, enabled: enabled, reply: reply) }
+    func processSnapshot(reply: @escaping (Data?, String?) -> Void) { service?.processSnapshot(self, reply: reply) }
+    func connectionSnapshot(reply: @escaping (Data?, String?) -> Void) { service?.connectionSnapshot(self, reply: reply) }
 }
 
 /// Signed host connections own independent roots and bounded in-memory windows. One NOTIFY client feeds the
 /// process tree for every session; an optional AUTH client only sees protected paths via inverted target muting.
+/// Telemetry-only sessions keep the client alive with lifecycle and system events but no file events.
 final class AuditIPCService: NSObject, NSXPCListenerDelegate {
     private let listener: NSXPCListener
     private let team: String
     private let queue = DispatchQueue(label: "com.laogu.ailock.audit-configuration")
     private let samplerQueue = DispatchQueue(label: "com.laogu.ailock.audit-network", qos: .utility)
+    private let snapshotQueue = DispatchQueue(label: "com.laogu.ailock.audit-snapshot", qos: .userInitiated)
     private let lock = NSLock()
     private let tree = AuditProcessTree()
     private let repeats = AuditRepeatFilter()
@@ -32,11 +38,17 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
     private var stamp: UInt64 = 0
     // Touched only on `queue`.
     private var client: OpaquePointer?
+    private var fileEventsSubscribed = false
     private var protectionClient: OpaquePointer?
     private var activeProtection: AuditProtectionPolicy?
     private var sampler: DispatchSourceTimer?
     // Touched only on `samplerQueue`.
     private var knownSockets: [String: Set<String>] = [:]
+    // Touched only on `snapshotQueue`.
+    private var identityCache: [String: AuditSystemProbe.CodeIdentity?] = [:]
+    private var portCache: (at: Int64, ports: [String: [Int]])?
+    private var lastSnapshot: (at: Int64, data: Data)?
+    private var lastConnections: (at: Int64, data: Data)?
 
     init(team: String, serviceName: String) { self.team = team; listener = NSXPCListener(machServiceName: serviceName); super.init(); listener.delegate = self }
     func start() { listener.resume() }
@@ -73,9 +85,83 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
             if root != nil, client == nil, let failure = startClient() { reply(false, failure); return }
             lock.lock(); session.events.clear(); session.generation = UUID(); session.root = root; session.filtered = 0; lock.unlock()
             stopIfUnused()
+            updateSubscriptions()
             let protectionFailure = refreshProtection()
             let message = root == nil ? "已停止采集" : root == "/" ? "全机审计已开始：保留敏感路径访问与 AI 进程树活动" : "已配置目录；NOTIFY 元数据审计已开始"
             reply(true, protectionFailure.map { message + "；" + $0 } ?? message)
+        }
+    }
+
+    func configureTelemetry(_ session: AuditIPCSession, enabled: Bool, reply: @escaping (Bool, String) -> Void) {
+        queue.async { [self] in
+            lock.lock(); let registered = sessions.values.contains { $0 === session }; lock.unlock()
+            guard registered else { reply(false, "连接已失效"); return }
+            if enabled, client == nil, let failure = startClient() { reply(false, failure); return }
+            lock.lock(); session.telemetry = enabled; lock.unlock()
+            stopIfUnused()
+            updateSubscriptions()
+            reply(true, enabled ? "进程遥测已开始：实时进程树与签名身份" : "进程遥测已停止")
+        }
+    }
+
+    /// Describes every process libproc can see as root, merged with what the tree learned from ES. Snapshots are
+    /// shared across sessions for one second; listening ports are rescanned at most every ten seconds.
+    func processSnapshot(_ session: AuditIPCSession, reply: @escaping (Data?, String?) -> Void) {
+        lock.lock(); let allowed = sessions.values.contains { $0 === session } && (session.telemetry || session.root != nil); lock.unlock()
+        guard allowed else { reply(nil, "此连接未开启进程遥测"); return }
+        snapshotQueue.async { [self] in
+            let now = AuditSystemProbe.now()
+            if let lastSnapshot, now - lastSnapshot.at < 1_000_000 { reply(lastSnapshot.data, nil); return }
+            let nodes = tree.nodesByPID()
+            let scanPorts = portCache.map { now - $0.at >= 10_000_000 } ?? true
+            var ports: [String: [Int]] = scanPorts ? [:] : (portCache?.ports ?? [:])
+            var lookups = 0
+            var alive = Set<String>()
+            var processes: [AuditProcessDescriptor] = []
+            for pid in AuditSystemProbe.allPIDs() {
+                guard let listing = AuditSystemProbe.listing(pid: pid) else { continue }
+                let id = "\(pid)@\(listing.start)"
+                alive.insert(id)
+                let node = nodes[pid].flatMap { $0.start == listing.start ? $0 : nil }
+                var descriptor = AuditProcessDescriptor(pid: pid, parentPID: listing.ppid, uid: listing.uid, start: listing.start,
+                                                        executable: node?.executable ?? AuditSystemProbe.executable(pid: pid) ?? "")
+                descriptor.arguments = AuditSystemProbe.arguments(pid: pid, limit: 16).map { $0.map { String($0.prefix(256)) } }
+                if let node {
+                    descriptor.attribution = node.kind
+                    descriptor.lineage = node.lineage
+                    descriptor.cwd = node.cwd
+                    descriptor.tty = node.tty
+                    if let root = node.root { descriptor.aiRootPID = root.pid; descriptor.aiRootExecutable = root.executable }
+                    if node.identityFromES {
+                        descriptor.signingID = node.signingID; descriptor.teamID = node.teamID
+                        descriptor.platformBinary = node.platformBinary; descriptor.codeSigningFlags = node.codesigningFlags
+                        descriptor.identitySource = "es"
+                    }
+                }
+                if descriptor.identitySource == nil {
+                    // Bounded per snapshot: Security framework lookups cost milliseconds each; the cache fills over a few rounds.
+                    if let cached = identityCache[id] {
+                        if let cached { descriptor.signingID = cached.signingID; descriptor.teamID = cached.teamID; descriptor.platformBinary = cached.platformBinary; descriptor.codeSigningFlags = cached.flags; descriptor.identitySource = "security" }
+                    } else if lookups < 40 {
+                        lookups += 1
+                        let identity = AuditSystemProbe.codeIdentity(pid: pid)
+                        identityCache[id] = .some(identity)
+                        if let identity { descriptor.signingID = identity.signingID; descriptor.teamID = identity.teamID; descriptor.platformBinary = identity.platformBinary; descriptor.codeSigningFlags = identity.flags; descriptor.identitySource = "security" }
+                    }
+                }
+                if scanPorts, let listening = AuditSystemProbe.listeningPorts(pid: pid, start: listing.start), !listening.isEmpty { ports[id] = listening }
+                descriptor.listeningPorts = ports[id]
+                processes.append(descriptor)
+            }
+            identityCache = identityCache.filter { alive.contains($0.key) }
+            if scanPorts { portCache = (now, ports.filter { alive.contains($0.key) }) }
+            let snapshot = AuditProcessSnapshot(generatedAt: Date().timeIntervalSince1970,
+                                                portsScannedAt: portCache.map { Double($0.at) / 1_000_000 }, processes: processes)
+            do {
+                let data = try JSONEncoder().encode(snapshot)
+                lastSnapshot = (now, data)
+                reply(data, nil)
+            } catch { reply(nil, error.localizedDescription) }
         }
     }
 
@@ -105,6 +191,34 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
         return count
     }
 
+    /// Every socket of every process, as root. Shared across sessions for two seconds; this is what lsof would
+    /// enumerate, without spawning a process and without the per-user visibility limit.
+    func connectionSnapshot(_ session: AuditIPCSession, reply: @escaping (Data?, String?) -> Void) {
+        lock.lock(); let allowed = sessions.values.contains { $0 === session } && (session.telemetry || session.root != nil); lock.unlock()
+        guard allowed else { reply(nil, "此连接未开启进程遥测"); return }
+        snapshotQueue.async { [self] in
+            let now = AuditSystemProbe.now()
+            if let lastConnections, now - lastConnections.at < 2_000_000 { reply(lastConnections.data, nil); return }
+            let nodes = tree.nodesByPID()
+            var connections: [AuditConnectionDescriptor] = []
+            for pid in AuditSystemProbe.allPIDs() {
+                guard let listing = AuditSystemProbe.listing(pid: pid), let sockets = AuditSystemProbe.allSockets(pid: pid, start: listing.start), !sockets.isEmpty else { continue }
+                let node = nodes[pid].flatMap { $0.start == listing.start ? $0 : nil }
+                let executable = node?.executable ?? AuditSystemProbe.executable(pid: pid) ?? ""
+                for socket in sockets {
+                    connections.append(AuditConnectionDescriptor(pid: pid, start: listing.start, executable: executable, protocolName: socket.protocolName,
+                                                                 local: socket.local, remote: socket.remote, state: socket.state, descriptor: socket.descriptor,
+                                                                 aiRootExecutable: node?.root?.executable, attribution: node?.root == nil ? nil : node?.kind))
+                }
+            }
+            do {
+                let data = try JSONEncoder().encode(AuditConnectionSnapshot(generatedAt: Date().timeIntervalSince1970, connections: connections))
+                lastConnections = (now, data)
+                reply(data, nil)
+            } catch { reply(nil, error.localizedDescription) }
+        }
+    }
+
     // MARK: NOTIFY client and process tree
 
     private func startClient() -> String? {
@@ -115,9 +229,10 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
         let result = es_new_client(&created) { [weak self] _, message in self?.handleNotify(message, tracker: tracker) }
         guard result == ES_NEW_CLIENT_RESULT_SUCCESS, let created else { return auditClientFailure(result) }
         if var token = AuditSystemProbe.selfAuditToken() { _ = es_mute_process(created, &token) }
-        var types = auditEventTypes
-        guard es_subscribe(created, &types, UInt32(types.count)) == ES_RETURN_SUCCESS else { es_delete_client(created); return "ES 订阅失败；未开始采集" }
+        // Lifecycle, behaviour and system events always; file events are added by updateSubscriptions when a root is active.
+        guard subscribeAudit(created, fileEvents: false) else { es_delete_client(created); return "ES 订阅失败；未开始采集" }
         client = created
+        fileEventsSubscribed = false
         let timer = DispatchSource.makeTimerSource(queue: samplerQueue)
         timer.schedule(deadline: .now(), repeating: 2, leeway: .milliseconds(500))
         timer.setEventHandler { [weak self] in self?.sampleNetwork() }
@@ -125,20 +240,42 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
         return nil
     }
 
+    /// File events are the expensive part of the subscription; a telemetry-only client does not receive them.
+    private func updateSubscriptions() {
+        guard let client else { return }
+        lock.lock(); let wantsFiles = sessions.values.contains { $0.root != nil }; lock.unlock()
+        guard wantsFiles != fileEventsSubscribed else { return }
+        var types = fileEventTypes
+        let result = wantsFiles ? es_subscribe(client, &types, UInt32(types.count)) : es_unsubscribe(client, &types, UInt32(types.count))
+        if result == ES_RETURN_SUCCESS { fileEventsSubscribed = wantsFiles }
+    }
+
     private func stopIfUnused() {
-        lock.lock(); let active = sessions.values.contains { $0.root != nil }; lock.unlock()
+        lock.lock(); let active = sessions.values.contains { $0.root != nil || $0.telemetry }; lock.unlock()
         guard !active else { return }
         if let protectionClient { es_delete_client(protectionClient); self.protectionClient = nil; activeProtection = nil }
         if let client { es_delete_client(client); self.client = nil }
+        fileEventsSubscribed = false
         sampler?.cancel(); sampler = nil
         samplerQueue.async { [weak self] in self?.knownSockets = [:] }
+        snapshotQueue.async { [weak self] in self?.identityCache = [:]; self?.portCache = nil; self?.lastSnapshot = nil; self?.lastConnections = nil }
     }
 
     private func handleNotify(_ message: UnsafePointer<es_message_t>, tracker: AuditSequenceTracker) {
         let msg = message.pointee
         let gap = msg.version >= 2 ? tracker.observe(type: msg.event_type.rawValue, sequence: msg.seq_num) : 0
         if gap > 0 { broadcast(["kind": "kernel-events-dropped", "eventType": msg.event_type.rawValue, "count": String(gap)]) }
-        if applyLifecycle(message, to: tree) { return }
+        let lifecycle = applyLifecycle(message, to: tree)
+        if let behavior = auditBehavior(message, tree: tree) {
+            // Behaviour events are not filtered by the repeat window: each one is a distinct action.
+            var payload = auditPayload(message, kind: behavior.behavior.kind, path: behavior.behavior.path, destination: behavior.behavior.destination,
+                                       facts: behavior.facts, node: behavior.node, detail: behavior.behavior.detail)
+            let security = systemEventTypes.contains(msg.event_type) || versionedSystemEventTypes.contains(msg.event_type)
+            if security { payload["category"] = "security" }
+            broadcast(payload, paths: [behavior.behavior.path, behavior.behavior.destination].compactMap { $0 }, telemetry: security)
+            return
+        }
+        if lifecycle { return }
         guard let file = auditFileFacts(message) else { return }
         let facts = processFacts(msg.process, version: msg.version)
         let node = tree.resolve(facts)
@@ -165,10 +302,15 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
     }
 
     /// Path-scoped sessions only receive events inside their directory; whole-machine sessions receive all.
-    private func broadcast(_ payload: [String: Any], paths: [String] = []) {
+    /// Security events also reach telemetry-only sessions, which have no root.
+    private func broadcast(_ payload: [String: Any], paths: [String] = [], telemetry: Bool = false) {
         lock.lock(); defer { lock.unlock() }
         for session in sessions.values {
-            guard let root = session.root, root == "/" || paths.isEmpty || paths.contains(where: { auditPathMatches($0, nil, root: root) }) else { continue }
+            if let root = session.root {
+                guard root == "/" || paths.isEmpty || paths.contains(where: { auditPathMatches($0, nil, root: root) }) else { continue }
+            } else {
+                guard telemetry, session.telemetry else { continue }
+            }
             session.events.append(payload)
         }
     }
@@ -220,13 +362,22 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
         guard es_unmute_all_target_paths(created) == ES_RETURN_SUCCESS,
               es_invert_muting(created, ES_MUTE_INVERSION_TYPE_TARGET_PATH) == ES_RETURN_SUCCESS else { return fail("ES 保护范围设置失败；未启用拦截") }
         let volumes = ["", AuditProtectionPolicy.dataVolume]
-        for directory in effective.directories {
+        for directory in effective.directories + effective.writeDirectories {
             for volume in volumes where es_mute_path(created, volume + directory + "/", ES_MUTE_PATH_TYPE_TARGET_PREFIX) != ES_RETURN_SUCCESS {
                 return fail("ES 保护范围设置失败；未启用拦截")
             }
         }
         for file in effective.files {
             for volume in volumes where es_mute_path(created, volume + file, ES_MUTE_PATH_TYPE_TARGET_LITERAL) != ES_RETURN_SUCCESS {
+                return fail("ES 保护范围设置失败；未启用拦截")
+            }
+        }
+        // Commands live on the sealed system volume; sockets are matched by prefix because launchd randomises the directory.
+        for executable in effective.executables where es_mute_path(created, executable, ES_MUTE_PATH_TYPE_TARGET_LITERAL) != ES_RETURN_SUCCESS {
+            return fail("ES 保护范围设置失败；未启用拦截")
+        }
+        for socket in effective.sockets {
+            for volume in volumes where es_mute_path(created, volume + socket.prefix, ES_MUTE_PATH_TYPE_TARGET_PREFIX) != ES_RETURN_SUCCESS {
                 return fail("ES 保护范围设置失败；未启用拦截")
             }
         }
@@ -242,13 +393,13 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
         guard let target = protectionTarget(message) else { respondProtection(client, message, allow: true); return }
         let facts = processFacts(message.pointee.process, version: message.pointee.version)
         let node = tree.resolve(facts)
-        let decision = policy.decision(paths: target.paths, executable: facts.executable, attributedToAI: node.root != nil)
+        let decision = policy.decision(target.request, executable: facts.executable, attributedToAI: node.root != nil)
         respondProtection(client, message, allow: decision != .deny)
         guard decision != .allow else { return }
-        var payload = auditPayload(message, kind: "auth", path: target.paths.first ?? "", destination: target.paths.dropFirst().first,
-                                   facts: facts, node: node)
+        let paths = target.request.paths
+        var payload = auditPayload(message, kind: "auth", path: paths.first ?? "", destination: paths.dropFirst().first, facts: facts, node: node)
         payload["authEvent"] = target.action
         payload["decision"] = decision == .deny ? "denied" : "would-deny"
-        broadcast(payload, paths: target.paths)
+        broadcast(payload, paths: paths)
     }
 }

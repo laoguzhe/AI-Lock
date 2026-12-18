@@ -11,6 +11,20 @@ struct NetworkConnection: Identifiable {
     let remote: String
     let state: String
     var processStartTime: Date? = nil
+    /// Full path and AI attribution are only known when the extension supplied the row.
+    var executable: String? = nil
+    var aiRootExecutable: String? = nil
+
+    /// Rows from the audit extension's root-level socket table, shaped like the lsof-derived ones.
+    static func from(_ snapshot: AuditConnectionSnapshot) -> [NetworkConnection] {
+        snapshot.connections.map { row in
+            let name = row.executable.isEmpty ? "未归属" : FileAuditRecord.applicationName(for: row.executable)
+            return NetworkConnection(id: "\(row.pid)|\(row.descriptor)|\(row.local)|\(row.remote)|\(row.protocolName)", pid: row.pid, process: name,
+                                     protocolName: row.protocolName, local: row.local, remote: row.remote, state: row.state,
+                                     processStartTime: Date(timeIntervalSince1970: Double(row.start) / 1_000_000),
+                                     executable: row.executable.isEmpty ? nil : row.executable, aiRootExecutable: row.aiRootExecutable)
+        }
+    }
 }
 
 enum NetworkInspector {

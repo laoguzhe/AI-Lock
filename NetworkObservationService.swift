@@ -4,7 +4,9 @@ struct NetworkObservation {
     let connections: [NetworkConnection]
     let sampledAt: Date
     let age: TimeInterval
-    let coverage = "可访问进程的 TCP / UDP 快照；轮询可能遗漏短连接"
+    var coverage = "可访问进程的 TCP / UDP 快照；轮询可能遗漏短连接"
+    /// True when the rows came from the audit extension rather than lsof.
+    var fromExtension = false
     func listeningPorts(for processes: [MonitoredProcess]) -> [pid_t: [Int]] {
         let identities = Dictionary(processes.map { ($0.pid, $0.startTime) }, uniquingKeysWith: { first, _ in first })
         let valid = connections.filter { entry in
@@ -32,6 +34,10 @@ final class NetworkObservationService {
     private var cached: [NetworkConnection]?
     private var fetchedAt: TimeInterval?
     private var sampledAt = Date.distantPast
+    /// Set by the app when the audit extension is available: a complete root-level socket table replaces lsof.
+    /// Returning nil falls back to the command backend. Read on the service queue.
+    var alternateSource: (() -> [NetworkConnection]?)?
+    private var cachedFromExtension = false
     init(fetch: @escaping () throws -> [NetworkConnection] = NetworkInspector.connections,
          clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.fetch = fetch; self.clock = clock
@@ -40,11 +46,17 @@ final class NetworkObservationService {
         try queue.sync {
             let now = clock()
             if let cached, let fetchedAt, now >= fetchedAt, now - fetchedAt <= maxAge {
-                return NetworkObservation(connections: cached, sampledAt: sampledAt, age: now - fetchedAt)
+                return observation(cached, sampledAt: sampledAt, age: now - fetchedAt, fromExtension: cachedFromExtension)
             }
-            let connections = try fetch()
-            cached = connections; fetchedAt = clock(); sampledAt = Date()
-            return NetworkObservation(connections: connections, sampledAt: sampledAt, age: 0)
+            let alternate = alternateSource?()
+            let connections = try alternate ?? fetch()
+            cached = connections; fetchedAt = clock(); sampledAt = Date(); cachedFromExtension = alternate != nil
+            return observation(connections, sampledAt: sampledAt, age: 0, fromExtension: alternate != nil)
         }
+    }
+    private func observation(_ connections: [NetworkConnection], sampledAt: Date, age: TimeInterval, fromExtension: Bool) -> NetworkObservation {
+        var result = NetworkObservation(connections: connections, sampledAt: sampledAt, age: age)
+        if fromExtension { result.coverage = "审计扩展以系统权限读取的全机 TCP / UDP 快照；轮询仍可能遗漏短连接"; result.fromExtension = true }
+        return result
     }
 }

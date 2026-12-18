@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import Security
 
 struct AuditProcessKey: Hashable {
     let pid: Int32
@@ -15,6 +16,14 @@ struct AuditProcessFacts {
     /// Microseconds since 1970. With the PID it identifies one process instance, and survives exec.
     let start: Int64
     var script: String? = nil
+    /// Name of an AI-tool environment marker found on exec; evidence only when nothing else matched.
+    var environment: String? = nil
+    /// Working directory at exec time (ES message version >= 3); inherited by forked children.
+    var cwd: String? = nil
+    var tty: String? = nil
+    var teamID: String? = nil
+    var platformBinary: Bool? = nil
+    var codesigningFlags: UInt32? = nil
 }
 
 struct AuditAIRoot: Equatable {
@@ -33,6 +42,13 @@ struct AuditProcessNode: Equatable {
     /// self | descendant | responsible | baseline | none
     let kind: String
     let lineage: [String]
+    var cwd: String? = nil
+    var tty: String? = nil
+    var teamID: String? = nil
+    var platformBinary: Bool? = nil
+    var codesigningFlags: UInt32? = nil
+    /// True once ES described this process image; baseline nodes only know what libproc reported.
+    var identityFromES = false
 }
 
 struct AuditBaselineProcess {
@@ -68,7 +84,10 @@ final class AuditProcessTree {
     func fork(parent: AuditProcessFacts, child: AuditProcessFacts) {
         lock.lock(); defer { lock.unlock() }
         let parentNode = resolveLocked(parent)
-        store(classify(child, parent: parentNode), for: child.key)
+        // A forked child starts in its parent's working directory.
+        var inherited = child
+        if inherited.cwd == nil { inherited.cwd = parentNode.cwd }
+        store(classify(inherited, parent: parentNode), for: child.key)
     }
 
     /// exec keeps the PID and start time but issues a new pidversion.
@@ -77,12 +96,14 @@ final class AuditProcessTree {
         let previous = resolveLocked(old)
         nodes.removeValue(forKey: old.key)
         let name = Self.name(new.executable)
-        let evidence = AuditAIRules.evidence(executable: new.executable, signingID: new.signingID, script: new.script)
+        let evidence = AuditAIRules.evidence(executable: new.executable, signingID: new.signingID, script: new.script, environment: new.environment)
+        var facts = new
+        if facts.cwd == nil { facts.cwd = previous.cwd }
         if let root = previous.root {
             let kind = evidence != nil ? "self" : (previous.kind == "self" ? "descendant" : previous.kind)
-            store(Self.node(new, root: root, kind: kind, lineage: Self.capped(Array(previous.lineage.dropLast()) + [name])), for: new.key)
+            store(Self.node(facts, root: root, kind: kind, lineage: Self.capped(Array(previous.lineage.dropLast()) + [name])), for: new.key)
         } else {
-            store(classify(new, parent: new.parent.flatMap { nodes[$0] }), for: new.key)
+            store(classify(facts, parent: new.parent.flatMap { nodes[$0] }), for: new.key)
         }
     }
 
@@ -108,7 +129,7 @@ final class AuditProcessTree {
 
     private func classify(_ facts: AuditProcessFacts, parent: AuditProcessNode?) -> AuditProcessNode {
         let name = Self.name(facts.executable)
-        let evidence = AuditAIRules.evidence(executable: facts.executable, signingID: facts.signingID, script: facts.script)
+        let evidence = AuditAIRules.evidence(executable: facts.executable, signingID: facts.signingID, script: facts.script, environment: facts.environment)
         // Helpers of an AI app stay under the topmost AI root so file and network events share one key.
         if let parent, let root = parent.root {
             let kind = evidence != nil ? "self" : (parent.kind == "self" ? "descendant" : parent.kind)
@@ -136,7 +157,21 @@ final class AuditProcessTree {
     }
 
     private static func node(_ facts: AuditProcessFacts, root: AuditAIRoot?, kind: String, lineage: [String]) -> AuditProcessNode {
-        AuditProcessNode(executable: facts.executable, signingID: facts.signingID, start: facts.start, root: root, kind: kind, lineage: lineage)
+        AuditProcessNode(executable: facts.executable, signingID: facts.signingID, start: facts.start, root: root, kind: kind, lineage: lineage,
+                         cwd: facts.cwd, tty: facts.tty, teamID: facts.teamID, platformBinary: facts.platformBinary,
+                         codesigningFlags: facts.codesigningFlags, identityFromES: facts.teamID != nil)
+    }
+
+    /// Latest node per PID for a snapshot: tracked instances win over the startup baseline for the same PID.
+    func nodesByPID() -> [Int32: AuditProcessNode] {
+        lock.lock(); defer { lock.unlock() }
+        var result = baseline
+        var versions: [Int32: UInt32] = [:]
+        for (key, node) in nodes where (versions[key.pid] ?? 0) <= key.version {
+            versions[key.pid] = key.version
+            result[key.pid] = node
+        }
+        return result
     }
 
     static func name(_ executable: String) -> String { URL(fileURLWithPath: executable).lastPathComponent }
@@ -190,10 +225,97 @@ enum AuditSystemProbe {
     }
 
     static func bsdInfo(pid: Int32) -> (start: Int64, ppid: Int32)? {
+        listing(pid: pid).map { ($0.start, $0.ppid) }
+    }
+
+    struct Listing { let start: Int64; let ppid: Int32; let uid: UInt32 }
+    static func listing(pid: Int32) -> Listing? {
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
         guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
-        return (Int64(info.pbi_start_tvsec) * 1_000_000 + Int64(info.pbi_start_tvusec), Int32(bitPattern: info.pbi_ppid))
+        return Listing(start: Int64(info.pbi_start_tvsec) * 1_000_000 + Int64(info.pbi_start_tvusec), ppid: Int32(bitPattern: info.pbi_ppid), uid: info.pbi_uid)
+    }
+
+    static func allPIDs() -> [Int32] {
+        let estimate = proc_listallpids(nil, 0)
+        guard estimate > 0 else { return [] }
+        var pids = [pid_t](repeating: 0, count: Int(estimate) + 64)
+        let count = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+        guard count > 0 else { return [] }
+        return pids.prefix(Int(count)).filter { $0 > 0 }
+    }
+
+    /// TCP sockets in LISTEN state (tcpsi_state 1). Returns nil when the process cannot be inspected or has gone.
+    static func listeningPorts(pid: Int32, start: Int64) -> [Int]? {
+        let size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard size > 0 else { return nil }
+        let stride = MemoryLayout<proc_fdinfo>.stride
+        var descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(size) / stride + 16)
+        let used = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &descriptors, Int32(descriptors.count * stride))
+        guard used > 0 else { return nil }
+        var ports = Set<Int>()
+        for descriptor in descriptors.prefix(Int(used) / stride) where descriptor.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET) {
+            var info = socket_fdinfo()
+            let infoSize = Int32(MemoryLayout<socket_fdinfo>.size)
+            guard proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDSOCKETINFO, &info, infoSize) == infoSize else { continue }
+            let socket = info.psi
+            guard socket.soi_family == AF_INET || socket.soi_family == AF_INET6, socket.soi_kind == SOCKINFO_TCP, socket.soi_proto.pri_tcp.tcpsi_state == 1 else { continue }
+            let port = Int(UInt16(bigEndian: UInt16(truncatingIfNeeded: socket.soi_proto.pri_tcp.tcpsi_ini.insi_lport)))
+            if (1...65535).contains(port) { ports.insert(port) }
+        }
+        guard bsdInfo(pid: pid)?.start == start else { return nil }
+        return ports.sorted()
+    }
+
+    struct SocketListing { let descriptor: Int32; let protocolName: String; let local: String; let remote: String; let state: String }
+    static let allTCPStates: [Int32: String] = [0: "CLOSED", 1: "LISTEN", 2: "SYN_SENT", 3: "SYN_RECEIVED", 4: "ESTABLISHED", 5: "CLOSE_WAIT",
+                                                6: "FIN_WAIT_1", 7: "CLOSING", 8: "LAST_ACK", 9: "FIN_WAIT_2", 10: "TIME_WAIT"]
+    /// Every TCP and UDP socket, including listeners and unconnected UDP, for the network activity page.
+    static func allSockets(pid: Int32, start: Int64) -> [SocketListing]? {
+        let size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard size > 0 else { return nil }
+        let stride = MemoryLayout<proc_fdinfo>.stride
+        var descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(size) / stride + 16)
+        let used = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &descriptors, Int32(descriptors.count * stride))
+        guard used > 0 else { return nil }
+        var result: [SocketListing] = []
+        for descriptor in descriptors.prefix(Int(used) / stride) where descriptor.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET) {
+            var info = socket_fdinfo()
+            let infoSize = Int32(MemoryLayout<socket_fdinfo>.size)
+            guard proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDSOCKETINFO, &info, infoSize) == infoSize else { continue }
+            let socket = info.psi
+            guard socket.soi_family == AF_INET || socket.soi_family == AF_INET6 else { continue }
+            if socket.soi_kind == SOCKINFO_TCP {
+                let tcp = socket.soi_proto.pri_tcp
+                guard let local = endpoint(tcp.tcpsi_ini, remote: false, wildcard: true) else { continue }
+                let state = allTCPStates[tcp.tcpsi_state] ?? "STATE_\(tcp.tcpsi_state)"
+                result.append(SocketListing(descriptor: descriptor.proc_fd, protocolName: "TCP", local: local,
+                                            remote: state == "LISTEN" ? "*" : (endpoint(tcp.tcpsi_ini, remote: true) ?? "*"), state: state))
+            } else if socket.soi_kind == SOCKINFO_IN, socket.soi_protocol == IPPROTO_UDP {
+                guard let local = endpoint(socket.soi_proto.pri_in, remote: false, wildcard: true) else { continue }
+                let remote = endpoint(socket.soi_proto.pri_in, remote: true)
+                result.append(SocketListing(descriptor: descriptor.proc_fd, protocolName: "UDP", local: local, remote: remote ?? "*", state: remote == nil ? "UNCONNECTED" : "CONNECTED"))
+            }
+        }
+        guard bsdInfo(pid: pid)?.start == start else { return nil }
+        return result
+    }
+
+    struct CodeIdentity { let signingID: String; let teamID: String; let platformBinary: Bool; let flags: UInt32 }
+    /// Signing facts for a process that predates the ES client, read from the running code. Cached by the caller.
+    static func codeIdentity(pid: Int32) -> CodeIdentity? {
+        var code: SecCode?
+        guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributePid: pid] as CFDictionary, [], &code) == errSecSuccess, let code else { return nil }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode else { return nil }
+        var info: CFDictionary?
+        guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let values = info as? [String: Any] else { return nil }
+        let platform = (values[kSecCodeInfoPlatformIdentifier as String] as? Int ?? 0) != 0
+        return CodeIdentity(signingID: values[kSecCodeInfoIdentifier as String] as? String ?? "",
+                            teamID: values[kSecCodeInfoTeamIdentifier as String] as? String ?? "",
+                            platformBinary: platform,
+                            flags: UInt32(truncatingIfNeeded: values[kSecCodeInfoFlags as String] as? Int ?? 0))
     }
 
     static func executable(pid: Int32) -> String? {
@@ -228,13 +350,8 @@ enum AuditSystemProbe {
     static func firstOperand(_ arguments: [String]) -> String? { arguments.dropFirst().first { !$0.hasPrefix("-") } }
 
     static func baseline() -> [AuditBaselineProcess] {
-        let estimate = proc_listallpids(nil, 0)
-        guard estimate > 0 else { return [] }
-        var pids = [pid_t](repeating: 0, count: Int(estimate) + 64)
-        let count = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
-        guard count > 0 else { return [] }
-        return pids.prefix(Int(count)).compactMap { pid in
-            guard pid > 0, let info = bsdInfo(pid: pid), let executable = executable(pid: pid) else { return nil }
+        return allPIDs().compactMap { pid in
+            guard let info = bsdInfo(pid: pid), let executable = executable(pid: pid) else { return nil }
             let script = AuditAIRules.isInterpreter(executable) ? arguments(pid: pid).flatMap(firstOperand) : nil
             return AuditBaselineProcess(pid: pid, ppid: info.ppid, executable: executable, script: script, start: info.start)
         }
@@ -286,20 +403,23 @@ enum AuditSystemProbe {
         return AuditSocket(protocolName: protocolName, local: local, remote: remote, state: state)
     }
 
-    private static func endpoint(_ info: in_sockinfo, remote: Bool) -> String? {
+    /// `wildcard` renders an unspecified local address as "*" the way lsof does instead of 0.0.0.0 / [::].
+    private static func endpoint(_ info: in_sockinfo, remote: Bool, wildcard: Bool = false) -> String? {
         let port = UInt16(bigEndian: UInt16(truncatingIfNeeded: remote ? info.insi_fport : info.insi_lport))
         var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-        let host: String
+        var host: String
         if Int32(info.insi_vflag) & INI_IPV4 != 0 {
             var address = remote ? info.insi_faddr.ina_46.i46a_addr4 : info.insi_laddr.ina_46.i46a_addr4
             if remote && address.s_addr == 0 { return nil }
             inet_ntop(AF_INET, &address, &buffer, socklen_t(buffer.count))
             host = String(cString: buffer)
+            if wildcard && address.s_addr == 0 { host = "*" }
         } else {
             var address = remote ? info.insi_faddr.ina_6 : info.insi_laddr.ina_6
-            if remote && withUnsafeBytes(of: address, { $0.allSatisfy { $0 == 0 } }) { return nil }
+            let unspecified = withUnsafeBytes(of: address, { $0.allSatisfy { $0 == 0 } })
+            if remote && unspecified { return nil }
             inet_ntop(AF_INET6, &address, &buffer, socklen_t(buffer.count))
-            host = "[" + String(cString: buffer) + "]"
+            host = wildcard && unspecified ? "*" : "[" + String(cString: buffer) + "]"
         }
         if remote && port == 0 { return nil }
         return host + ":" + String(port)

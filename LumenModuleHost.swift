@@ -283,6 +283,7 @@ final class LaunchItemsPageModel: ObservableObject {
 
 struct LumenLaunchItemsView: View {
     @ObservedObject private var localizationState = LumenLanguageState.shared
+    @ObservedObject private var audit = AuditExtensionClient.shared
     @StateObject private var model = LaunchItemsPageModel()
     @State private var selectedItemID: String?
 
@@ -292,6 +293,11 @@ struct LumenLaunchItemsView: View {
         .fixed("启动状态", 280),
         .flex("程序路径", min: 200, ideal: 420)
     ]
+
+    /// Registrations the Endpoint Security extension reported while the file audit was running.
+    private var launchItemEvents: [FileAuditRecord] {
+        audit.events.filter { $0.kind == "launch-item" || $0.kind == "launch-item-removed" }
+    }
 
     var body: some View {
         let _ = localizationState.revision
@@ -331,6 +337,10 @@ struct LumenLaunchItemsView: View {
 
                     ScrollView(.vertical, showsIndicators: true) {
                         LazyVStack(spacing: 0) {
+                            launchChangesPanel
+                                .padding(.horizontal, Lumen.Metrics.pageInset)
+                                .padding(.vertical, Lumen.Metrics.s3)
+
                             HStack(spacing: 0) {
                                 ForEach(Array(Self.columns.enumerated()), id: \.offset) { _, column in
                                     Text(L10n.text(column.title))
@@ -371,6 +381,62 @@ struct LumenLaunchItemsView: View {
             }
         )
         .onAppear { if model.items.isEmpty { model.scan() } }
+        // A registration seen by the extension changes the plist folders too; refresh without waiting for the user.
+        .onChange(of: launchItemEvents.first?.id) { _ in if !model.items.isEmpty && !model.busy { model.scan() } }
+    }
+
+    /// Real-time registrations from Background Task Management, delivered by the ES extension while auditing.
+    @ViewBuilder
+    private var launchChangesPanel: some View {
+        let events = launchItemEvents
+        LumenPanel("最近启动项变更", code: "LIVE REGISTRATIONS") {
+            VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
+                if !audit.active {
+                    Text(L10n.text("开始文件审计后，审计扩展会在系统注册或移除 LaunchAgent、LaunchDaemon 和登录项的瞬间报告，并标出是哪个程序注册的；下方扫描结果只反映当前磁盘上的配置文件。"))
+                        .font(Lumen.Typo.caption())
+                        .foregroundStyle(Lumen.Palette.textMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if events.isEmpty {
+                    Text(L10n.text(audit.active ? "审计进行中，尚未观察到启动项变更。" : "尚无实时记录。"))
+                        .font(Lumen.Typo.caption())
+                        .foregroundStyle(Lumen.Palette.textFaint)
+                } else {
+                    ForEach(events.prefix(8)) { event in
+                        HStack(alignment: .top, spacing: 9) {
+                            Image(systemName: event.kind == "launch-item" ? "plus.circle.fill" : "minus.circle")
+                                .foregroundStyle(event.kind == "launch-item" ? Lumen.Palette.cautionInk : Lumen.Palette.textFaint)
+                                .frame(width: 15)
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(L10n.text(event.operation)).font(.system(size: 11, weight: .semibold))
+                                    Text("· \(event.application) · PID \(event.pid)")
+                                        .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textMuted)
+                                    if let label = event.aiLabel { Pill(label, tone: .caution) }
+                                    Spacer()
+                                    Text(event.date.formatted(date: .omitted, time: .shortened))
+                                        .font(Lumen.Typo.mono(10)).foregroundStyle(Lumen.Palette.textFaint)
+                                }
+                                Text(event.path).font(Lumen.Typo.mono(10)).foregroundStyle(Lumen.Palette.textMuted)
+                                    .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                                if let detail = event.detail {
+                                    Text(detail).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint).lineLimit(1)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 5)
+                        if event.id != events.prefix(8).last?.id {
+                            Divider().overlay(Lumen.Palette.hairlineSoft)
+                        }
+                    }
+                    if events.count > 8 {
+                        Text(L10n.format("另有 %{0} 条记录，可在安全活动中按「进程行为」筛选查看。", arguments: [String(events.count - 8)]))
+                            .font(Lumen.Typo.caption())
+                            .foregroundStyle(Lumen.Palette.textFaint)
+                    }
+                }
+            }
+        }
     }
 }
 

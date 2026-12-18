@@ -15,7 +15,17 @@ struct LumenFileActivityView: View {
     @ObservedObject private var aiUsage = AIUsageTracker.shared
     @ObservedObject private var agentHooks = AgentHookManager.shared
     @ObservedObject private var agentEvents = AgentHookStore.shared
+    @ObservedObject private var timeline = SecurityTimeline.shared
+    @ObservedObject private var telemetry = ProcessTelemetryClient.shared
     @StateObject private var activity = SecurityActivityMonitor()
+    @State private var securityFilter = "全部"
+    private static let securityFilters: [(title: String, kinds: Set<String>)] = [
+        ("全部", []),
+        ("登录与会话", ["login", "session", "authentication", "ssh", "screenshare"]),
+        ("提权与账户", ["privilege", "account"]),
+        ("持久化与配置", ["launch-item", "launch-item-removed", "profile", "kextload", "tcc", "gatekeeper"]),
+        ("卷与恶意软件", ["mount", "unmount", "malware"])
+    ]
 
     @State private var scope = "全部程序"
     @State private var operation = "全部操作"
@@ -33,6 +43,7 @@ struct LumenFileActivityView: View {
     @State private var confirmEnforce = false
     private static let visibleRowLimit = 200
 
+    private static let operations = ["全部操作", "打开 / 可能读取", "创建", "修改", "删除", "移动", "复制 / 克隆 / 链接", "进程行为", "拦截 / 演练"]
     private func filteredRecords() -> [FileAuditRecord] {
         let cutoff = period == "全部历史" ? Date.distantPast : Date().addingTimeInterval(period == "最近 1 小时" ? -3600 : -86400)
         let reviewed = audit.reviewed
@@ -44,10 +55,12 @@ struct LumenFileActivityView: View {
                 && (!unreviewedOnly || !reviewed.contains($0.id))
                 && (operation == "全部操作"
                     || (operation == "打开 / 可能读取" && $0.kind == "open")
-                    || (operation == "修改" && ($0.operation == "修改后关闭" || $0.kind == "write"))
+                    || (operation == "修改" && ($0.operation == "修改后关闭" || $0.kind == "write" || $0.kind == "truncate"))
                     || (operation == "创建" && $0.kind == "create")
                     || (operation == "删除" && $0.kind == "unlink")
                     || (operation == "移动" && $0.kind == "rename")
+                    || (operation == "复制 / 克隆 / 链接" && ["clone", "copyfile", "link", "exchangedata"].contains($0.kind))
+                    || (operation == "进程行为" && $0.isBehavior)
                     || (operation == "拦截 / 演练" && $0.kind == "auth"))
         }
     }
@@ -56,7 +69,7 @@ struct LumenFileActivityView: View {
         let _ = localizationState.revision
         // Filter once per render; the page redraws on every extension delivery.
         let records = filteredRecords()
-        let selectedRecord = records.first { $0.id == selected }
+        let selectedRecord = records.first { $0.id == selected } ?? timeline.events.first { $0.id == selected }
         ModulePage(
             module: .files,
             subtitle: subtitle,
@@ -70,6 +83,7 @@ struct LumenFileActivityView: View {
                 audit.clearHistory()
                 activity.clearHistory()
                 agentEvents.clearHistory()
+                timeline.clear()
                 frozen = []
                 selected = nil
             }
@@ -88,11 +102,11 @@ struct LumenFileActivityView: View {
         }
         .onAppear { exceptionsDraft = audit.protection.exceptions.joined(separator: "\n") }
         .onAppear { ModuleBadgeCenter.shared.report(.files, audit.events.count) }
-        .onAppear { activity.start() }
-        .onDisappear { activity.stop() }
+        .onAppear { activity.start(); telemetry.acquire("security") }
+        .onDisappear { activity.stop(); telemetry.release("security") }
         .moduleActivity(module: .files,
-                        onResume: { ModuleBadgeCenter.shared.report(.files, audit.events.count); activity.start() },
-                        onSuspend: { activity.stop() })
+                        onResume: { ModuleBadgeCenter.shared.report(.files, audit.events.count); activity.start(); telemetry.acquire("security") },
+                        onSuspend: { activity.stop(); telemetry.release("security") })
     }
 
     private var subtitle: String {
@@ -112,8 +126,8 @@ struct LumenFileActivityView: View {
                 if !paused { frozen = audit.events }
                 paused.toggle()
             }
-            Button(L10n.text("导出 JSON…")) { exportRecords(records) }.disabled(records.isEmpty && activity.events.isEmpty && agentEvents.events.isEmpty)
-            Button(L10n.text("清空历史…")) { confirmClear = true }.disabled(audit.events.isEmpty && activity.events.isEmpty && agentEvents.events.isEmpty)
+            Button(L10n.text("导出 JSON…")) { exportRecords(records) }.disabled(records.isEmpty && activity.events.isEmpty && agentEvents.events.isEmpty && timeline.events.isEmpty)
+            Button(L10n.text("清空历史…")) { confirmClear = true }.disabled(audit.events.isEmpty && activity.events.isEmpty && agentEvents.events.isEmpty && timeline.events.isEmpty)
             Divider()
             Button(L10n.text("查询审计扩展")) { extensions.queryAudit() }.disabled(extensions.busy)
             Button(L10n.text("安装 / 更新审计扩展")) { extensions.activateAudit() }.disabled(extensions.busy)
@@ -141,6 +155,7 @@ struct LumenFileActivityView: View {
                               text: extensions.status, symbol: "puzzlepiece.extension")
                 }
                 aiBehaviorPanel
+                securityPanel
                 activityPanel
                 scopeSummary(records)
                 if !audit.active { inactiveNotice }
@@ -245,6 +260,96 @@ struct LumenFileActivityView: View {
         }
     }
 
+    // ---------------------------------------------------------------- 安全事件
+
+    private var securityEvents: [FileAuditRecord] {
+        let kinds = Self.securityFilters.first { $0.title == securityFilter }?.kinds ?? []
+        return kinds.isEmpty ? timeline.events : timeline.events.filter { kinds.contains($0.kind) }
+    }
+
+    /// System-wide timeline from the extension: not limited to AI trees, delivered while this page or the file audit is active.
+    private var securityPanel: some View {
+        LumenPanel("安全事件", code: "SECURITY TIMELINE") {
+            VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
+                HStack(spacing: Lumen.Metrics.s2) {
+                    Image(systemName: telemetry.connected || audit.active ? "dot.radiowaves.left.and.right" : "pause.circle")
+                        .foregroundStyle(telemetry.connected || audit.active ? Lumen.Palette.activeInk : Lumen.Palette.cautionInk)
+                    Text(L10n.text(telemetry.connected || audit.active ? "审计扩展正在报告全机安全事件" : telemetry.status))
+                        .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
+                    Spacer()
+                    Picker("", selection: $securityFilter) {
+                        ForEach(Self.securityFilters, id: \.title) { Text(L10n.text($0.title)).tag($0.title) }
+                    }
+                    .labelsHidden().pickerStyle(.menu).fixedSize().id(localizationState.revision)
+                    Text(L10n.format("%{0} 条", arguments: [String(securityEvents.count)]))
+                        .font(Lumen.Typo.caption())
+                        .foregroundStyle(Lumen.Palette.textMuted)
+                }
+                if securityEvents.isEmpty {
+                    Text(L10n.text(telemetry.connected || audit.active ? "尚未观察到安全事件。登录、锁屏、sudo、屏幕共享、启动项注册、描述文件和隐私权限变更会出现在这里。" : "安装并批准审计扩展后，这里会显示登录与会话、提权、启动项注册、描述文件、内核扩展、隐私权限变更和 XProtect 事件；不限于 AI 进程。"))
+                        .font(Lumen.Typo.caption())
+                        .foregroundStyle(Lumen.Palette.textFaint)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.vertical, 5)
+                } else {
+                    ForEach(securityEvents.prefix(12)) { event in
+                        HStack(alignment: .top, spacing: 9) {
+                            Image(systemName: Self.securitySymbol(event.kind))
+                                .foregroundStyle(event.sensitiveReason == nil ? Lumen.Palette.textFaint : Lumen.Palette.cautionInk)
+                                .frame(width: 15)
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(L10n.text(event.operation)).font(.system(size: 11, weight: .semibold))
+                                    if let detail = event.detail {
+                                        Text(detail).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textMuted).lineLimit(1)
+                                    }
+                                    if let label = event.aiLabel { Pill(label, tone: .caution) }
+                                    Spacer()
+                                    Text(event.date.formatted(date: .omitted, time: .shortened))
+                                        .font(Lumen.Typo.mono(10)).foregroundStyle(Lumen.Palette.textFaint)
+                                }
+                                HStack(spacing: 6) {
+                                    Text("\(event.application) · PID \(event.pid)").font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
+                                    Text(event.path).font(Lumen.Typo.mono(10)).foregroundStyle(Lumen.Palette.textMuted)
+                                        .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 5)
+                        .contentShape(Rectangle())
+                        .onTapGesture { selected = event.id }
+                        if event.id != securityEvents.prefix(12).last?.id {
+                            Divider().overlay(Lumen.Palette.hairlineSoft)
+                        }
+                    }
+                    if securityEvents.count > 12 {
+                        Text(L10n.format("另有 %{0} 条，可导出 JSON 查看。", arguments: [String(securityEvents.count - 12)]))
+                            .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
+                    }
+                }
+                NoticeBar(level: .info, text: "安全事件来自 Endpoint Security 对全机的系统级通知，不限于 AI 进程；AI 进程树发起的会带 AI 标签。Gatekeeper 覆盖需要 macOS 15，隐私权限变更需要 macOS 15.4。事件只含元数据，历史保留 7 天。")
+            }
+        }
+    }
+
+    private static func securitySymbol(_ kind: String) -> String {
+        switch kind {
+        case "login", "session", "authentication": return "person.badge.key"
+        case "ssh", "screenshare": return "antenna.radiowaves.left.and.right"
+        case "privilege": return "lock.open"
+        case "account": return "person.2"
+        case "launch-item", "launch-item-removed": return "bolt.badge.clock"
+        case "profile": return "doc.badge.gearshape"
+        case "kextload": return "cpu"
+        case "tcc": return "hand.raised"
+        case "gatekeeper": return "shield.slash"
+        case "malware": return "ladybug"
+        case "mount", "unmount": return "externaldrive"
+        default: return "circle"
+        }
+    }
+
     private var activityPanel: some View {
         LumenPanel("应用与网络活动", code: "LIVE ACTIVITY") {
             VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
@@ -342,7 +447,7 @@ struct LumenFileActivityView: View {
     private var protectionPanel: some View {
         LumenPanel("敏感目录保护", code: "PROTECTION") {
             VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
-                Text(L10n.text("对归属到 AI 进程树的程序，按策略拒绝其打开、复制、移动、链接或改写所选凭据位置；其他程序不受影响。仅在 AI Lock 运行且文件审计开启时生效。"))
+                Text(L10n.text("对归属到 AI 进程树的程序，按策略拒绝其打开、复制、移动、链接或改写所选凭据位置，连接密钥代理或容器 socket，以及执行所选受限命令；其他程序不受影响。仅在 AI Lock 运行且文件审计开启时生效。"))
                     .font(Lumen.Typo.caption())
                     .foregroundStyle(Lumen.Palette.textMuted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -362,16 +467,30 @@ struct LumenFileActivityView: View {
                     .id(localizationState.revision)
                     Spacer(minLength: 0)
                 }
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 2), alignment: .leading, spacing: 6) {
-                    ForEach(AuditProtectedCategory.allCases) { category in
-                        Toggle(L10n.text(category.title), isOn: Binding(get: { audit.protection.categories.contains(category) }, set: { enabled in
-                            var settings = audit.protection
-                            settings.categories.removeAll { $0 == category }
-                            if enabled { settings.categories.append(category) }
-                            audit.updateProtection(settings)
-                        }))
-                        .toggleStyle(.checkbox)
-                        .font(Lumen.Typo.dense())
+                ForEach(AuditProtectedCategory.Kind.allCases, id: \.self) { kind in
+                    VStack(alignment: .leading, spacing: 5) {
+                        MicroText(kind.title)
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 2), alignment: .leading, spacing: 6) {
+                            ForEach(AuditProtectedCategory.allCases.filter { $0.kind == kind }) { category in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Toggle(L10n.text(category.title), isOn: Binding(get: { audit.protection.categories.contains(category) }, set: { enabled in
+                                        var settings = audit.protection
+                                        settings.categories.removeAll { $0 == category }
+                                        if enabled { settings.categories.append(category) }
+                                        audit.updateProtection(settings)
+                                    }))
+                                    .toggleStyle(.checkbox)
+                                    .font(Lumen.Typo.dense())
+                                    if let note = category.note {
+                                        Text(L10n.text(note))
+                                            .font(Lumen.Typo.caption())
+                                            .foregroundStyle(Lumen.Palette.textFaint)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .padding(.leading, 20)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 VStack(alignment: .leading, spacing: 5) {
@@ -399,7 +518,7 @@ struct LumenFileActivityView: View {
                 Text(L10n.text(audit.protectionStatus))
                     .font(Lumen.Typo.caption())
                     .foregroundStyle(audit.protection.mode == .off ? Lumen.Palette.textMuted : Lumen.Palette.text)
-                NoticeBar(level: .caution, text: "拦截会让 AI 调用的命令在访问所选位置时失败，建议先用演练模式观察。通过其他应用间接打开文件（例如让访达或文本编辑打开）不在归属范围内；拒绝也不能撤销此前已经发生的读取。")
+                NoticeBar(level: .caution, text: "拦截会让 AI 调用的命令在访问所选位置、连接所选 socket 或执行所选命令时失败，建议先用演练模式观察。通过其他应用间接打开文件（例如让访达或文本编辑打开）不在归属范围内；拒绝也不能撤销此前已经发生的读取。")
             }
         }
     }
@@ -426,7 +545,7 @@ struct LumenFileActivityView: View {
                     }
                     filterField("操作") {
                         Picker("", selection: $operation) {
-                            ForEach(["全部操作", "打开 / 可能读取", "创建", "修改", "删除", "移动", "拦截 / 演练"], id: \.self) {
+                            ForEach(Self.operations, id: \.self) {
                                 Text(L10n.text($0)).tag($0)
                             }
                         }.id(localizationState.revision)
@@ -542,9 +661,18 @@ struct LumenFileActivityView: View {
                     DetailPair(key: "可执行文件", value: record.executable, mono: true)
                     DetailPair(key: "操作", value: L10n.text(record.operation))
                     DetailPair(key: "时间", value: record.date.formatted())
-                    DetailPair(key: "文件路径", value: record.path, mono: true)
+                    DetailPair(key: record.isBehavior ? "目标" : "文件路径", value: record.path, mono: true)
                     if let destination = record.destination {
-                        DetailPair(key: "目标路径", value: destination, mono: true)
+                        DetailPair(key: record.kind == "mount" ? "挂载来源" : "目标路径", value: destination, mono: true)
+                    }
+                    if let detail = record.detail {
+                        DetailPair(key: "详情", value: detail, mono: true)
+                    }
+                    if let cwd = record.processMetadata["cwd"] {
+                        DetailPair(key: "工作目录", value: cwd, mono: true)
+                    }
+                    if let tty = record.processMetadata["tty"] {
+                        DetailPair(key: "终端", value: tty, mono: true)
                     }
                     if let reason = record.sensitiveReason {
                         DetailPair(key: "敏感规则", value: L10n.text(reason))
@@ -560,7 +688,7 @@ struct LumenFileActivityView: View {
                 if !record.processMetadata.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
                         MicroText("进程元数据")
-                        MonoText(text: record.processMetadata.sorted { $0.key < $1.key }
+                        MonoText(text: record.processMetadata.filter { $0.key != "cwd" && $0.key != "tty" }.sorted { $0.key < $1.key }
                             .map { $0.key + "=" + $0.value }.joined(separator: "  ·  "),
                                  size: 10, color: Lumen.Palette.textMuted)
                             .textSelection(.enabled)
@@ -680,8 +808,9 @@ struct LumenFileActivityView: View {
                 if !audit.active {
                     Text(L10n.text("全机采集需要包含审计扩展的签名构建：在「更多操作」中安装审计扩展，于系统设置批准，并为 AI Lock 审计扩展开启完全磁盘访问后开始。下方历史记录不代表当前正在监测。"))
                 }
-                Text(L10n.text("记录打开、创建、写入、关闭、修改后关闭、删除与移动事件；不能证明逐次 read/write、正文内容或数据外传。全机模式只保留敏感路径访问和 AI 进程树活动，跳过系统目录和重复事件。敏感标签按路径规则匹配，需人工核实。历史仅存本机路径和事件元数据，不保存文件正文；保留期、数量上限及系统事件缺口会影响完整性。"))
-                Text(L10n.text("AI 归属按扩展实时追踪的进程启动、派生和系统责任进程判断：AI 程序本身仍按名称规则识别，它启动的 shell、脚本和命令归入同一进程树。审计开始前已运行的进程按当时的父进程快照归属。由 AI 应用派生的进程也可能来自用户在该应用中的手动操作。"))
+                Text(L10n.text("记录打开、创建、写入、关闭、修改后关闭、删除、移动、克隆、复制、硬链接、交换内容与截断事件；不能证明逐次 read/write、正文内容或数据外传。全机模式只保留敏感路径访问和 AI 进程树活动，跳过系统目录和重复事件。敏感标签按路径规则匹配，需人工核实。历史仅存本机路径和事件元数据，不保存文件正文；保留期、数量上限及系统事件缺口会影响完整性。"))
+                Text(L10n.text("「进程行为」只记录 AI 进程树：执行值得注意的系统命令（只存命令路径和首个子命令）、连接密钥代理或容器 socket、sudo / su / 切换到 root、向进程树以外发送信号、获取任务端口或附加调试器、移除隔离属性和挂载卷。这些是行为线索，不是恶意判定。"))
+                Text(L10n.text("AI 归属按扩展实时追踪的进程启动、派生和系统责任进程判断：AI 程序本身按名称规则识别，名称不匹配时再看 AI 工具为子进程设置的环境变量名（只记录变量名）；它启动的 shell、脚本和命令归入同一进程树。审计开始前已运行的进程按当时的父进程快照归属。由 AI 应用派生的进程也可能来自用户在该应用中的手动操作。"))
                 Text(L10n.text("「访问后联网」列出同一 AI 进程树在文件访问后 2 分钟内新建的连接，每 2 秒采样，只表示时间先后；已有长连接上的传输与极短连接无法观察。"))
                 Text(L10n.text("模型用量仅从本机 Codex 与 Claude Code 会话日志读取。文件事件与模型会话只按项目目录和时间窗口作启发式关联，不代表因果关系；提示词、回复正文和凭据不会被保存。"))
             }
@@ -747,6 +876,8 @@ struct LumenFileActivityView: View {
             row["explanation"] = record.explanation
             if let destination = record.destination { row["destinationPath"] = destination }
             if let reason = record.sensitiveReason { row["sensitivePathRule"] = reason }
+            if let detail = record.detail { row["detail"] = detail }
+            if record.isBehavior { row["behavior"] = true }
             if let attribution = record.attribution {
                 row["attribution"] = attribution.kind
                 row["lineage"] = attribution.lineage
@@ -784,6 +915,14 @@ struct LumenFileActivityView: View {
                 "warningHeuristic": event.isWarning
             ]
         }
+        let securityRows: [[String: Any]] = timeline.events.map { event in
+            var row: [String: Any] = ["time": ISO8601DateFormatter().string(from: event.date), "kind": event.kind, "operation": event.operation,
+                                      "pid": event.pid, "executable": event.executable, "target": event.path, "aiHeuristic": event.isAI]
+            if let detail = event.detail { row["detail"] = detail }
+            if let destination = event.destination { row["destinationPath"] = destination }
+            if let attribution = event.attribution { row["attribution"] = attribution.kind; row["lineage"] = attribution.lineage }
+            return row
+        }
         let agentRows: [[String: Any]] = agentEvents.events.map { event in
             [
                 "time": ISO8601DateFormatter().string(from: event.date),
@@ -805,6 +944,7 @@ struct LumenFileActivityView: View {
                 "aiProcessTreeConnections": networkRows,
                 "applicationActivity": activityRows,
                 "aiToolActivity": agentRows,
+                "securityTimeline": securityRows,
                 "gaps": audit.gaps,
                 "filteredOutOfScope": String(audit.filtered),
                 "scope": scope,

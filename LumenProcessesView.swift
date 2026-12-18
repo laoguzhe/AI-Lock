@@ -35,12 +35,17 @@ final class ProcessesModel: ObservableObject {
     private var generation = 0
     private var sampling = false
     private let queue = DispatchQueue(label: "com.laogu.ailock.process-page", qos: .utility)
+    private let telemetry = ProcessTelemetryClient.shared
+    var telemetryStatus: String { telemetry.status }
+    var telemetryConnected: Bool { telemetry.connected && telemetry.snapshot != nil }
+    var aiAttributedCount: Int { entries.filter { $0.identity?.isAttributedToAI == true }.count }
 
     // ---------------------------------------------------------------- 生命周期
 
     func start() {
         stop()
         netMonitor.start()
+        telemetry.acquire("processes")
         refresh()
         let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
@@ -54,6 +59,7 @@ final class ProcessesModel: ObservableObject {
         timer?.invalidate()
         timer = nil
         netMonitor.stop()
+        telemetry.release("processes")
         sampling = false
     }
 
@@ -65,20 +71,36 @@ final class ProcessesModel: ObservableObject {
         let request = generation
         let processMonitor = monitor
         let processNetworkMonitor = netMonitor
+        // The extension snapshot is read on the main actor and merged off it; rows match by PID and start time.
+        let descriptors = telemetry.snapshot?.processes ?? []
+        let portsFromExtension = telemetry.snapshot?.portsScannedAt != nil
         queue.async { [weak self, processMonitor, processNetworkMonitor] in
             var result = processMonitor.sample()
             var portFailure: String?
-            let ports: [pid_t: [Int]]
-            do {
-                ports = try NetworkObservationService.shared.observation(maxAge: 15).listeningPorts(for: result)
-            } catch {
-                ports = [:]
-                portFailure = error.localizedDescription
+            var ports: [pid_t: [Int]] = [:]
+            if !portsFromExtension {
+                do {
+                    ports = try NetworkObservationService.shared.observation(maxAge: 15).listeningPorts(for: result)
+                } catch {
+                    portFailure = error.localizedDescription
+                }
             }
+            let byPID = Dictionary(descriptors.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
             let rates = processNetworkMonitor.currentRates()
             for index in result.indices {
                 let pid = result[index].pid
-                result[index].ports = ports[pid] ?? []
+                if let descriptor = byPID[pid], let start = result[index].startTime,
+                   abs(descriptor.start - Int64((start.timeIntervalSince1970 * 1_000_000).rounded())) <= 1_000 {
+                    result[index].identity = descriptor
+                    if portsFromExtension { result[index].ports = descriptor.listeningPorts ?? [] }
+                    if result[index].executablePath.isEmpty, !descriptor.executable.isEmpty {
+                        result[index] = MonitoredProcess(pid: pid, name: result[index].name, executablePath: descriptor.executable,
+                                                         cpuPercent: result[index].cpuPercent, memoryBytes: result[index].memoryBytes,
+                                                         startTime: result[index].startTime, isProtected: result[index].isProtected,
+                                                         userID: result[index].userID, ports: result[index].ports, identity: descriptor)
+                    }
+                }
+                if !portsFromExtension { result[index].ports = ports[pid] ?? [] }
                 if let rate = rates[pid] {
                     result[index].networkDown = rate.down
                     result[index].networkUp = rate.up
@@ -113,6 +135,8 @@ final class ProcessesModel: ObservableObject {
             $0.name.localizedCaseInsensitiveContains(query)
                 || $0.executablePath.localizedCaseInsensitiveContains(query)
                 || $0.ports.contains { String($0).contains(query) }
+                || ($0.identity.map { [$0.signingID ?? "", $0.teamID ?? "", ($0.lineage ?? []).joined(separator: " ")].joined(separator: " ") }?
+                    .localizedCaseInsensitiveContains(query) ?? false)
         }
         switch sortKey {
         case .cpu:
@@ -291,6 +315,7 @@ final class ProcessesModel: ObservableObject {
 
 struct LumenProcessesView: View {
     @ObservedObject private var localizationState = LumenLanguageState.shared
+    @ObservedObject private var telemetry = ProcessTelemetryClient.shared
     @StateObject private var model = ProcessesModel()
 
     private static let columns: [ColumnSpec] = [
@@ -299,8 +324,9 @@ struct LumenProcessesView: View {
         .fixed("处理器", 78, alignment: .trailing, numeric: true),
         .fixed("内存", 92, alignment: .trailing, numeric: true),
         .fixed("网络", 128, alignment: .trailing, numeric: true),
-        .flex("端口", min: 110, ideal: 150),
-        .flex("可执行文件", min: 160, ideal: 320),
+        .flex("端口", min: 100, ideal: 130),
+        .flex("身份", min: 130, ideal: 170),
+        .flex("可执行文件", min: 160, ideal: 300),
         .fixed("状态", 76)
     ]
 
@@ -323,6 +349,7 @@ struct LumenProcessesView: View {
     private var subtitle: String {
         UnitFormat.joined([
             L10n.text(model.status),
+            L10n.text(telemetry.status),
             L10n.format("已按%{0} · %{1}排序", arguments: [
                 L10n.text(model.sortKey.title),
                 L10n.text(model.ascending ? "升序" : "降序")
@@ -389,6 +416,16 @@ struct LumenProcessesView: View {
             }
             .scrollContentBackground(.hidden)
             .background(Lumen.Palette.canvas)
+            if let selected = model.selected {
+                ProcessDetailPanel(process: selected, telemetryConnected: model.telemetryConnected)
+                    .padding(.horizontal, Lumen.Metrics.pageInset)
+                    .padding(.vertical, Lumen.Metrics.s3)
+            } else if !model.telemetryConnected {
+                NoticeBar(level: .info,
+                          text: "安装并批准审计扩展后，这里会显示每个进程的签名 ID、Team ID、是否 ad-hoc 签名、父子派生链与 AI 归属；端口也改由扩展以系统权限读取，不再依赖 lsof。现在显示的是本地采样。")
+                    .padding(.horizontal, Lumen.Metrics.pageInset)
+                    .padding(.bottom, Lumen.Metrics.s3)
+            }
         }
     }
 
@@ -398,10 +435,84 @@ struct LumenProcessesView: View {
             tone: .active,
             trailing: [
                 "\(model.entries.count) 个进程",
+                model.telemetryConnected ? L10n.format("AI 进程树 %{0} 个", arguments: [String(model.aiAttributedCount)]) : L10n.text("身份：本地采样"),
                 "合计处理器 \(String(format: "%.1f", model.cpuTotal))%",
                 "合计内存 \(UnitFormat.bytes(model.memoryTotal))"
             ]
         )
+    }
+}
+
+// ============================================================================
+// MARK: - 详情
+// ============================================================================
+
+/// Identity and lineage from the extension; local sampling only knows PID, path and user.
+private struct ProcessDetailPanel: View {
+    let process: MonitoredProcess
+    let telemetryConnected: Bool
+
+    var body: some View {
+        LumenPanel("进程身份", code: "IDENTITY") {
+            VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
+                HStack(spacing: 8) {
+                    Text("\(process.name) · PID \(process.pid)").font(.system(size: 12, weight: .semibold))
+                    ForEach(ProcessIdentityBadge.badges(for: process), id: \.text) { badge in Pill(badge.text, tone: badge.tone) }
+                    Spacer()
+                }
+                DetailPair(key: "可执行文件", value: process.executablePath.isEmpty ? "—" : process.executablePath, mono: true)
+                DetailPair(key: "用户", value: "uid \(process.userID)" + (process.startTime.map { " · " + L10n.text("启动于") + " " + $0.formatted(date: .abbreviated, time: .standard) } ?? ""))
+                if let identity = process.identity {
+                    DetailPair(key: "签名 ID", value: (identity.signingID ?? "").isEmpty ? L10n.text("无（未签名或未知）") : identity.signingID!, mono: true)
+                    DetailPair(key: "Team ID", value: (identity.teamID ?? "").isEmpty ? "—" : identity.teamID!, mono: true)
+                    if let flags = identity.codeSigningFlags {
+                        DetailPair(key: "签名标志", value: String(format: "0x%08x", flags) + (identity.platformBinary == true ? " · " + L10n.text("平台二进制") : "") + (identity.isAdHoc ? " · ad-hoc" : ""), mono: true)
+                    }
+                    DetailPair(key: "父进程", value: "PID \(identity.parentPID)", mono: true)
+                    if let lineage = identity.lineage, lineage.count > 1 {
+                        DetailPair(key: "派生链", value: lineage.joined(separator: " → "), mono: true)
+                    }
+                    if let root = identity.aiRootExecutable, let pid = identity.aiRootPID {
+                        DetailPair(key: "AI 归属", value: L10n.format("%{0}（PID %{1}）· %{2}", arguments: [FileAuditRecord.applicationName(for: root), String(pid), L10n.text(ProcessIdentityBadge.attributionTitle(identity.attribution))]))
+                    }
+                    if let cwd = identity.cwd, !cwd.isEmpty { DetailPair(key: "工作目录", value: cwd, mono: true) }
+                    if let tty = identity.tty, !tty.isEmpty { DetailPair(key: "终端", value: tty, mono: true) }
+                    if let arguments = identity.arguments, arguments.count > 1 {
+                        DetailPair(key: "命令行", value: arguments.joined(separator: " "), mono: true)
+                    }
+                    if let source = identity.identitySource {
+                        Text(L10n.text(source == "es" ? "签名信息来自 Endpoint Security 在进程启动时的记录。" : "进程早于审计客户端启动，签名信息按运行中的代码读取；父子派生链来自启动时的快照。"))
+                            .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
+                    }
+                } else {
+                    Text(L10n.text(telemetryConnected ? "扩展尚未描述此进程（可能刚启动或已退出）。" : "未连接审计扩展：签名身份、派生链和 AI 归属不可用。"))
+                        .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
+                }
+            }
+        }
+    }
+}
+
+enum ProcessIdentityBadge {
+    struct Badge { let text: String; let tone: PillTone }
+    static func attributionTitle(_ kind: String?) -> String {
+        switch kind {
+        case "self": return "AI 程序"
+        case "descendant": return "AI 子进程"
+        case "responsible": return "AI 责任进程"
+        case "baseline": return "AI 子进程（启动前快照）"
+        default: return "未归属"
+        }
+    }
+    static func badges(for process: MonitoredProcess) -> [Badge] {
+        guard let identity = process.identity else { return [] }
+        var result: [Badge] = []
+        if identity.isAttributedToAI { result.append(Badge(text: attributionTitle(identity.attribution), tone: .caution)) }
+        if identity.platformBinary == true { result.append(Badge(text: "系统", tone: .neutral)) }
+        else if identity.isUnsigned { result.append(Badge(text: "未签名", tone: .danger)) }
+        else if identity.isAdHoc { result.append(Badge(text: "ad-hoc 签名", tone: .caution)) }
+        else if let team = identity.teamID, !team.isEmpty { result.append(Badge(text: team, tone: .neutral)) }
+        return result
     }
 }
 
@@ -504,6 +615,21 @@ private struct ProcessRow: View {
                 }
                 .padding(.horizontal, 10)
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+                // 身份：AI 归属 + 签名摘要（来自扩展）
+                HStack(spacing: 4) {
+                    let badges = ProcessIdentityBadge.badges(for: process)
+                    if badges.isEmpty {
+                        Text(process.identity == nil ? "—" : L10n.text("未知"))
+                            .font(Lumen.Typo.dense()).foregroundStyle(Lumen.Palette.textGhost)
+                    } else {
+                        ForEach(badges.prefix(2), id: \.text) { badge in Pill(badge.text, tone: badge.tone) }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .help(process.identity.map { [$0.signingID ?? "", $0.teamID ?? ""].filter { !$0.isEmpty }.joined(separator: " · ") } ?? "")
 
                 // 路径
                 Text(process.executablePath.isEmpty ? "—" : process.executablePath)
