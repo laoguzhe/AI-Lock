@@ -31,14 +31,17 @@ struct LumenFileActivityView: View {
     @State private var showingNotes = false
     @State private var exceptionsDraft = ""
     @State private var confirmEnforce = false
+    private static let visibleRowLimit = 200
 
-    private var records: [FileAuditRecord] {
-        (paused ? frozen : audit.events).filter {
+    private func filteredRecords() -> [FileAuditRecord] {
+        let cutoff = period == "全部历史" ? Date.distantPast : Date().addingTimeInterval(period == "最近 1 小时" ? -3600 : -86400)
+        let reviewed = audit.reviewed
+        return (paused ? frozen : audit.events).filter {
             (scope != "AI 工具（推测）" || $0.isAI)
                 && (!sensitiveOnly || $0.sensitiveReason != nil)
                 && (application == "全部应用" || $0.executable == application)
-                && (period == "全部历史" || $0.date >= Date().addingTimeInterval(period == "最近 1 小时" ? -3600 : -86400))
-                && (!unreviewedOnly || !audit.reviewed.contains($0.id))
+                && $0.date >= cutoff
+                && (!unreviewedOnly || !reviewed.contains($0.id))
                 && (operation == "全部操作"
                     || (operation == "打开 / 可能读取" && $0.kind == "open")
                     || (operation == "修改" && ($0.operation == "修改后关闭" || $0.kind == "write"))
@@ -49,18 +52,17 @@ struct LumenFileActivityView: View {
         }
     }
 
-    private var selectedRecord: FileAuditRecord? {
-        records.first { $0.id == selected }
-    }
-
     var body: some View {
         let _ = localizationState.revision
+        // Filter once per render; the page redraws on every extension delivery.
+        let records = filteredRecords()
+        let selectedRecord = records.first { $0.id == selected }
         ModulePage(
             module: .files,
             subtitle: subtitle,
-            trailing: { headerActions },
-            footer: { footer },
-            content: { content }
+            trailing: { headerActions(records) },
+            footer: { footer(records, selectedRecord: selectedRecord) },
+            content: { content(records, selectedRecord: selectedRecord) }
         )
         .alert(L10n.text("清空本地安全活动历史？"), isPresented: $confirmClear) {
             Button(L10n.text("取消"), role: .cancel) {}
@@ -98,7 +100,7 @@ struct LumenFileActivityView: View {
     }
 
     @ViewBuilder
-    private var headerActions: some View {
+    private func headerActions(_ records: [FileAuditRecord]) -> some View {
         Button(L10n.text(audit.active ? "停止文件审计" : "开始文件审计")) {
             if audit.active { audit.stop() } else { audit.start(root: URL(fileURLWithPath: "/")) }
         }
@@ -110,7 +112,7 @@ struct LumenFileActivityView: View {
                 if !paused { frozen = audit.events }
                 paused.toggle()
             }
-            Button(L10n.text("导出 JSON…")) { exportRecords() }.disabled(records.isEmpty && activity.events.isEmpty && agentEvents.events.isEmpty)
+            Button(L10n.text("导出 JSON…")) { exportRecords(records) }.disabled(records.isEmpty && activity.events.isEmpty && agentEvents.events.isEmpty)
             Button(L10n.text("清空历史…")) { confirmClear = true }.disabled(audit.events.isEmpty && activity.events.isEmpty && agentEvents.events.isEmpty)
             Divider()
             Button(L10n.text("查询审计扩展")) { extensions.queryAudit() }.disabled(extensions.busy)
@@ -130,7 +132,7 @@ struct LumenFileActivityView: View {
 
     // ---------------------------------------------------------------- 内容
 
-    private var content: some View {
+    private func content(_ records: [FileAuditRecord], selectedRecord: FileAuditRecord?) -> some View {
         ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: Lumen.Metrics.s3) {
                 // Shown first: the install action lives in the header menu, so its result must be visible without scrolling.
@@ -140,7 +142,7 @@ struct LumenFileActivityView: View {
                 }
                 aiBehaviorPanel
                 activityPanel
-                scopeSummary
+                scopeSummary(records)
                 if !audit.active { inactiveNotice }
                 if !audit.gaps.isEmpty { gapsNotice }
                 if audit.filtered > 0 {
@@ -149,7 +151,7 @@ struct LumenFileActivityView: View {
                 }
                 protectionPanel
                 filterPanel
-                eventTable
+                eventTable(records)
                 if let record = selectedRecord { detailPanel(record) }
                 if !exportError.isEmpty {
                     NoticeBar(level: .danger, text: exportError)
@@ -294,25 +296,18 @@ struct LumenFileActivityView: View {
 
     // ---------------------------------------------------------------- 概览
 
-    private var scopeSummary: some View {
+    private func scopeSummary(_ records: [FileAuditRecord]) -> some View {
         HStack(spacing: Lumen.Metrics.s3) {
             tile("采集状态", audit.active ? "进行中" : "未采集",
                  tone: audit.active ? Lumen.Palette.activeInk : Lumen.Palette.cautionInk,
                  symbol: audit.active ? "record.circle" : "pause.circle")
             tile("事件总数", "\(audit.events.count)", symbol: "doc.text")
-            tile("AI 敏感访问", "\(aiSensitiveCount)", tone: aiSensitiveCount > 0 ? Lumen.Palette.cautionInk : Lumen.Palette.text,
+            tile("AI 敏感访问", "\(audit.summary.aiSensitive)", tone: audit.summary.aiSensitive > 0 ? Lumen.Palette.cautionInk : Lumen.Palette.text,
                  symbol: "exclamationmark.triangle")
-            tile("待核实", "\(unreviewedCount)", tone: unreviewedCount > 0 ? Lumen.Palette.cautionInk : Lumen.Palette.text,
+            tile("待核实", "\(audit.summary.unreviewed)", tone: audit.summary.unreviewed > 0 ? Lumen.Palette.cautionInk : Lumen.Palette.text,
                  symbol: "checkmark.circle")
             tile("当前显示", "\(records.count) / \(audit.events.count)", symbol: "line.3.horizontal.decrease")
         }
-    }
-
-    private var aiSensitiveCount: Int {
-        audit.events.filter { $0.isAI && $0.sensitiveReason != nil }.count
-    }
-    private var unreviewedCount: Int {
-        audit.events.filter { !audit.reviewed.contains($0.id) }.count
     }
 
     private func tile(_ label: String, _ value: String, tone: Color = Lumen.Palette.text, symbol: String = "") -> some View {
@@ -424,7 +419,7 @@ struct LumenFileActivityView: View {
                     filterField("应用") {
                         Picker("", selection: $application) {
                             Text(L10n.text("全部应用")).tag("全部应用")
-                            ForEach(Array(Set(audit.events.map(\.executable))).sorted(), id: \.self) { path in
+                            ForEach(audit.summary.executables, id: \.self) { path in
                                 Text(URL(fileURLWithPath: path).lastPathComponent).tag(path)
                             }
                         }.id(localizationState.revision)
@@ -486,7 +481,7 @@ struct LumenFileActivityView: View {
         .flex("文件路径", min: 180, ideal: 320)
     ]
 
-    private var eventTable: some View {
+    private func eventTable(_ records: [FileAuditRecord]) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 ForEach(Array(Self.columns.enumerated()), id: \.offset) { _, column in
@@ -510,22 +505,31 @@ struct LumenFileActivityView: View {
                 )
                 .frame(height: 240)
             } else {
-                LazyVStack(spacing: 0) {
-                    ForEach(records) { record in
-                        FileEventRow(
-                            record: record,
-                            reviewed: audit.reviewed.contains(record.id),
-                            correlated: audit.correlated.contains(record.id),
-                            selected: selected == record.id,
-                            onTap: { selected = record.id }
-                        )
+                // Bounded row count keeps each redraw cheap; the full set stays reachable through filters and export.
+                ScrollView(.vertical) {
+                    LazyVStack(spacing: 0) {
+                        ForEach(records.prefix(Self.visibleRowLimit)) { record in
+                            FileEventRow(
+                                record: record,
+                                reviewed: audit.reviewed.contains(record.id),
+                                correlated: audit.correlated.contains(record.id),
+                                selected: selected == record.id,
+                                onTap: { selected = record.id }
+                            )
+                        }
+                        if records.count > Self.visibleRowLimit {
+                            Text(L10n.format("仅显示最新 %{0} 条；收紧筛选或导出 JSON 查看其余 %{1} 条。",
+                                             arguments: [String(Self.visibleRowLimit), String(records.count - Self.visibleRowLimit)]))
+                                .font(Lumen.Typo.caption())
+                                .foregroundStyle(Lumen.Palette.textFaint)
+                                .padding(10)
+                        }
                     }
                 }
+                .frame(maxHeight: 380)
             }
         }
         .lumenPanel()
-        .frame(maxHeight: 380)
-        .clipped()
     }
 
     // ---------------------------------------------------------------- 详情
@@ -692,14 +696,14 @@ struct LumenFileActivityView: View {
         .padding(.horizontal, 2)
     }
 
-    private var footer: some View {
+    private func footer(_ records: [FileAuditRecord], selectedRecord: FileAuditRecord?) -> some View {
         PageFooter(
             leading: paused ? "显示已暂停" : audit.status,
             tone: paused ? .caution : (audit.active ? .active : .caution),
             trailing: [
                 L10n.format("显示 %{0} / %{1} 条", arguments: [String(records.count), String(audit.events.count)]),
-                L10n.format("AI 敏感访问 %{0} 条", arguments: [String(aiSensitiveCount)]),
-                L10n.format("已拦截 %{0} 次", arguments: [String(audit.events.filter { $0.decision == "denied" }.count)]),
+                L10n.format("AI 敏感访问 %{0} 条", arguments: [String(audit.summary.aiSensitive)]),
+                L10n.format("已拦截 %{0} 次", arguments: [String(audit.summary.denied)]),
                 selectedRecord == nil ? "选中事件查看详情" : "已选中 1 项"
             ]
         )
@@ -723,7 +727,7 @@ struct LumenFileActivityView: View {
         NSPasteboard.general.setString(details, forType: .string)
     }
 
-    private func exportRecords() {
+    private func exportRecords(_ records: [FileAuditRecord]) {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = L10n.text("安全活动.json")
         guard panel.runModal() == .OK, let url = panel.url else { return }
@@ -952,6 +956,19 @@ private extension ColumnSpec {
 // MARK: - 事件行
 // ============================================================================
 
+/// NSWorkspace icon lookups hit the disk; rows redraw every second, so cache per executable.
+@MainActor
+private enum ExecutableIconCache {
+    private static var icons: [String: NSImage] = [:]
+    static func icon(for executable: String) -> NSImage {
+        if let cached = icons[executable] { return cached }
+        let icon = NSWorkspace.shared.icon(forFile: executable)
+        if icons.count >= 512 { icons.removeAll(keepingCapacity: true) }
+        icons[executable] = icon
+        return icon
+    }
+}
+
 private struct FileEventRow: View {
     let record: FileAuditRecord
     let reviewed: Bool
@@ -967,7 +984,7 @@ private struct FileEventRow: View {
                     .frame(width: 78, alignment: .leading)
 
                 HStack(spacing: 7) {
-                    AppGlyph(name: record.application, image: NSWorkspace.shared.icon(forFile: record.executable), size: 17)
+                    AppGlyph(name: record.application, image: ExecutableIconCache.icon(for: record.executable), size: 17)
                     Text(record.application)
                         .font(Lumen.Typo.dense())
                         .foregroundStyle(Lumen.Palette.text)

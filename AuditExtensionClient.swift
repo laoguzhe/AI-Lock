@@ -16,6 +16,14 @@ final class AuditExtensionClient: ObservableObject {
     @Published private(set) var gaps: [String] = []
     @Published private(set) var reviewed: Set<UUID> = []
     @Published private(set) var filtered: UInt64 = 0
+    /// Recomputed only when events or review marks change; the page must not rescan events per render.
+    struct Summary: Equatable {
+        var aiSensitive = 0
+        var denied = 0
+        var unreviewed = 0
+        var executables: [String] = []
+    }
+    @Published private(set) var summary = Summary()
     @Published private(set) var historyStatus = "本地历史加载中"
     @Published private(set) var protection: AuditProtectionSettings
     @Published private(set) var protectionStatus = "敏感目录保护未启用"
@@ -42,6 +50,7 @@ final class AuditExtensionClient: ObservableObject {
                 clearedAt = history.clearedAt
                 gaps = Array(history.gaps.suffix(20)); reviewed = history.reviewed.intersection(Set(events.map(\.id)))
                 correlated = AuditCorrelation.correlatedIDs(files: events, network: network)
+                summarize()
                 if events.count != history.events.count || network.count != (history.network ?? []).count || reviewed.count != history.reviewed.count { persist() }
             }
             historyStatus = "本地历史：最近 7 天，最多 10000 条"
@@ -51,20 +60,32 @@ final class AuditExtensionClient: ObservableObject {
             let retained = AuditRetention.trim(self.events, limit: Self.eventLimit), retainedNetwork = Self.retainedNetwork(self.network)
             guard retained.count != self.events.count || retainedNetwork.count != self.network.count else { return }
             self.events = retained; self.network = retainedNetwork
-            self.correlated = AuditCorrelation.correlatedIDs(files: retained, network: retainedNetwork); self.persist()
+            self.correlated = AuditCorrelation.correlatedIDs(files: retained, network: retainedNetwork); self.summarize(); self.persist()
         }
         retentionTimer = retention; RunLoop.main.add(retention, forMode: .common)
     }
     private static func retainedNetwork(_ records: [NetworkAuditRecord]) -> [NetworkAuditRecord] {
         Array(records.filter { $0.date > Date().addingTimeInterval(-7 * 86400) }.prefix(networkLimit))
     }
-    func clearHistory() { clearedAt = Date(); events = []; network = []; correlated = []; gaps = []; reviewed = []; filtered = 0; persist() }
-    func markReviewed(_ record: FileAuditRecord) { reviewed.insert(record.id); persist() }
+    private func summarize() {
+        var next = Summary()
+        var executables = Set<String>()
+        for record in events {
+            if record.isAI && record.sensitiveReason != nil { next.aiSensitive += 1 }
+            if record.decision == "denied" { next.denied += 1 }
+            if !reviewed.contains(record.id) { next.unreviewed += 1 }
+            executables.insert(record.executable)
+        }
+        next.executables = executables.sorted()
+        if next != summary { summary = next }
+    }
+    func clearHistory() { clearedAt = Date(); events = []; network = []; correlated = []; gaps = []; reviewed = []; filtered = 0; pendingFiltered = 0; summarize(); persist() }
+    func markReviewed(_ record: FileAuditRecord) { reviewed.insert(record.id); summarize(); persist() }
     /// Bursts of extension events are written at most every few seconds instead of once per fetch.
     private func schedulePersist() {
         guard !persistScheduled else { return }
         persistScheduled = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.persistScheduled = false; self?.persist() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in self?.persistScheduled = false; self?.persist() }
     }
     private func persist() {
         reviewed.formIntersection(Set(events.map(\.id)))
@@ -110,6 +131,7 @@ final class AuditExtensionClient: ObservableObject {
     private var cursor = "0"
     private var generation = UUID()
     private var fetching = false
+    private var pendingFiltered: UInt64 = 0
     func start(root: URL) {
         guard !busy else { return }
         disconnect(); lines = []; cursor = "0"
@@ -161,7 +183,9 @@ final class AuditExtensionClient: ObservableObject {
         var changed = false
         if payload["reset"] as? Bool == true { lines.insert("扩展交付窗口已重置", at: 0); gaps.append("扩展交付窗口已重置"); changed = true }
         if let gap = payload["deliveryGap"] as? String, gap != "0" { lines.insert("交付窗口遗漏 \(gap) 条；不是完整审计日志", at: 0); gaps.append("交付遗漏 \(gap) 条"); changed = true }
-        if let value = payload["filtered"] as? String, let count = UInt64(value) { filtered &+= count }
+        if let value = payload["filtered"] as? String, let count = UInt64(value) { pendingFiltered &+= count }
+        // An empty page must not publish anything: every published change re-renders the activity page.
+        guard !events.isEmpty || changed else { return }
         var knownFiles = Set(self.events.map(\.id)), knownNetwork = Set(network.map(\.id))
         var newFiles: [FileAuditRecord] = [], newNetwork: [NetworkAuditRecord] = [], newLines: [String] = []
         let accepted: (Date) -> Bool = { [clearedAt] date in clearedAt.map { date > $0 } ?? true }
@@ -179,11 +203,12 @@ final class AuditExtensionClient: ObservableObject {
                 newLines.append("\(kind) · PID \(event["pid"] ?? "?") · \(event["path"] ?? "")" + (event["destinationPath"].map { " → \($0)" } ?? ""))
             }
         }
-        lines = Array((newLines.reversed() + lines).prefix(500))
-        gaps = Array(gaps.suffix(20))
+        if !newLines.isEmpty { lines = Array((newLines.reversed() + lines).prefix(500)) }
+        if gaps.count > 20 { gaps = Array(gaps.suffix(20)) }
+        if pendingFiltered > 0 { filtered &+= pendingFiltered; pendingFiltered = 0 }
         if !newFiles.isEmpty { self.events = AuditRetention.trim(newFiles.reversed() + self.events, limit: Self.eventLimit) }
         if !newNetwork.isEmpty { network = Self.retainedNetwork(newNetwork.reversed() + network) }
-        if !newFiles.isEmpty || !newNetwork.isEmpty { correlated = AuditCorrelation.correlatedIDs(files: self.events, network: network); changed = true }
+        if !newFiles.isEmpty || !newNetwork.isEmpty { correlated = AuditCorrelation.correlatedIDs(files: self.events, network: network); summarize(); changed = true }
         if changed { schedulePersist() }
     }
     deinit { timer?.invalidate(); retentionTimer?.invalidate(); connection?.invalidate() }

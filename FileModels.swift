@@ -108,6 +108,7 @@ struct AuditAttribution: Codable, Equatable {
 }
 
 /// Heuristic labels aid review; they do not prove application identity or content disclosure.
+/// Derived labels are computed once: the activity page re-renders on every delivery and must not rescan paths.
 struct FileAuditRecord: Identifiable, Codable {
     let id: UUID
     let date: Date
@@ -121,15 +122,37 @@ struct FileAuditRecord: Identifiable, Codable {
     /// Protection decisions only: "denied" or "would-deny", and the ES action that was evaluated.
     let decision: String?
     let action: String?
+    let processMetadata: [String: String]
+    let application: String
+    let isAI: Bool
+    let sensitiveReason: String?
+    private enum CodingKeys: String, CodingKey { case id, date, kind, operation, pid, executable, path, destination, attribution, decision, action, processMetadata }
     static func applicationName(for executable: String) -> String {
         let parts = executable.split(separator: "/").map(String.init)
         if let app = parts.first(where: { $0.lowercased().hasSuffix(".app") }) { return String(app.dropLast(4)) }
         return URL(fileURLWithPath: executable).lastPathComponent
     }
-    var application: String { Self.applicationName(for: executable) }
-    var isAI: Bool {
+    private static func isAI(attribution: AuditAttribution?, executable: String, signingID: String?) -> Bool {
         if let attribution { return attribution.rootKey != nil }
-        return AuditAIRules.matches(executable + " " + (processMetadata["signingID"] ?? ""))
+        return AuditAIRules.matches(executable + " " + (signingID ?? ""))
+    }
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(UUID.self, forKey: .id)
+        date = try values.decode(Date.self, forKey: .date)
+        kind = try values.decode(String.self, forKey: .kind)
+        operation = try values.decode(String.self, forKey: .operation)
+        pid = try values.decode(String.self, forKey: .pid)
+        executable = try values.decode(String.self, forKey: .executable)
+        path = try values.decode(String.self, forKey: .path)
+        destination = try values.decodeIfPresent(String.self, forKey: .destination)
+        attribution = try values.decodeIfPresent(AuditAttribution.self, forKey: .attribution)
+        decision = try values.decodeIfPresent(String.self, forKey: .decision)
+        action = try values.decodeIfPresent(String.self, forKey: .action)
+        processMetadata = try values.decode([String: String].self, forKey: .processMetadata)
+        application = Self.applicationName(for: executable)
+        isAI = Self.isAI(attribution: attribution, executable: executable, signingID: processMetadata["signingID"])
+        sensitiveReason = AuditPathRules.sensitiveReason(path: path, destination: destination)
     }
     var aiLabel: String? {
         guard isAI else { return nil }
@@ -191,8 +214,6 @@ struct FileAuditRecord: Identifiable, Codable {
         default: return "系统文件事件；需结合进程身份核实。"
         }
     }
-    var sensitiveReason: String? { AuditPathRules.sensitiveReason(path: path, destination: destination) }
-    let processMetadata: [String: String]
     init?(_ payload: [String: Any]) {
         guard let kind = payload["kind"] as? String, let path = payload["path"] as? String,
               let executable = payload["executable"] as? String, let timestamp = payload["receivedAt"] as? Double else { return nil }
@@ -206,6 +227,9 @@ struct FileAuditRecord: Identifiable, Codable {
         self.attribution = AuditAttribution(payload)
         self.decision = payload["decision"] as? String
         self.action = payload["authEvent"] as? String
+        application = Self.applicationName(for: executable)
+        isAI = Self.isAI(attribution: attribution, executable: executable, signingID: metadata["signingID"])
+        sensitiveReason = AuditPathRules.sensitiveReason(path: path, destination: destination)
         switch kind {
         case "open": operation = "打开（可能读取）"
         case "close": operation = payload["modified"] as? Bool == true ? "修改后关闭" : "关闭（未报告修改）"

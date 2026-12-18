@@ -1911,6 +1911,7 @@ enum L10n {
         "AI 归属按扩展实时追踪的进程启动、派生和系统责任进程判断：AI 程序本身仍按名称规则识别，它启动的 shell、脚本和命令归入同一进程树。审计开始前已运行的进程按当时的父进程快照归属。由 AI 应用派生的进程也可能来自用户在该应用中的手动操作。": "AI attribution follows process launches, spawns and the system responsible process tracked live by the extension. AI programs themselves are still identified by name rules; the shells, scripts and commands they start join the same process tree. Processes already running when the audit started are attributed from a parent-process snapshot. Processes spawned by an AI app may also come from manual actions inside that app.",
         "「访问后联网」列出同一 AI 进程树在文件访问后 2 分钟内新建的连接，每 2 秒采样，只表示时间先后；已有长连接上的传输与极短连接无法观察。": "Network After Access lists connections the same AI process tree opened within 2 minutes after a file access, sampled every 2 seconds. It shows timing only; traffic on existing long-lived connections and very short connections cannot be observed.",
         "已拦截 %{0} 次": "%{0} blocked",
+        "仅显示最新 %{0} 条；收紧筛选或导出 JSON 查看其余 %{1} 条。": "Showing the newest %{0}; narrow the filters or export JSON to see the other %{1}.",
         "已拦截": "Blocked",
         "演练拦截": "Dry-run block",
         "选中事件详情": "Select an Event for Details",
