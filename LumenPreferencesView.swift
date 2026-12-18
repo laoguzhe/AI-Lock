@@ -1,3 +1,4 @@
+import UserNotifications
 import AppKit
 import Carbon.HIToolbox
 import ServiceManagement
@@ -508,6 +509,14 @@ struct LumenPreferencesView: View {
 
 struct LumenAlertsThresholdsView: View {
     @ObservedObject private var localizationState = LumenLanguageState.shared
+    private func refreshNotificationStatus() {
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            DispatchQueue.main.async { notificationsDenied = settings.authorizationStatus == .denied }
+        }
+    }
+
+    @State private var notificationsDenied = false
+    @AppStorage("alert.aiAudit.enabled") private var auditAlerts = true
     @State private var alerts = AppSettings.shared.alerts
     @State private var cameraMonitoringEnabled = UserDefaults.standard.bool(forKey: "alert.camera.enabled")
     @State private var microphoneMonitoringEnabled = UserDefaults.standard.bool(forKey: "alert.microphone.enabled")
@@ -522,6 +531,20 @@ struct LumenAlertsThresholdsView: View {
         let _ = localizationState.revision
         ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 0) {
+            AuditSummaryCard()
+            SettingRow("AI 文件风险提醒", detail: "文件审计运行时，敏感访问、模拟拦截和实际拦截会触发系统通知。开关即时生效。") {
+                LumenToggle(isOn: $auditAlerts)
+            }
+            .onChange(of: auditAlerts) { _, enabled in
+                if enabled { NotificationManager.shared.requestAuthorization { notificationsDenied = $0 == .denied } }
+            }
+            .onAppear { refreshNotificationStatus() }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                refreshNotificationStatus()
+            }
+            if auditAlerts && notificationsDenied {
+                NoticeBar(level: .caution, text: "通知未授权：请在系统设置 › 通知 中允许 AI Lock 发送通知。")
+            }
             LumenPanel("阈值", code: "ALERT") {
                 VStack(spacing: 0) {
                     SettingRow("摄像头使用提醒", detail: "需要启用后，才会在 macOS 报告摄像头正在使用时提醒") {

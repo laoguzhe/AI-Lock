@@ -3,7 +3,7 @@ import SwiftUI
 
 // ============================================================================
 //  菜单栏总览弹窗
-//  打开即读数：三格资源 + 网络曲线 + 模块入口。信息密度优先，不做装饰。
+//  打开即读数：文件审计 + 紧凑资源 + 模块入口。信息密度优先，不做装饰。
 // ============================================================================
 
 struct LumenOverviewView: View {
@@ -27,7 +27,6 @@ struct LumenOverviewView: View {
     @FocusState private var searchFocused: Bool
 
     private var snapshot: SystemSnapshot { monitoring.snapshot }
-    private var history: [NetworkHistoryPoint] { NetworkHistory.shared.snapshot(now: snapshot.timestamp) }
     private let search = QuickSearch.shared
     private let alerts = ResourceAlerts()
 
@@ -36,6 +35,7 @@ struct LumenOverviewView: View {
         let _ = language.revision
         VStack(alignment: .leading, spacing: 0) {
             topBar
+            AuditSummaryCard().padding(.horizontal, 15).padding(.top, 9)
             resourceMeters
             networkBlock
             moduleGrid
@@ -164,44 +164,28 @@ struct LumenOverviewView: View {
     // ---------------------------------------------------------------- 资源
 
     private var resourceMeters: some View {
-        VStack(spacing: 0) {
-            meterRow(
-                title: "处理器",
-                symbol: "cpu",
-                fraction: snapshot.cpuUsage,
-                value: String(format: "%.0f%%", snapshot.cpuUsage * 100),
-                tone: snapshot.cpuUsage * 100 >= alerts.threshold(for: .cpu) ? Lumen.Palette.danger : Lumen.Palette.active,
-                alert: snapshot.cpuUsage * 100 >= alerts.threshold(for: .cpu)
-            )
-            meterRow(
-                title: "内存",
-                symbol: "memorychip",
-                fraction: memoryFraction,
-                value: String(format: "%.0f%%", memoryFraction * 100),
-                tone: memoryAlert ? Lumen.Palette.caution : Lumen.Palette.active,
-                alert: memoryAlert
-            )
-            meterRow(
-                title: "磁盘",
-                symbol: "internaldrive",
-                fraction: diskFraction,
-                value: diskLow ? UnitFormat.bytes(snapshot.diskTotal > snapshot.diskUsed ? snapshot.diskTotal - snapshot.diskUsed : 0) + " " + L10n.text("可用") : String(format: "%.0f%%", diskFraction * 100),
-                tone: diskFraction >= 0.9 ? Lumen.Palette.danger : Lumen.Palette.active,
-                alert: diskFraction >= 0.9
-            )
+        HStack(spacing: 12) {
+            metric("处理器", snapshot.cpuUsage, snapshot.cpuUsage * 100 >= alerts.threshold(for: .cpu))
+            metric("内存", memoryFraction, memoryAlert)
+            metric("磁盘", diskFraction, diskLow)
             if let battery = snapshot.batteryPercent, battery <= 30 {
-                meterRow(
-                    title: "电池",
-                    fraction: Double(battery) / 100,
-                    value: "\(battery)%",
-                    tone: battery <= 20 ? Lumen.Palette.danger : Lumen.Palette.caution,
-                    alert: true
-                )
+                metric("电池", Double(battery) / 100, true)
             }
         }
         .padding(.horizontal, 15)
-        .padding(.top, 6)
-        .padding(.bottom, 9)
+        .padding(.vertical, 8)
+    }
+
+    private func metric(_ title: String, _ fraction: Double, _ warning: Bool) -> some View {
+        VStack(spacing: 4) {
+            HStack(spacing: 3) {
+                Text(L10n.text(title)).foregroundStyle(Lumen.Palette.textMuted)
+                Spacer(minLength: 0)
+                Text(String(format: "%.0f%%", fraction * 100)).monospacedDigit()
+                    .foregroundStyle(warning ? Lumen.Palette.danger : Lumen.Palette.text)
+            }.font(.system(size: 11)).lineLimit(1).minimumScaleFactor(0.75)
+            MeterBar(fraction: fraction, tone: warning ? Lumen.Palette.danger : Lumen.Palette.active)
+        }
     }
 
     private var memoryFraction: Double {
@@ -219,35 +203,7 @@ struct LumenOverviewView: View {
         return Double(free) / Double(snapshot.diskTotal) * 100 <= alerts.threshold(for: .diskFreePercent)
     }
 
-    private func meterRow(title: String, symbol: String? = nil, fraction: Double, value: String, tone: Color, alert: Bool) -> some View {
-        HStack(spacing: 11) {
-            HStack(spacing: 5) {
-                if let symbol {
-                    Image(systemName: symbol)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Lumen.Palette.textFaint)
-                        .frame(width: 13)
-                }
-                Text(L10n.text(title))
-                    .font(Lumen.Typo.dense())
-                    .foregroundStyle(Lumen.Palette.textMuted)
-            }
-            .frame(width: 76, alignment: .leading)
-            MeterBar(fraction: fraction, tone: tone)
-            MonoText(text: value,
-                     size: 11.5,
-                     weight: alert ? .semibold : .regular,
-                     color: alert ? tone : Lumen.Palette.text)
-                .frame(width: 76, alignment: .trailing)
-        }
-        .padding(.vertical, 8)
-        .hairlineBottom()
-    }
-
-    // ---------------------------------------------------------------- 网络
-
     private var networkBlock: some View {
-        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 MicroText("网络")
                 Spacer(minLength: 0)
@@ -264,16 +220,9 @@ struct LumenOverviewView: View {
                     Text(up.unit).font(.system(size: 9.5)).foregroundStyle(Lumen.Palette.textFaint)
                 }
             }
-            // 历史记录保存的是上下行合计速率，因此只画单条曲线；
-            // 瞬时上下行数值在上方以数字单独给出。
-            TrafficSparkline(samples: history.map(\.bytesPerSecond), secondary: nil)
-                .frame(height: 38)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .lumenPanel(radius: 8, fill: Lumen.Palette.sunken)
-        .padding(.horizontal, 15)
-        .padding(.bottom, 12)
+            .padding(.horizontal, 15)
+            .padding(.bottom, 8)
+            .hairlineBottom()
     }
 
     // ---------------------------------------------------------------- 模块
@@ -486,5 +435,46 @@ private struct ModuleDropDelegate: DropDelegate {
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
         DropProposal(operation: .move)
+    }
+}
+
+struct AuditSummaryCard: View {
+    @ObservedObject private var audit = AuditExtensionClient.shared
+
+    var body: some View {
+        Button {
+            _ = DashboardWindow.open(.files)
+        } label: {
+            VStack(spacing: 9) {
+                HStack {
+                    Label(L10n.text("安全活动"), systemImage: "checkmark.shield")
+                        .font(.system(size: 13, weight: .semibold))
+                    Spacer()
+                    StatusDot(tone: audit.active ? .active : .caution, size: 6)
+                    Text(L10n.text(audit.active ? "进行中" : "未采集"))
+                    Image(systemName: "chevron.right")
+                }
+                HStack(spacing: 4) {
+                    count("AI 敏感访问", audit.summary.aiSensitive, Lumen.Palette.cautionInk)
+                    count("已拦截", audit.summary.denied, Lumen.Palette.danger)
+                    count("待核实", audit.summary.unreviewed, Lumen.Palette.cautionInk)
+                    count("事件总数", audit.events.count, Lumen.Palette.text)
+                }
+            }
+            .font(.system(size: 11))
+            .foregroundStyle(Lumen.Palette.text)
+            .padding(10)
+            .lumenPanel(radius: 8, fill: Lumen.Palette.sunken)
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+
+    private func count(_ title: String, _ value: Int, _ tone: Color) -> some View {
+        VStack(spacing: 3) {
+            Text(String(value)).font(.system(size: 16, weight: .semibold)).monospacedDigit()
+                .foregroundStyle(value > 0 ? tone : Lumen.Palette.text)
+            Text(L10n.text(title)).foregroundStyle(Lumen.Palette.textMuted)
+                .lineLimit(1).minimumScaleFactor(0.7)
+        }.frame(maxWidth: .infinity)
     }
 }

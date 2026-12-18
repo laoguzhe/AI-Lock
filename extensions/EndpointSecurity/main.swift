@@ -184,7 +184,10 @@ func auditBehaviorFacts(_ message: UnsafePointer<es_message_t>, node: AuditProce
     }
     switch msg.event_type {
     case ES_EVENT_TYPE_NOTIFY_UIPC_CONNECT:
-        return AuditBehaviorFacts(kind: "socket", path: tokenString(msg.event.uipc_connect.file.pointee.path))
+        // IDE and system IPC sockets are connected every second; only credential and container sockets are a signal.
+        let path = tokenString(msg.event.uipc_connect.file.pointee.path)
+        guard AuditSocketRule.isCredentialSocket(path) else { return nil }
+        return AuditBehaviorFacts(kind: "socket", path: path)
     case ES_EVENT_TYPE_NOTIFY_SIGNAL:
         let signal = msg.event.signal
         guard signal.sig != 0, let target = foreign(signal.target) else { return nil }
@@ -498,7 +501,13 @@ func auditPathMatches(_ path: String, _ destination: String?, root: String) -> B
 func auditFocusKeeps(_ file: AuditFileFacts, facts: AuditProcessFacts, node: AuditProcessNode, repeats: AuditRepeatFilter) -> Bool {
     let sensitive = AuditPathRules.sensitiveReason(path: file.path, destination: file.destination) != nil
     guard AuditFocus.keeps(kind: file.kind, path: file.path, modified: file.modified, sensitive: sensitive, attributed: node.root != nil) else { return false }
-    return sensitive || !repeats.isRepeat("\(facts.key.pid)|\(file.kind)|\(file.path)", now: Date().timeIntervalSince1970)
+    // write, truncate and modified-close of one file within the window are one modification, not three events.
+    let repeatKind = ["write", "truncate", "close"].contains(file.kind) ? "modify" : file.kind
+    return sensitive || !repeats.isRepeat("\(facts.key.pid)|\(repeatKind)|\(file.path)", now: Date().timeIntervalSince1970)
+}
+/// Behaviour events repeat too (an agent polling ssh-agent, a build re-executing a tool); one per window is enough.
+func auditBehaviorKeeps(_ behavior: AuditBehaviorFacts, facts: AuditProcessFacts, repeats: AuditRepeatFilter) -> Bool {
+    !repeats.isRepeat("\(facts.key.pid)|\(behavior.kind)|\(behavior.path)", now: Date().timeIntervalSince1970)
 }
 /// Behaviour events of an AI tree: the exec of a notable command, or one of the subscribed process actions.
 /// Returns nil for unrelated event types or for processes outside every AI tree.
@@ -512,19 +521,18 @@ func auditBehavior(_ message: UnsafePointer<es_message_t>, tree: AuditProcessTre
     guard node.root != nil, let behavior = auditBehaviorFacts(message, node: node, tree: tree) else { return nil }
     return (facts, node, behavior)
 }
-/// Subscribes in steps so an unsupported event on an older system cannot take file auditing down with it.
-func subscribeAudit(_ client: OpaquePointer, fileEvents: Bool = true) -> Bool {
+/// Subscribes the core set as one call and every optional type on its own: es_subscribe rejects a whole array
+/// when any member is refused, and one refused type must not silence the rest. Returns the refused raw values,
+/// or nil when the core subscription itself failed.
+func subscribeAudit(_ client: OpaquePointer, fileEvents: Bool = true) -> [UInt32]? {
     var core = fileEvents ? auditEventTypes : lifecycleEventTypes
-    guard es_subscribe(client, &core, UInt32(core.count)) == ES_RETURN_SUCCESS else { return false }
-    var behavior = behaviorEventTypes
-    _ = es_subscribe(client, &behavior, UInt32(behavior.count))
-    var system = systemEventTypes
-    _ = es_subscribe(client, &system, UInt32(system.count))
-    for type in versionedSystemEventTypes {
+    guard es_subscribe(client, &core, UInt32(core.count)) == ES_RETURN_SUCCESS else { return nil }
+    var refused: [UInt32] = []
+    for type in behaviorEventTypes + systemEventTypes + versionedSystemEventTypes {
         var single = [type]
-        _ = es_subscribe(client, &single, 1)
+        if es_subscribe(client, &single, 1) != ES_RETURN_SUCCESS { refused.append(type.rawValue) }
     }
-    return true
+    return refused
 }
 func auditClientFailure(_ result: es_new_client_result_t) -> String {
     switch result {
@@ -561,6 +569,7 @@ let result = es_new_client(&client) { _, message in
     let lifecycle = applyLifecycle(message, to: tree)
     if let behavior = auditBehavior(message, tree: tree) {
         guard root == "/" || auditPathMatches(behavior.behavior.path, behavior.behavior.destination, root: root) else { return }
+        guard auditBehaviorKeeps(behavior.behavior, facts: behavior.facts, repeats: repeats) else { return }
         output.submit(auditPayload(message, kind: behavior.behavior.kind, path: behavior.behavior.path, destination: behavior.behavior.destination,
                                    facts: behavior.facts, node: behavior.node, detail: behavior.behavior.detail))
         return
@@ -576,9 +585,10 @@ guard result == ES_NEW_CLIENT_RESULT_SUCCESS, let client else {
     fputs(auditClientFailure(result) + "\n", stderr); exit(1)
 }
 if var token = AuditSystemProbe.selfAuditToken() { _ = es_mute_process(client, &token) }
-guard subscribeAudit(client) else {
+guard let refused = subscribeAudit(client) else {
     es_delete_client(client); fputs("Endpoint Security subscription failed.\n", stderr); exit(1)
 }
+if !refused.isEmpty { fputs("Optional event types refused by Endpoint Security: \(refused)\n", stderr) }
 signal(SIGINT, SIG_IGN); signal(SIGTERM, SIG_IGN)
 let stopInterrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
 let stopTerminate = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)

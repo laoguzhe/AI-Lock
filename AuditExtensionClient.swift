@@ -344,8 +344,10 @@ final class AuditExtensionClient: ObservableObject {
     private var generation = UUID()
     private var fetching = false
     private var pendingFiltered: UInt64 = 0
+    private var auditStartedAt = Date()
     func start(root: URL) {
         guard !busy else { return }
+        auditStartedAt = Date()
         disconnect(); lines = []; cursor = "0"
         guard let team = AuditIPCIdentity.team() else { status = "文件审计需要有效团队签名"; return }
         let current = UUID(); generation = current
@@ -362,6 +364,9 @@ final class AuditExtensionClient: ObservableObject {
         proxy.configure(root: root.path) { [weak self] success, message in DispatchQueue.main.async {
             guard let self, self.generation == current else { return }
             self.busy = false; self.status = message; self.active = success
+            if success && NotificationManager.shared.auditEnabled {
+                NotificationManager.shared.requestAuthorization { _ in }
+            }
             guard success else { self.disconnect(); self.status = message; return }
             if self.protection.mode != .off { self.sendProtection() }
             let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.fetch() }
@@ -419,7 +424,10 @@ final class AuditExtensionClient: ObservableObject {
         SecurityTimeline.shared.ingest(newFiles)
         if gaps.count > 20 { gaps = Array(gaps.suffix(20)) }
         if pendingFiltered > 0 { filtered &+= pendingFiltered; pendingFiltered = 0 }
-        if !newFiles.isEmpty { self.events = AuditRetention.trim(newFiles.reversed() + self.events, limit: Self.eventLimit) }
+        if !newFiles.isEmpty {
+            self.events = AuditRetention.trim(newFiles.reversed() + self.events, limit: Self.eventLimit)
+            NotificationManager.shared.reportAudit(newFiles.filter { $0.date >= auditStartedAt })
+        }
         if !newNetwork.isEmpty { network = Self.retainedNetwork(newNetwork.reversed() + network) }
         if !newFiles.isEmpty || !newNetwork.isEmpty { correlated = AuditCorrelation.correlatedIDs(files: self.events, network: network); summarize(); changed = true }
         if changed { schedulePersist() }

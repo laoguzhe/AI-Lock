@@ -150,6 +150,15 @@ struct AuditSocketRule: Codable, Equatable, Hashable {
         guard path.hasPrefix(prefix) else { return false }
         return name.isEmpty || URL(fileURLWithPath: path).lastPathComponent.hasPrefix(name)
     }
+    /// Sockets worth recording without a policy: key agents, Docker daemons and anything inside a sensitive
+    /// folder. Every other UNIX socket (IDE IPC, mDNSResponder, notifyd) is routine and would flood the history.
+    static func isCredentialSocket(_ path: String) -> Bool {
+        let name = URL(fileURLWithPath: path).lastPathComponent
+        if name == "Listeners" && path.contains("/com.apple.launchd.") { return true }
+        if name.hasPrefix("S.gpg-agent") || name == "agent.sock" || name == "docker.sock" { return true }
+        if path.hasSuffix("/var/run/docker.sock") || path.hasSuffix("/.orbstack/run/docker.sock") { return true }
+        return AuditPathRules.sensitiveReason(path: path) != nil
+    }
 }
 
 /// Process-tree attribution reported by the extension; absent for records from older extensions.

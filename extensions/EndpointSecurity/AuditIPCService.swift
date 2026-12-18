@@ -1,5 +1,6 @@
 import Foundation
 import EndpointSecurity
+import os
 
 final class AuditIPCSession: NSObject, AILockAuditIPC {
     weak var service: AuditIPCService?
@@ -39,6 +40,9 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
     // Touched only on `queue`.
     private var client: OpaquePointer?
     private var fileEventsSubscribed = false
+    /// Raw ES event types the kernel refused when the client was created; reported in configure replies.
+    private var refusedEventTypes: [UInt32] = []
+    private let log = Logger(subsystem: "com.laogu.ailock.auditprototype", category: "client")
     private var protectionClient: OpaquePointer?
     private var activeProtection: AuditProtectionPolicy?
     private var sampler: DispatchSourceTimer?
@@ -87,7 +91,8 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
             stopIfUnused()
             updateSubscriptions()
             let protectionFailure = refreshProtection()
-            let message = root == nil ? "已停止采集" : root == "/" ? "全机审计已开始：保留敏感路径访问与 AI 进程树活动" : "已配置目录；NOTIFY 元数据审计已开始"
+            var message = root == nil ? "已停止采集" : root == "/" ? "全机审计已开始：保留敏感路径访问与 AI 进程树活动" : "已配置目录；NOTIFY 元数据审计已开始"
+            if root != nil, !refusedEventTypes.isEmpty { message += "；系统拒绝了 \(refusedEventTypes.count) 类可选事件（\(refusedEventTypes.map(String.init).joined(separator: ",")))" }
             reply(true, protectionFailure.map { message + "；" + $0 } ?? message)
         }
     }
@@ -100,7 +105,9 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
             lock.lock(); session.telemetry = enabled; lock.unlock()
             stopIfUnused()
             updateSubscriptions()
-            reply(true, enabled ? "进程遥测已开始：实时进程树与签名身份" : "进程遥测已停止")
+            var message = enabled ? "进程遥测已开始：实时进程树与签名身份" : "进程遥测已停止"
+            if enabled, !refusedEventTypes.isEmpty { message += "；系统拒绝了 \(refusedEventTypes.count) 类可选事件" }
+            reply(true, message)
         }
     }
 
@@ -230,7 +237,10 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
         guard result == ES_NEW_CLIENT_RESULT_SUCCESS, let created else { return auditClientFailure(result) }
         if var token = AuditSystemProbe.selfAuditToken() { _ = es_mute_process(created, &token) }
         // Lifecycle, behaviour and system events always; file events are added by updateSubscriptions when a root is active.
-        guard subscribeAudit(created, fileEvents: false) else { es_delete_client(created); return "ES 订阅失败；未开始采集" }
+        guard let refused = subscribeAudit(created, fileEvents: false) else { es_delete_client(created); return "ES 订阅失败；未开始采集" }
+        refusedEventTypes = refused
+        if refused.isEmpty { log.notice("ES client created; all optional event types subscribed") }
+        else { log.error("ES client created; event types refused: \(refused, privacy: .public)") }
         client = created
         fileEventsSubscribed = false
         let timer = DispatchSource.makeTimerSource(queue: samplerQueue)
@@ -247,7 +257,8 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
         guard wantsFiles != fileEventsSubscribed else { return }
         var types = fileEventTypes
         let result = wantsFiles ? es_subscribe(client, &types, UInt32(types.count)) : es_unsubscribe(client, &types, UInt32(types.count))
-        if result == ES_RETURN_SUCCESS { fileEventsSubscribed = wantsFiles }
+        if result == ES_RETURN_SUCCESS { fileEventsSubscribed = wantsFiles; log.notice("file events \(wantsFiles ? "subscribed" : "unsubscribed", privacy: .public)") }
+        else { log.error("file event subscription change failed (wanted \(wantsFiles))") }
     }
 
     private func stopIfUnused() {
@@ -267,7 +278,7 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
         if gap > 0 { broadcast(["kind": "kernel-events-dropped", "eventType": msg.event_type.rawValue, "count": String(gap)]) }
         let lifecycle = applyLifecycle(message, to: tree)
         if let behavior = auditBehavior(message, tree: tree) {
-            // Behaviour events are not filtered by the repeat window: each one is a distinct action.
+            guard auditBehaviorKeeps(behavior.behavior, facts: behavior.facts, repeats: repeats) else { return }
             var payload = auditPayload(message, kind: behavior.behavior.kind, path: behavior.behavior.path, destination: behavior.behavior.destination,
                                        facts: behavior.facts, node: behavior.node, detail: behavior.behavior.detail)
             let security = systemEventTypes.contains(msg.event_type) || versionedSystemEventTypes.contains(msg.event_type)

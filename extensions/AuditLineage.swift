@@ -57,6 +57,9 @@ struct AuditBaselineProcess {
     let executable: String
     let script: String?
     let start: Int64
+    /// Read from the running code at snapshot time; empty when unavailable. Needed because AI apps such as
+    /// IDE helpers are only recognisable by signing ID, and their pre-existing shells inherit the root.
+    var signingID: String = ""
 }
 
 /// Attribution follows tracked fork/exec edges, the kernel's responsible process, and a one-time
@@ -141,7 +144,8 @@ final class AuditProcessTree {
         if let evidence {
             return Self.node(facts, root: AuditAIRoot(pid: facts.key.pid, start: facts.start, executable: facts.executable, evidence: evidence), kind: "self", lineage: [name])
         }
-        if let responsible = facts.responsible, let owner = nodes[responsible], let root = owner.root {
+        // The responsible process may predate the client; it is alive, so its baseline entry is current.
+        if let responsible = facts.responsible, let owner = nodes[responsible] ?? baseline[responsible.pid], let root = owner.root {
             return Self.node(facts, root: root, kind: "responsible", lineage: [Self.name(root.executable), name])
         }
         return Self.node(facts, root: nil, kind: "none", lineage: [name])
@@ -187,18 +191,18 @@ final class AuditProcessTree {
             if let done = result[pid] { return done }
             guard let process = byPID[pid] else { return nil }
             let parent = depth < 64 && process.ppid > 1 && process.ppid != pid ? visit(process.ppid, depth: depth + 1) : nil
-            let evidence = AuditAIRules.evidence(executable: process.executable, signingID: "", script: process.script)
+            let evidence = AuditAIRules.evidence(executable: process.executable, signingID: process.signingID, script: process.script)
             let label = Self.name(process.executable)
             let node: AuditProcessNode
             if let parent, let root = parent.root {
-                node = AuditProcessNode(executable: process.executable, signingID: "", start: process.start, root: root,
+                node = AuditProcessNode(executable: process.executable, signingID: process.signingID, start: process.start, root: root,
                                         kind: evidence != nil ? "self" : "baseline", lineage: Self.capped(parent.lineage + [label]))
             } else if let evidence {
-                node = AuditProcessNode(executable: process.executable, signingID: "", start: process.start,
+                node = AuditProcessNode(executable: process.executable, signingID: process.signingID, start: process.start,
                                         root: AuditAIRoot(pid: process.pid, start: process.start, executable: process.executable, evidence: evidence),
                                         kind: "self", lineage: [label])
             } else {
-                node = AuditProcessNode(executable: process.executable, signingID: "", start: process.start, root: nil, kind: "none", lineage: [label])
+                node = AuditProcessNode(executable: process.executable, signingID: process.signingID, start: process.start, root: nil, kind: "none", lineage: [label])
             }
             result[pid] = node
             return node
@@ -349,11 +353,14 @@ enum AuditSystemProbe {
 
     static func firstOperand(_ arguments: [String]) -> String? { arguments.dropFirst().first { !$0.hasPrefix("-") } }
 
+    /// Signing IDs are read for non-system processes only (about 6 ms each; platform binaries never match AI rules).
+    static let systemPrefixes = ["/System/", "/usr/", "/bin/", "/sbin/", "/Library/Apple/"]
     static func baseline() -> [AuditBaselineProcess] {
         return allPIDs().compactMap { pid in
             guard let info = bsdInfo(pid: pid), let executable = executable(pid: pid) else { return nil }
             let script = AuditAIRules.isInterpreter(executable) ? arguments(pid: pid).flatMap(firstOperand) : nil
-            return AuditBaselineProcess(pid: pid, ppid: info.ppid, executable: executable, script: script, start: info.start)
+            let signingID = systemPrefixes.contains { executable.hasPrefix($0) } ? "" : (codeIdentity(pid: pid)?.signingID ?? "")
+            return AuditBaselineProcess(pid: pid, ppid: info.ppid, executable: executable, script: script, start: info.start, signingID: signingID)
         }
     }
 

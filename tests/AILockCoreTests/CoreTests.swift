@@ -326,6 +326,30 @@ final class CoreTests: XCTestCase {
         XCTAssertThrowsError(try AuditProtectionPolicy(mode: .enforce, directories: [], files: [], exceptions: [], sockets: [AuditSocketRule(prefix: "/private/var/run/x", name: "a/b")]).validated())
     }
 
+    func testCredentialSocketHeuristicAndBaselineSigningID() {
+        XCTAssertTrue(AuditSocketRule.isCredentialSocket("/private/var/run/com.apple.launchd.dEIUEUn9dz/Listeners"))
+        XCTAssertTrue(AuditSocketRule.isCredentialSocket("/Users/u/.gnupg/S.gpg-agent.ssh"))
+        XCTAssertTrue(AuditSocketRule.isCredentialSocket("/Users/u/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"))
+        XCTAssertTrue(AuditSocketRule.isCredentialSocket("/private/var/run/docker.sock"))
+        XCTAssertTrue(AuditSocketRule.isCredentialSocket("/Users/u/.colima/default/docker.sock"))
+        XCTAssertTrue(AuditSocketRule.isCredentialSocket("/Users/u/.ssh/agent.sock"), "Anything inside a sensitive folder counts")
+        XCTAssertFalse(AuditSocketRule.isCredentialSocket("/Users/u/.codex/ipc/ipc.sock"), "IDE IPC sockets are routine")
+        XCTAssertFalse(AuditSocketRule.isCredentialSocket("/private/var/run/mDNSResponder"))
+        XCTAssertFalse(AuditSocketRule.isCredentialSocket("/private/var/run/com.apple.launchd.dEIUEUn9dz/Render"))
+        // A pre-existing IDE helper known only by signing ID becomes a baseline root; its earlier shell inherits it.
+        let tree = AuditProcessTree()
+        tree.reset(baseline: [AuditBaselineProcess(pid: 40, ppid: 1, executable: "/Applications/Devin.app/Contents/Frameworks/Devin Helper (Plugin).app/Contents/MacOS/Devin Helper (Plugin)", script: nil, start: 100, signingID: "ai.claude-code.helper"),
+                              AuditBaselineProcess(pid: 41, ppid: 40, executable: "/bin/bash", script: nil, start: 200),
+                              AuditBaselineProcess(pid: 42, ppid: 1, executable: "/bin/bash", script: nil, start: 300)], startedAt: 1_000)
+        XCTAssertEqual(tree.resolve(facts(41, 3, "/bin/bash", start: 200)).kind, "baseline")
+        XCTAssertEqual(tree.resolve(facts(41, 3, "/bin/bash", start: 200)).root?.evidence, "signingID")
+        XCTAssertNil(tree.resolve(facts(42, 3, "/bin/bash", start: 300)).root)
+        // A new process whose responsible process is a baseline AI root is attributed through it.
+        let service = tree.resolve(facts(90, 1, "/usr/libexec/svc", parent: AuditProcessKey(pid: 1, version: 1), responsible: AuditProcessKey(pid: 40, version: 1), start: 5_000_000))
+        XCTAssertEqual(service.kind, "responsible")
+        XCTAssertEqual(service.root?.id, "40@100")
+    }
+
     func testBehaviorRecordsCarryTheirOwnReason() throws {
         let base: [String: Any] = ["eventID": UUID().uuidString, "executable": "/bin/zsh", "receivedAt": Date().timeIntervalSince1970, "pid": 7,
                                    "attribution": "descendant", "aiRootKey": "1@2", "aiRootPID": 1, "aiRootExecutable": "/Users/u/.local/bin/claude", "lineage": ["claude", "zsh"]]

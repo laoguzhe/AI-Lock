@@ -38,6 +38,41 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
+    var auditEnabled: Bool {
+        UserDefaults.standard.object(forKey: "alert.aiAudit.enabled") as? Bool ?? true
+    }
+
+    private var lastAuditAlert: [String: Date] = [:]
+
+    // Called on the main queue only for newly delivered, deduplicated events.
+    func reportAudit(_ records: [FileAuditRecord]) {
+        guard auditEnabled else { return }
+        let now = Date()
+        lastAuditAlert = lastAuditAlert.filter { now.timeIntervalSince($0.value) < 30 }
+        for record in records where record.isAI {
+            let reason: String
+            switch record.decision {
+            case "denied": reason = "已拦截"
+            case "would-deny": reason = "模拟拦截"
+            default:
+                guard record.sensitiveReason != nil else { continue }
+                reason = "AI 敏感访问"
+            }
+            let key = record.application + "|" + reason
+            guard lastAuditAlert[key] == nil else { continue }
+            lastAuditAlert[key] = now
+            let content = UNMutableNotificationContent()
+            content.title = L10n.text("AI 文件风险提醒")
+            content.body = [record.application, L10n.text(reason), L10n.text(record.sensitiveReason ?? record.kind)].joined(separator: " · ")
+            content.sound = .default
+            UNUserNotificationCenter.current().add(UNNotificationRequest(
+                identifier: "ailock.audit.\(UUID().uuidString)", content: content, trigger: nil
+            )) { error in
+                if let error { log("审计通知失败：\(error.localizedDescription)") }
+            }
+        }
+    }
+
     func sendTestNotification(completion: @escaping (Result<Void, Error>) -> Void) {
         requestAuthorization { status in
             guard status == .authorized || status == .provisional else {
