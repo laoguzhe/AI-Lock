@@ -15,9 +15,16 @@ final class AuditSequenceTracker {
 /// Whole-machine mode keeps sensitive paths from any process plus AI-tree activity outside system locations.
 enum AuditFocus {
     static let quietPrefixes = ["/System/", "/usr/", "/bin/", "/sbin/", "/dev/", "/private/var/db/", "/Library/Developer/", "/Applications/Xcode.app/"]
-    static func keeps(kind: String, path: String, modified: Bool?, sensitive: Bool, attributed: Bool) -> Bool {
-        if sensitive { return true }
-        guard attributed, kind != "close" || modified == true else { return false }
+    /// `systemService` is an Apple platform binary started by launchd (secd, bluetoothd, mDNSResponder…). Those
+    /// daemons maintain the keychains and similar stores continuously — secd alone writes keychain-2.db thousands
+    /// of times a minute — so their sensitive-path access is routine unless an AI tree is responsible for them.
+    /// Platform tools started by another process (cat, cp from a shell or from malware) are not services and stay.
+    /// AI trees keep modifications (write, create, delete, move, truncate, copy, modified close) but not plain opens of
+    /// ordinary files: an AI IDE's git, indexers and language servers open thousands of project files a minute, which
+    /// is what a coding tool is for. Opens of sensitive paths are kept above, from any process.
+    static func keeps(kind: String, path: String, modified: Bool?, sensitive: Bool, attributed: Bool, systemService: Bool = false) -> Bool {
+        if sensitive { return attributed || !systemService }
+        guard attributed, kind != "open", kind != "close" || modified == true else { return false }
         return !quietPrefixes.contains { path.hasPrefix($0) }
     }
 }

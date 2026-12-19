@@ -427,6 +427,13 @@ final class CoreTests: XCTestCase {
         let shell = tree.resolve(facts(501, 2, "/bin/zsh", parent: agent.key, start: 3_000_000))
         XCTAssertEqual(shell.kind, "descendant")
         XCTAssertEqual(shell.cwd, "/Users/u/project")
+        // Children inherit the marker variables; inside the tree they stay descendants rather than becoming roots.
+        var catFacts = facts(501, 9, "/bin/cat", parent: agent.key, start: 3_000_000)
+        catFacts.environment = "CLAUDECODE"
+        tree.exec(from: facts(501, 2, "/bin/zsh", parent: agent.key, start: 3_000_000), to: catFacts)
+        XCTAssertEqual(tree.resolve(catFacts).kind, "descendant")
+        XCTAssertEqual(tree.resolve(catFacts).root?.id, "500@2000000")
+        tree.exec(from: catFacts, to: facts(501, 2, "/bin/zsh", parent: agent.key, start: 3_000_000))
         var moved = facts(501, 3, "/usr/bin/sudo", parent: agent.key, start: 3_000_000)
         moved.cwd = "/Users/u/other"
         tree.exec(from: facts(501, 2, "/bin/zsh", parent: agent.key, start: 3_000_000), to: moved)
@@ -441,6 +448,13 @@ final class CoreTests: XCTestCase {
         XCTAssertFalse(AuditFocus.keeps(kind: "close", path: "/Users/u/project/main.swift", modified: false, sensitive: false, attributed: true))
         XCTAssertTrue(AuditFocus.keeps(kind: "close", path: "/Users/u/project/main.swift", modified: true, sensitive: false, attributed: true))
         XCTAssertFalse(AuditFocus.keeps(kind: "open", path: "/usr/lib/libSystem.B.dylib", modified: nil, sensitive: false, attributed: true))
+        XCTAssertFalse(AuditFocus.keeps(kind: "open", path: "/Users/u/project/main.swift", modified: nil, sensitive: false, attributed: true), "Ordinary reads by AI trees are not recorded")
+        XCTAssertTrue(AuditFocus.keeps(kind: "open", path: "/Users/u/.ssh/id_rsa", modified: nil, sensitive: true, attributed: true), "Sensitive reads by AI trees are")
+        XCTAssertTrue(AuditFocus.keeps(kind: "unlink", path: "/Users/u/project/main.swift", modified: nil, sensitive: false, attributed: true))
+        // Apple daemons maintaining their own stores (secd writing keychain-2.db) are routine; tools run by a shell are not services.
+        XCTAssertFalse(AuditFocus.keeps(kind: "write", path: "/Users/u/Library/Keychains/X/keychain-2.db", modified: nil, sensitive: true, attributed: false, systemService: true))
+        XCTAssertTrue(AuditFocus.keeps(kind: "open", path: "/Users/u/.ssh/id_rsa", modified: nil, sensitive: true, attributed: false, systemService: false))
+        XCTAssertTrue(AuditFocus.keeps(kind: "open", path: "/Users/u/.ssh/id_rsa", modified: nil, sensitive: true, attributed: true, systemService: true), "An AI tree is never routine")
         let repeats = AuditRepeatFilter(window: 10, capacity: 2)
         XCTAssertFalse(repeats.isRepeat("a", now: 0))
         XCTAssertTrue(repeats.isRepeat("a", now: 5))

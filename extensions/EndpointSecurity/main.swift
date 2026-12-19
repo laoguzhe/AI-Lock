@@ -500,14 +500,20 @@ func auditPathMatches(_ path: String, _ destination: String?, root: String) -> B
 /// Root "/" is whole-machine mode and keeps only the focused subset; other roots keep everything inside.
 func auditFocusKeeps(_ file: AuditFileFacts, facts: AuditProcessFacts, node: AuditProcessNode, repeats: AuditRepeatFilter) -> Bool {
     let sensitive = AuditPathRules.sensitiveReason(path: file.path, destination: file.destination) != nil
-    guard AuditFocus.keeps(kind: file.kind, path: file.path, modified: file.modified, sensitive: sensitive, attributed: node.root != nil) else { return false }
+    // Parent is only known from message version 4; unknown parents are never treated as services.
+    let systemService = facts.platformBinary == true && facts.parent?.pid == 1
+    guard AuditFocus.keeps(kind: file.kind, path: file.path, modified: file.modified, sensitive: sensitive,
+                           attributed: node.root != nil, systemService: systemService) else { return false }
     // write, truncate and modified-close of one file within the window are one modification, not three events.
+    // Sensitive events are deduplicated too: the first access in the window is the fact, repeats add nothing.
     let repeatKind = ["write", "truncate", "close"].contains(file.kind) ? "modify" : file.kind
-    return sensitive || !repeats.isRepeat("\(facts.key.pid)|\(repeatKind)|\(file.path)", now: Date().timeIntervalSince1970)
+    return !repeats.isRepeat("\(facts.key.pid)|\(repeatKind)|\(file.path)", now: Date().timeIntervalSince1970)
 }
-/// Behaviour events repeat too (an agent polling ssh-agent, a build re-executing a tool); one per window is enough.
-func auditBehaviorKeeps(_ behavior: AuditBehaviorFacts, facts: AuditProcessFacts, repeats: AuditRepeatFilter) -> Bool {
-    !repeats.isRepeat("\(facts.key.pid)|\(behavior.kind)|\(behavior.path)", now: Date().timeIntervalSince1970)
+/// Behaviour events repeat too (Claude Code reads its keychain item through several short-lived `security`
+/// processes per request, an agent polls ssh-agent). Within an AI tree the root, not the PID, is the actor.
+func auditBehaviorKeeps(_ behavior: AuditBehaviorFacts, facts: AuditProcessFacts, node: AuditProcessNode, repeats: AuditRepeatFilter) -> Bool {
+    let actor = node.root?.id ?? "pid\(facts.key.pid)"
+    return !repeats.isRepeat("\(actor)|\(behavior.kind)|\(behavior.path)|\(behavior.detail ?? "")", now: Date().timeIntervalSince1970)
 }
 /// Behaviour events of an AI tree: the exec of a notable command, or one of the subscribed process actions.
 /// Returns nil for unrelated event types or for processes outside every AI tree.
@@ -558,6 +564,7 @@ let sequences = AuditSequenceTracker()
 let output = BoundedAuditWriter { try FileHandle.standardOutput.write(contentsOf: $0) }
 let tree = AuditProcessTree()
 let repeats = AuditRepeatFilter()
+let behaviorRepeats = AuditRepeatFilter(window: 60, capacity: 4096)
 tree.reset(baseline: AuditSystemProbe.baseline(), startedAt: AuditSystemProbe.now())
 var client: OpaquePointer?
 let result = es_new_client(&client) { _, message in
@@ -569,7 +576,7 @@ let result = es_new_client(&client) { _, message in
     let lifecycle = applyLifecycle(message, to: tree)
     if let behavior = auditBehavior(message, tree: tree) {
         guard root == "/" || auditPathMatches(behavior.behavior.path, behavior.behavior.destination, root: root) else { return }
-        guard auditBehaviorKeeps(behavior.behavior, facts: behavior.facts, repeats: repeats) else { return }
+        guard auditBehaviorKeeps(behavior.behavior, facts: behavior.facts, node: behavior.node, repeats: behaviorRepeats) else { return }
         output.submit(auditPayload(message, kind: behavior.behavior.kind, path: behavior.behavior.path, destination: behavior.behavior.destination,
                                    facts: behavior.facts, node: behavior.node, detail: behavior.behavior.detail))
         return

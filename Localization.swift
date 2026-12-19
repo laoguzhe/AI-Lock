@@ -816,6 +816,7 @@ enum L10n {
         "审计连接中断；请重新开始文件审计": "Audit connection interrupted; start the file audit again",
         "审计连接已停止；扩展在连接失效后停止此会话采集": "Audit connection stopped; the extension stops session collection when disconnected",
         "审计连接已失效；采集已停止": "Audit Connection Invalid; Collection Stopped",
+        "全机审计已开始：保留敏感路径访问，以及 AI 进程树的文件修改与行为": "System-wide audit started: keeping sensitive-path access plus file modifications and behaviour of AI process trees",
         "密钥目录": "Key Directory",
         "导出": "Export",
         "导出失败": "Export Failed",

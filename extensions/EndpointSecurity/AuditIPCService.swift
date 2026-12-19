@@ -35,6 +35,7 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
     private let lock = NSLock()
     private let tree = AuditProcessTree()
     private let repeats = AuditRepeatFilter()
+    private let behaviorRepeats = AuditRepeatFilter(window: 60, capacity: 4096)
     private var sessions: [UUID: AuditIPCSession] = [:]
     private var stamp: UInt64 = 0
     // Touched only on `queue`.
@@ -91,7 +92,7 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
             stopIfUnused()
             updateSubscriptions()
             let protectionFailure = refreshProtection()
-            var message = root == nil ? "已停止采集" : root == "/" ? "全机审计已开始：保留敏感路径访问与 AI 进程树活动" : "已配置目录；NOTIFY 元数据审计已开始"
+            var message = root == nil ? "已停止采集" : root == "/" ? "全机审计已开始：保留敏感路径访问，以及 AI 进程树的文件修改与行为" : "已配置目录；NOTIFY 元数据审计已开始"
             if root != nil, !refusedEventTypes.isEmpty { message += "；系统拒绝了 \(refusedEventTypes.count) 类可选事件（\(refusedEventTypes.map(String.init).joined(separator: ",")))" }
             reply(true, protectionFailure.map { message + "；" + $0 } ?? message)
         }
@@ -278,7 +279,7 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
         if gap > 0 { broadcast(["kind": "kernel-events-dropped", "eventType": msg.event_type.rawValue, "count": String(gap)]) }
         let lifecycle = applyLifecycle(message, to: tree)
         if let behavior = auditBehavior(message, tree: tree) {
-            guard auditBehaviorKeeps(behavior.behavior, facts: behavior.facts, repeats: repeats) else { return }
+            guard auditBehaviorKeeps(behavior.behavior, facts: behavior.facts, node: behavior.node, repeats: behaviorRepeats) else { return }
             var payload = auditPayload(message, kind: behavior.behavior.kind, path: behavior.behavior.path, destination: behavior.behavior.destination,
                                        facts: behavior.facts, node: behavior.node, detail: behavior.behavior.detail)
             let security = systemEventTypes.contains(msg.event_type) || versionedSystemEventTypes.contains(msg.event_type)

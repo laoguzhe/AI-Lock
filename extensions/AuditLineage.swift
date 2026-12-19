@@ -99,11 +99,12 @@ final class AuditProcessTree {
         let previous = resolveLocked(old)
         nodes.removeValue(forKey: old.key)
         let name = Self.name(new.executable)
-        let evidence = AuditAIRules.evidence(executable: new.executable, signingID: new.signingID, script: new.script, environment: new.environment)
         var facts = new
         if facts.cwd == nil { facts.cwd = previous.cwd }
         if let root = previous.root {
-            let kind = evidence != nil ? "self" : (previous.kind == "self" ? "descendant" : previous.kind)
+            // Inside an AI tree only name rules make a process "self"; every child inherits the marker variables.
+            let named = AuditAIRules.evidence(executable: new.executable, signingID: new.signingID, script: new.script)
+            let kind = named != nil ? "self" : (previous.kind == "self" ? "descendant" : previous.kind)
             store(Self.node(facts, root: root, kind: kind, lineage: Self.capped(Array(previous.lineage.dropLast()) + [name])), for: new.key)
         } else {
             store(classify(facts, parent: new.parent.flatMap { nodes[$0] }), for: new.key)
@@ -135,7 +136,8 @@ final class AuditProcessTree {
         let evidence = AuditAIRules.evidence(executable: facts.executable, signingID: facts.signingID, script: facts.script, environment: facts.environment)
         // Helpers of an AI app stay under the topmost AI root so file and network events share one key.
         if let parent, let root = parent.root {
-            let kind = evidence != nil ? "self" : (parent.kind == "self" ? "descendant" : parent.kind)
+            let named = evidence == "environment" ? nil : evidence
+            let kind = named != nil ? "self" : (parent.kind == "self" ? "descendant" : parent.kind)
             return Self.node(facts, root: root, kind: kind, lineage: Self.capped(parent.lineage + [name]))
         }
         if facts.start > 0, facts.start < startedAt, let known = baseline[facts.key.pid], known.start == facts.start, known.root != nil {
