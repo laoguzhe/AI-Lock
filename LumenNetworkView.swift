@@ -1,153 +1,380 @@
 import AppKit
 import SwiftUI
+import Darwin
 
 // ============================================================================
 //  网络活动
-//  采样周期、基线语义、筛选与导出逻辑保持不变；
-//  改用原生 SwiftUI 菜单与统一表格样式。
+//  后台持续记录所有程序的联网情况：一个程序一条记录，同一地址只记一次。
+//  AI 启动的程序短时间内大量上传时弹窗询问；其他程序只记录。
 // ============================================================================
 
-@MainActor
-final class NetworkActivityPage: ObservableObject {
-    @ObservedObject var model: NetworkActivityModel
+struct NetworkRate: Equatable {
+    var down: Double
+    var up: Double
+}
 
-    private let traffic = ProcessNetworkMonitor()
-    private var timer: Timer?
-    private var generation = 0
-    private var inProgress = false
-    private let queue = DispatchQueue(label: "com.laogu.ailock.network-page", qos: .utility)
+/// A program started by an AI tool that is sending a lot of data. Unlike the extension's prompts nothing is held
+/// back while it waits: blocking ends the program, and what was already sent stays sent.
+struct NetworkUploadPrompt: Identifiable, Equatable {
+    /// The burst this prompt is about.
+    let id: UUID
+    let pid: pid_t
+    let start: Date?
+    let programID: String
+    let program: String
+    let executable: String?
+    let aiTool: String
+    let bytes: Int64
+    let seconds: Int
+    let destinations: [String]
+    var rule: String { "bulk-upload:" + program }
+}
 
-    init(model: NetworkActivityModel) {
-        self.model = model
+enum NetworkUploadAnswer { case block, allow, allowAlways }
+
+final class NetworkActivityRecorder: ObservableObject {
+    static let shared = NetworkActivityRecorder()
+    static let uploadThreshold: Int64 = 20 * 1024 * 1024
+    static let uploadWindow: TimeInterval = 60
+    static let allowTitle = "大量上传数据"
+
+    @Published private(set) var programs: [NetworkProgram] = []
+    @Published private(set) var live = Set<String>()
+    @Published private(set) var connected = Set<String>()
+    @Published private(set) var rates: [String: NetworkRate] = [:]
+    @Published private(set) var total: NetworkRate?
+    @Published private(set) var status = "正在读取连接…"
+    @Published private(set) var sampledAt: Date?
+    @Published private(set) var paused = false
+    @Published private(set) var uploadPrompts: [NetworkUploadPrompt] = []
+
+    private struct ProcessIdentity {
+        let programID: String
+        let executable: String?
+        let start: Date?
+        var aiTool: String?
+        var aiSelf = false
+        var endpoints: [String] = []
+        var instance: String { programID + "@" + (start.map { String($0.timeIntervalSince1970) } ?? "?") }
     }
 
-    func start() {
-        stop()
-        guard !model.paused else { return }
-        traffic.start()
-        // Prefer the extension's root-level socket table while this page is open; lsof remains the fallback.
-        ProcessTelemetryClient.shared.acquire("network")
-        NetworkObservationService.shared.alternateSource = { ProcessTelemetryClient.shared.freshConnectionSnapshot().map(NetworkConnection.from) }
-        refresh()
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tick() }
+    private var ledger = NetworkActivityLedger()
+    private let traffic = ProcessNetworkMonitor(interval: 2)
+    private let queue = DispatchQueue(label: "com.laogu.ailock.network-recorder", qos: .utility)
+    private let storeQueue = DispatchQueue(label: "com.laogu.ailock.network-store", qos: .utility)
+    private let url: URL
+    private var timer: Timer?
+    private var started = false
+    private var sampling = false
+    private var lastSample = Date.distantPast
+    private var lastSampleFromExtension = false
+    /// From the latest socket snapshot, which carries full paths and AI attribution.
+    private var snapshotProcesses: [pid_t: ProcessIdentity] = [:]
+    /// Processes that only showed up in the traffic counters.
+    private var resolvedProcesses: [pid_t: ProcessIdentity] = [:]
+    private var windows: [String: [(date: Date, bytes: Int64)]] = [:]
+    private var reported = Set<String>()
+    private var dirty = false
+    private var savedAt = Date()
+
+    init(url: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("AILock/network-activity.json")) {
+        self.url = url
+        if let data = try? Data(contentsOf: url), data.count <= 32 * 1024 * 1024,
+           let stored = try? JSONDecoder().decode([NetworkProgram].self, from: data) {
+            ledger = NetworkActivityLedger(programs: stored)
+            // A prompt cannot survive a restart; its burst stays in the record as answered by nobody.
+            for program in stored {
+                for burst in program.bursts where burst.outcome == "等待你的选择" { ledger.update(burst: burst.id, id: program.id, outcome: "未回答") }
+            }
+            ledger.trim(now: Date())
+            programs = ledger.programs.values.sorted { $0.lastSeen > $1.lastSeen }
         }
+    }
+
+    /// Runs for the life of the app, whether or not the page is open.
+    func start() {
+        guard !started else { return }
+        started = true
+        ProcessTelemetryClient.shared.acquire("network")
+        // The extension's root-level socket table replaces lsof whenever it is fresh.
+        NetworkObservationService.shared.alternateSource = { ProcessTelemetryClient.shared.freshConnectionSnapshot().map(NetworkConnection.from) }
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in self?.save(wait: true) }
+        resume()
+    }
+
+    func setPaused(_ value: Bool) {
+        paused = value
+        if value {
+            timer?.invalidate(); timer = nil; traffic.stop()
+            rates = [:]; total = nil
+            status = "已暂停记录"
+        } else {
+            resume()
+        }
+    }
+
+    private func resume() {
+        guard started, !paused, timer == nil else { return }
+        traffic.start()
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.tick() }
         self.timer = timer
         RunLoop.main.add(timer, forMode: .common)
+        tick()
     }
 
-    func stop() {
-        generation += 1
-        timer?.invalidate()
-        timer = nil
-        traffic.stop()
-        ProcessTelemetryClient.shared.release("network")
-        NetworkObservationService.shared.alternateSource = nil
-        inProgress = false
-        model.sampling = false
-        model.rates = [:]
-        model.history.interrupt()
+    func clear() {
+        ledger.clear()
+        reported = []
+        publish()
+        save()
     }
+
+    func program(_ id: String) -> NetworkProgram? { ledger.programs[id] }
 
     private func tick() {
-        model.rates = traffic.currentRates()
-        if let rate = model.rate(for: model.all) {
-            model.appendTrafficSample(download: rate.down, upload: rate.up)
-        }
-        if model.sampledAt.map({ Date().timeIntervalSince($0) >= 5 }) ?? true { refresh() }
-        // 让"新出现 / 状态变化"等基于时间的标记自动过期
-        model.objectWillChange.send()
+        let now = Date()
+        applyTraffic(traffic.drainBytes(), rates: traffic.currentRates(), at: now)
+        // lsof is heavier than the extension's socket table, so the fallback samples less often.
+        if !sampling, now.timeIntervalSince(lastSample) >= (lastSampleFromExtension ? 5 : 15) { sample() }
+        expirePrompts()
+        if dirty, now.timeIntervalSince(savedAt) >= 30 { save() }
     }
 
-    func togglePause() {
-        model.paused.toggle()
-        if model.paused { stop() } else { start() }
-    }
-
-    func refresh() {
-        guard !inProgress, !model.paused else { return }
-        inProgress = true
-        model.sampling = true
-        let request = generation
+    private func sample() {
+        sampling = true
         queue.async { [weak self] in
-            let result = Result { try NetworkObservationService.shared.observation(maxAge: 0) }
-            DispatchQueue.main.async { [weak self] in
-                guard let self, request == self.generation else { return }
-                self.inProgress = false
-                self.model.sampling = false
+            let result = Result { try NetworkObservationService.shared.observation(maxAge: 3) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.sampling = false
+                self.lastSample = Date()
+                guard !self.paused else { return }
                 switch result {
-                case .success(let observation):
-                    self.model.history.ingest(observation.connections, at: observation.sampledAt)
-                    self.model.sampledAt = observation.sampledAt
-                    self.model.status = observation.fromExtension
-                        ? "审计扩展提供全机连接 · 每 5 秒采样 · 已结束连接保留 30 秒 · 最近变化为 60 秒 · 历史最多 1,000 条"
-                        : "每 5 秒采样 · 已结束连接保留 30 秒 · 最近变化为 60 秒 · 历史最多 1,000 条"
-                    ModuleBadgeCenter.shared.report(.network, observation.connections.count)
-                case .failure(let error):
-                    self.model.status = "采样失败，保留上次结果：\(error.localizedDescription)"
+                case .success(let observation): self.ingest(observation)
+                case .failure(let error): self.status = "读取连接失败，保留已有记录：\(error.localizedDescription)"
                 }
             }
         }
     }
 
-    var totalRate: (down: Double, up: Double)? { model.rate(for: model.all) }
+    private func ingest(_ observation: NetworkObservation) {
+        lastSampleFromExtension = observation.fromExtension
+        ledger.ingest(observation.connections, at: observation.sampledAt)
+        var processes: [pid_t: ProcessIdentity] = [:]
+        for connection in observation.connections where connection.pid > 0 {
+            let id = NetworkActivityLedger.id(executable: connection.executable, process: connection.process)
+            var identity = processes[connection.pid] ?? ProcessIdentity(programID: id, executable: connection.executable, start: connection.processStartTime)
+            if let root = connection.aiRootExecutable {
+                identity.aiTool = AuditAIRules.displayName(executable: root)
+                identity.aiSelf = connection.attribution == "self"
+            }
+            let scope = NetworkEndpoint.scope(connection)
+            if scope != "监听", scope != "未连接", !identity.endpoints.contains(connection.remote) {
+                if scope == "外网" { identity.endpoints.insert(connection.remote, at: 0) } else { identity.endpoints.append(connection.remote) }
+            }
+            processes[connection.pid] = identity
+        }
+        snapshotProcesses = processes
+        sampledAt = observation.sampledAt
+        status = observation.fromExtension
+            ? "记录所有程序的联网情况 · 每 5 秒一次 · 保留 7 天"
+            : "记录所有程序的联网情况 · 每 15 秒一次（审计扩展未连接，可能漏记很短的连接） · 保留 7 天"
+        ledger.trim(now: Date())
+        dirty = true
+        publish()
+    }
+
+    private func publish() {
+        programs = ledger.programs.values.sorted { $0.lastSeen > $1.lastSeen }
+        live = ledger.live
+        connected = ledger.connected
+        let today = Calendar.current.startOfDay(for: Date())
+        ModuleBadgeCenter.shared.report(.network, programs.reduce(0) { $0 + $1.bursts.filter { $0.date >= today }.count })
+    }
+
+    // MARK: Traffic and large uploads
+
+    private func identity(_ pid: pid_t) -> ProcessIdentity? {
+        if let identity = snapshotProcesses[pid] { return identity }
+        guard pid > 0 else { return nil }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { resolvedProcesses.removeValue(forKey: pid); return nil }
+        let start = Date(timeIntervalSince1970: TimeInterval(info.pbi_start_tvsec) + TimeInterval(info.pbi_start_tvusec) / 1_000_000)
+        if let cached = resolvedProcesses[pid], cached.start == start { return cached }
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        let path = proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 ? String(cString: buffer) : nil
+        let name = withUnsafeBytes(of: info.pbi_comm) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        guard path != nil || !name.isEmpty else { return nil }
+        if resolvedProcesses.count > 2000 { resolvedProcesses = [:] }
+        let identity = ProcessIdentity(programID: NetworkActivityLedger.id(executable: path, process: name), executable: path, start: start)
+        resolvedProcesses[pid] = identity
+        return identity
+    }
+
+    private func applyTraffic(_ bytes: [pid_t: NetTopParser.Sample], rates processRates: [pid_t: ProcessNetworkMonitor.Rate], at now: Date) {
+        var programRates: [String: NetworkRate] = [:]
+        var sum = NetworkRate(down: 0, up: 0)
+        for (pid, rate) in processRates {
+            guard let identity = identity(pid) else { continue }
+            programRates[identity.programID, default: NetworkRate(down: 0, up: 0)].down += max(0, rate.down)
+            programRates[identity.programID, default: NetworkRate(down: 0, up: 0)].up += max(0, rate.up)
+            sum.down += max(0, rate.down); sum.up += max(0, rate.up)
+        }
+        if programRates != rates { rates = programRates }
+        let nextTotal = processRates.isEmpty ? nil : sum
+        if nextTotal != total { total = nextTotal }
+        for (pid, sample) in bytes {
+            guard let identity = identity(pid) else { continue }
+            ledger.addTraffic(id: identity.programID, executable: identity.executable, received: sample.bytesIn, sent: sample.bytesOut, at: now)
+            dirty = true
+            guard sample.bytesOut > 0 else { continue }
+            var window = (windows[identity.instance] ?? []).filter { now.timeIntervalSince($0.date) < Self.uploadWindow }
+            window.append((now, Int64(clamping: sample.bytesOut)))
+            windows[identity.instance] = window
+            let sent = window.reduce(Int64(0)) { $0 + $1.bytes }
+            if sent >= Self.uploadThreshold, reported.insert(identity.instance).inserted {
+                report(pid: pid, identity: identity, bytes: sent, seconds: max(2, Int(now.timeIntervalSince(window[0].date)) + 2), at: now)
+            }
+        }
+        windows = windows.filter { now.timeIntervalSince($0.value.last?.date ?? .distantPast) < Self.uploadWindow }
+    }
+
+    private func report(pid: pid_t, identity: ProcessIdentity, bytes: Int64, seconds: Int, at now: Date) {
+        var burst = NetworkUploadBurst(id: UUID(), date: now, bytes: bytes, seconds: seconds, destinations: Array(identity.endpoints.prefix(5)), outcome: "仅记录")
+        // The AI tool's own traffic is its service talking to its vendor; programs it starts are what it does on your machine.
+        if let tool = identity.aiTool, !identity.aiSelf {
+            let name = NetworkActivityLedger.name(id: identity.programID)
+            let prompt = NetworkUploadPrompt(id: burst.id, pid: pid, start: identity.start, programID: identity.programID, program: name,
+                                             executable: identity.executable, aiTool: tool, bytes: bytes, seconds: seconds, destinations: burst.destinations)
+            if AuditExtensionClient.shared.allowsAlways(tool: tool, rule: prompt.rule) {
+                burst.outcome = "总是允许"
+            } else {
+                burst.outcome = "等待你的选择"
+                uploadPrompts.append(prompt)
+            }
+        }
+        ledger.record(burst, id: identity.programID, executable: identity.executable)
+        dirty = true
+        publish()
+    }
+
+    func answer(_ prompt: NetworkUploadPrompt, _ answer: NetworkUploadAnswer) {
+        uploadPrompts.removeAll { $0.id == prompt.id }
+        let outcome: String
+        switch answer {
+        case .block: outcome = Self.terminate(pid: prompt.pid, start: prompt.start) ? "你已拦截" : "未回答，程序已结束"
+        case .allow: outcome = "你已放行"
+        case .allowAlways:
+            AuditExtensionClient.shared.addAlwaysAllow(AuditAllowRule(tool: prompt.aiTool, rule: prompt.rule, title: Self.allowTitle))
+            outcome = "总是允许"
+            for queued in uploadPrompts where queued.aiTool == prompt.aiTool && queued.rule == prompt.rule { self.answer(queued, .allowAlways) }
+        }
+        ledger.update(burst: prompt.id, id: prompt.programID, outcome: outcome)
+        dirty = true
+        publish()
+    }
+
+    /// A prompt about a program that has already exited has nothing left to decide.
+    private func expirePrompts() {
+        for prompt in uploadPrompts where !Self.alive(pid: prompt.pid, start: prompt.start) {
+            uploadPrompts.removeAll { $0.id == prompt.id }
+            ledger.update(burst: prompt.id, id: prompt.programID, outcome: "未回答，程序已结束")
+            dirty = true
+            publish()
+        }
+    }
+
+    private static func alive(pid: pid_t, start: Date?) -> Bool {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return false }
+        guard let start else { return true }
+        let actual = TimeInterval(info.pbi_start_tvsec) + TimeInterval(info.pbi_start_tvusec) / 1_000_000
+        return abs(actual - start.timeIntervalSince1970) < 0.001
+    }
+
+    /// The PID is checked against its start time first, so a reused PID is never killed.
+    private static func terminate(pid: pid_t, start: Date?) -> Bool {
+        guard start != nil, alive(pid: pid, start: start) else { return false }
+        return kill(pid, SIGKILL) == 0
+    }
+
+    private func save(wait: Bool = false) {
+        dirty = false
+        savedAt = Date()
+        let snapshot = Array(ledger.programs.values), url = url
+        let write = {
+            do {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                try JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            } catch { log("网络活动记录保存失败：\(error.localizedDescription)") }
+        }
+        if wait { storeQueue.sync(execute: write) } else { storeQueue.async(execute: write) }
+    }
 }
 
 // ============================================================================
-// MARK: - 视图
+// MARK: - 页面
 // ============================================================================
+
+private struct ProgramSelection: Identifiable { let id: String }
 
 struct LumenNetworkView: View {
     @ObservedObject private var localizationState = LumenLanguageState.shared
-    @StateObject private var model: NetworkActivityModel
-    @StateObject private var page: NetworkActivityPage
+    @ObservedObject private var recorder = NetworkActivityRecorder.shared
+    @State private var search = ""
+    @State private var period = "全部记录"
+    @State private var scope = "所有范围"
+    @State private var onlyAI = false
+    @State private var sort = "最近活动"
+    @State private var selection: ProgramSelection?
+    @State private var confirmClear = false
 
-    init() {
-        let model = NetworkActivityModel()
-        _model = StateObject(wrappedValue: model)
-        _page = StateObject(wrappedValue: NetworkActivityPage(model: model))
-    }
-
-    private static let scopes = ["所有范围", "外网", "局域网", "本机", "多播", "监听", "未连接"]
+    private static let periods = ["正在联网", "今天", "全部记录"]
+    private static let scopes = ["所有范围", "外网", "局域网", "本机", "监听"]
+    private static let sorts = ["最近活动", "上传最多", "地址最多", "名称"]
 
     private static let columns: [ColumnSpec] = [
-        .flex("应用", min: 140, ideal: 170),
-        .fixed("协议", 62),
-        .flex("远端 / 服务", min: 170, ideal: 220, numeric: false),
-        .flex("本地地址", min: 140, ideal: 170, numeric: false),
-        .fixed("状态", 92),
-        .fixed("变化", 84),
-        .fixed("范围", 66),
-        .fixed("观测时长", 88, alignment: .trailing, numeric: true)
+        .flex("程序", min: 200, ideal: 260),
+        .fixed("最近活动", 96),
+        .fixed("地址", 48, alignment: .trailing, numeric: true),
+        .fixed("范围", 118),
+        .fixed("已上传", 78, alignment: .trailing, numeric: true),
+        .fixed("已下载", 78, alignment: .trailing, numeric: true),
+        .fixed("首次出现", 96, alignment: .trailing)
     ]
 
     var body: some View {
         let _ = localizationState.revision
         ModulePage(
             module: .network,
-            subtitle: subtitle,
+            subtitle: L10n.text(recorder.status),
             trailing: { actions },
             footer: { footer },
-            content: { body_content }
+            content: { content }
         )
-        .onAppear { page.start() }
-        .onDisappear { page.stop() }
-        .moduleActivity(module: .network,
-                        onResume: { page.start() },
-                        onSuspend: { page.stop() })
+        .sheet(item: $selection) { selection in
+            NetworkProgramDetailView(programID: selection.id) { self.selection = nil }
+        }
+        .alert(L10n.text("清空网络记录？"), isPresented: $confirmClear) {
+            Button(L10n.text("取消"), role: .cancel) {}
+            Button(L10n.text("清空"), role: .destructive) { recorder.clear() }
+        } message: {
+            Text(L10n.text("会删除最近 7 天记下的所有程序和地址，之后重新开始记录。"))
+        }
     }
-
-    private var subtitle: String { L10n.text(model.status) }
 
     @ViewBuilder
     private var actions: some View {
         Button(L10n.text("网络诊断")) { _ = DashboardWindow.open(.networkDiagnostics) }
             .lumenButton(.secondary, icon: "dot.radiowaves.left.and.right")
-        Button(L10n.text(model.paused ? "继续采样" : "暂停采样")) { page.togglePause() }
-            .lumenButton(.secondary, icon: model.paused ? "play" : "pause")
+        Button(L10n.text(recorder.paused ? "继续记录" : "暂停记录")) { recorder.setPaused(!recorder.paused) }
+            .lumenButton(.secondary, icon: recorder.paused ? "play" : "pause")
     }
 
-    private var body_content: some View {
+    private var content: some View {
         VStack(spacing: 0) {
             summaryStrip
             toolbar
@@ -157,41 +384,33 @@ struct LumenNetworkView: View {
 
     // ---------------------------------------------------------------- 概览
 
-    private var summaryStrip: some View {
-        let active = model.all.filter(\.active).count
-        let listening = model.all.filter { $0.connection.state == "LISTEN" }.count
-        let apps = Set(model.all.filter(\.active).map { $0.connection.process }).count
-        let rate = page.totalRate
+    private var today: Date { Calendar.current.startOfDay(for: Date()) }
 
+    private var summaryStrip: some View {
+        let today = self.today
+        let seenToday = recorder.programs.filter { $0.lastSeen >= today }
+        let bursts = recorder.programs.reduce(0) { $0 + $1.bursts.filter { $0.date >= today }.count }
         return HStack(spacing: Lumen.Metrics.s3) {
-            overviewTile("当前连接", "\(active)", symbol: "arrow.left.arrow.right")
-            overviewTile("监听端口", "\(listening)", symbol: "dot.radiowaves.left.and.right")
-            overviewTile("联网应用", "\(apps)", symbol: "app.badge")
-            overviewTile("下行", rate.map { UnitFormat.rateParts($0.down).value } ?? "—",
-                         unit: rate.map { UnitFormat.rateParts($0.down).unit }, symbol: "arrow.down", tone: Lumen.Palette.downlink)
-            overviewTile("上行", rate.map { UnitFormat.rateParts($0.up).value } ?? "—",
-                         unit: rate.map { UnitFormat.rateParts($0.up).unit }, symbol: "arrow.up", tone: Lumen.Palette.activeInk)
+            tile("今天联网的程序", "\(seenToday.count)", symbol: "app.connected.to.app.below.fill")
+            tile("正在联网", "\(recorder.connected.count)", symbol: "arrow.left.arrow.right")
+            tile("AI 相关程序", "\(seenToday.filter { $0.aiTool != nil }.count)", symbol: "sparkles")
+            tile("今天大量上传", "\(bursts)", symbol: "icloud.and.arrow.up", tone: bursts > 0 ? Lumen.Palette.cautionInk : Lumen.Palette.text)
+            tile("实时速度", recorder.total.map { "↑ " + UnitFormat.rate($0.up) + "   ↓ " + UnitFormat.rate($0.down) } ?? "—", symbol: "speedometer")
         }
         .padding(.horizontal, Lumen.Metrics.pageInset)
         .padding(.bottom, Lumen.Metrics.s3)
     }
 
-    private func overviewTile(_ label: String, _ value: String, unit: String? = nil, symbol: String = "", tone: Color = Lumen.Palette.text) -> some View {
+    private func tile(_ label: String, _ value: String, symbol: String, tone: Color = Lumen.Palette.text) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 5) {
-                if !symbol.isEmpty {
-                    Image(systemName: symbol)
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(Lumen.Palette.textFaint)
-                }
+                Image(systemName: symbol)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(Lumen.Palette.textFaint)
                 MicroText(label)
             }
-            HStack(alignment: .firstTextBaseline, spacing: 3) {
-                MonoText(text: value, size: 15, weight: .light, color: tone)
-                if let unit {
-                    Text(unit).font(.system(size: 9.5)).foregroundStyle(Lumen.Palette.textFaint)
-                }
-            }
+            MonoText(text: value, size: 15, weight: .light, color: tone)
+                .lineLimit(1).minimumScaleFactor(0.7)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
@@ -203,73 +422,37 @@ struct LumenNetworkView: View {
 
     private var toolbar: some View {
         ModuleToolbar {
-            SearchBox(placeholder: "应用 / 地址 / 端口", text: $model.search, width: 220)
-
+            SearchBox(placeholder: "程序 / 地址 / 端口", text: $search, width: 220)
             filterMenu
-
             Spacer(minLength: 8)
-
-            if let rate = page.totalRate {
-                HStack(spacing: 10) {
-                    HStack(spacing: 3) {
-                        Text("↓").font(.system(size: 10, weight: .bold)).foregroundStyle(Lumen.Palette.downlink)
-                        MonoText(text: UnitFormat.rateParts(rate.down).value, size: 11, weight: .semibold)
-                    }
-                    HStack(spacing: 3) {
-                        Text("↑").font(.system(size: 10, weight: .bold)).foregroundStyle(Lumen.Palette.activeInk)
-                        MonoText(text: UnitFormat.rateParts(rate.up).value, size: 11, weight: .semibold)
-                    }
-                }
-            }
-
-            Button(L10n.text("导出")) { model.export() }
+            Button(L10n.text("导出")) { export() }
                 .lumenButton(.secondary, icon: "square.and.arrow.up", compact: true)
-                .disabled(model.visible.isEmpty)
-
-            IconAction(symbol: model.grouped ? "list.bullet" : "rectangle.grid.1x2",
-                       help: model.grouped ? "切换为平铺列表" : "按应用分组") {
-                model.grouped.toggle()
-            }
+                .disabled(visible.isEmpty)
+            Button(L10n.text("清空记录")) { confirmClear = true }
+                .lumenButton(.secondary, icon: "trash", compact: true)
+                .disabled(recorder.programs.isEmpty)
         }
     }
 
     private var activeFilterCount: Int {
-        var count = 0
-        if model.period != "当前连接" { count += 1 }
-        if model.app != "所有应用" { count += 1 }
-        if model.proto != "所有协议" { count += 1 }
-        if model.scope != "所有范围" { count += 1 }
-        if model.sort != "最近变化" { count += 1 }
-        return count
+        [period != "全部记录", scope != "所有范围", onlyAI, sort != "最近活动"].filter { $0 }.count
     }
 
     private var filterMenu: some View {
         Menu {
-            Picker(L10n.text("显示记录"), selection: $model.period) {
-                ForEach(["当前连接", "最近变化", "全部记录"], id: \.self) { Text(L10n.text($0)).tag($0) }
+            Picker(L10n.text("显示"), selection: $period) {
+                ForEach(Self.periods, id: \.self) { Text(L10n.text($0)).tag($0) }
             }
-            Picker(L10n.text("应用"), selection: $model.app) {
-                Text(L10n.text("所有应用")).tag("所有应用")
-                ForEach(model.apps, id: \.self) { Text($0).tag($0) }
-            }
-            Picker(L10n.text("协议"), selection: $model.proto) {
-                ForEach(["所有协议", "TCP", "UDP"], id: \.self) { Text(L10n.text($0)).tag($0) }
-            }
-            Picker(L10n.text("网络范围"), selection: $model.scope) {
+            Picker(L10n.text("网络范围"), selection: $scope) {
                 ForEach(Self.scopes, id: \.self) { Text(L10n.text($0)).tag($0) }
             }
-            Picker(L10n.text("排序方式"), selection: $model.sort) {
-                ForEach(["最近变化", "应用名称", "远端地址", "观测时长"], id: \.self) { Text(L10n.text($0)).tag($0) }
+            Toggle(L10n.text("只看 AI 相关程序"), isOn: $onlyAI)
+            Picker(L10n.text("排序方式"), selection: $sort) {
+                ForEach(Self.sorts, id: \.self) { Text(L10n.text($0)).tag($0) }
             }
             if activeFilterCount > 0 {
                 Divider()
-                Button(L10n.text("清除全部筛选")) {
-                    model.period = "当前连接"
-                    model.app = "所有应用"
-                    model.proto = "所有协议"
-                    model.scope = "所有范围"
-                    model.sort = "最近变化"
-                }
+                Button(L10n.text("清除全部筛选")) { period = "全部记录"; scope = "所有范围"; onlyAI = false; sort = "最近活动" }
             }
         } label: {
             HStack(spacing: 6) {
@@ -297,307 +480,316 @@ struct LumenNetworkView: View {
         .fixedSize()
     }
 
+    private var visible: [NetworkProgram] {
+        let today = self.today
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rows = recorder.programs.filter { program in
+            switch period {
+            case "正在联网": guard recorder.live.contains(program.id) else { return false }
+            case "今天": guard program.lastSeen >= today else { return false }
+            default: break
+            }
+            if scope != "所有范围", !program.destinations.contains(where: { $0.scope == scope }) { return false }
+            if onlyAI, program.aiTool == nil { return false }
+            guard !query.isEmpty else { return true }
+            let text = ([program.name, program.executable ?? "", program.aiTool ?? ""] + program.destinations.flatMap { [$0.endpoint, $0.service] }).joined(separator: " ")
+            return text.localizedCaseInsensitiveContains(query)
+        }
+        switch sort {
+        case "上传最多": return rows.sorted { $0.uploaded > $1.uploaded }
+        case "地址最多": return rows.sorted { $0.destinations.count > $1.destinations.count }
+        case "名称": return rows.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        default: return rows
+        }
+    }
+
     // ---------------------------------------------------------------- 表格
 
     private var table: some View {
-        Group {
-            if model.grouped {
-                groupedList
-            } else {
-                flatTable
-            }
-        }
-    }
-
-    private var flatTable: some View {
-        ScrollView(.vertical, showsIndicators: true) {
+        let rows = visible
+        return ScrollView(.vertical, showsIndicators: true) {
             LazyVStack(spacing: 0) {
-                NetworkGridHeader(columns: Self.columns)
-                ForEach(model.visible) { record in
-                    NetworkRow(
-                        record: record,
-                        columns: Self.columns,
-                        selected: model.selected == record.id,
-                        onTap: { model.selected = record.id; model.detail = record }
-                    )
+                GridHeader(columns: Self.columns)
+                ForEach(rows) { program in
+                    NetworkProgramRow(program: program,
+                                      live: recorder.live.contains(program.id),
+                                      connected: recorder.connected.contains(program.id),
+                                      rate: recorder.rates[program.id],
+                                      selected: selection?.id == program.id,
+                                      onTap: { selection = ProgramSelection(id: program.id) })
                 }
-                if model.visible.isEmpty { emptyState }
+                if rows.isEmpty { emptyState }
             }
         }
         .scrollContentBackground(.hidden)
         .background(Lumen.Palette.canvas)
-    }
-
-    private var groupedList: some View {
-        ScrollView(.vertical, showsIndicators: true) {
-            LazyVStack(spacing: Lumen.Metrics.s3) {
-                ForEach(groupedApps, id: \.name) { group in
-                    LumenPanel(group.name, code: "\(group.records.count)", padding: 0) {
-                        VStack(spacing: 0) {
-                            ForEach(group.records) { record in
-                                HStack(spacing: Lumen.Metrics.s3) {
-                                    MonoText(text: record.connection.protocolName, size: 10, color: Lumen.Palette.textFaint)
-                                        .frame(width: 42, alignment: .leading)
-                                    Text(record.connection.remote)
-                                        .font(Lumen.Typo.mono(11))
-                                        .foregroundStyle(Lumen.Palette.text)
-                                        .lineLimit(1)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                    Text(L10n.text(record.service))
-                                        .font(Lumen.Typo.caption())
-                                        .foregroundStyle(Lumen.Palette.textFaint)
-                                        .frame(width: 110, alignment: .leading)
-                                    if record.active {
-                                        Pill(record.change, tone: .active)
-                                    } else {
-                                        Pill("已结束", tone: .neutral)
-                                    }
-                                    MonoText(text: record.duration, size: 10.5, color: Lumen.Palette.textFaint)
-                                        .frame(width: 80, alignment: .trailing)
-                                }
-                                .padding(.horizontal, 14)
-                                .frame(height: 30)
-                                .hairlineBottom()
-                                .contentShape(Rectangle())
-                                .onTapGesture { model.selected = record.id; model.detail = record }
-                            }
-                        }
-                    }
-                }
-                if groupedApps.isEmpty { emptyState }
-            }
-            .padding(.horizontal, Lumen.Metrics.pageInset)
-            .padding(.bottom, Lumen.Metrics.s4)
-        }
-        .scrollContentBackground(.hidden)
-        .background(Lumen.Palette.canvas)
-    }
-
-    private var groupedApps: [(name: String, records: [NetworkActivityRecord])] {
-        Dictionary(grouping: model.visible, by: { $0.connection.process })
-            .map { (name: $0.key, records: $0.value) }
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     private var emptyState: some View {
-        EmptyState(symbol: "network",
-                   title: model.paused ? "采样已暂停" : "没有匹配的连接",
-                   detail: model.paused ? "继续采样后会重新读取当前连接。" : "调整筛选条件，或等待下一次采样。",
-                   action: model.paused ? (label: "继续采样", run: { page.togglePause() }) : nil)
+        let filtered = !recorder.programs.isEmpty
+        return EmptyState(symbol: "network",
+                          title: recorder.paused ? "记录已暂停" : (filtered ? "没有符合条件的程序" : "还没有联网记录"),
+                          detail: recorder.paused ? "继续记录后会重新读取各程序的连接。" : (filtered ? "调整筛选条件或搜索词。" : "程序联网后会出现在这里，每个程序一行。"),
+                          action: recorder.paused ? (label: "继续记录", run: { recorder.setPaused(false) }) : nil)
             .frame(height: 260)
     }
 
     private var footer: some View {
         PageFooter(
-            leading: model.paused ? "采样已暂停" : "采样中",
-            tone: model.paused ? .caution : .active,
+            leading: recorder.paused ? "记录已暂停" : "正在记录",
+            tone: recorder.paused ? .caution : .active,
             trailing: [
-                "\(model.visible.count) / \(model.all.count) 条",
-                model.sampledAt.map { "\($0.formatted(date: .omitted, time: .standard)) 采样" } ?? "尚未采样"
+                L10n.format("%{0} / %{1} 个程序", arguments: [String(visible.count), String(recorder.programs.count)]),
+                recorder.sampledAt.map { L10n.format("%{0} 更新", arguments: [$0.formatted(date: .omitted, time: .standard)]) } ?? L10n.text("尚未采样")
             ]
         )
     }
-}
 
-// ============================================================================
-// MARK: - 表格行
-// ============================================================================
-
-private struct NetworkGridHeader: View {
-    let columns: [ColumnSpec]
-    var body: some View {
-        HStack(spacing: 0) {
-            ForEach(Array(columns.enumerated()), id: \.offset) { _, column in
-                Text(L10n.text(column.title))
-                    .microLabel()
-                    .frame(maxWidth: column.networkFlexible ? .infinity : nil, alignment: column.alignment)
-                    .frame(width: column.networkFixed, alignment: column.alignment)
-                    .padding(.horizontal, 10)
+    private func export() {
+        let rows = visible
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = L10n.text("网络活动.csv")
+        panel.allowedContentTypes = [.commaSeparatedText]
+        guard let window = NSApp.keyWindow else { return }
+        panel.beginSheetModal(for: window) { response in
+            guard response == .OK, let url = panel.url else { return }
+            do { try NetworkActivityExport.csv(rows).write(to: url, atomically: true, encoding: .utf8) }
+            catch {
+                let alert = NSAlert()
+                alert.messageText = L10n.text("导出失败")
+                alert.informativeText = error.localizedDescription
+                alert.beginSheetModal(for: window)
             }
         }
-        .frame(height: 26)
-        .hairlineBottom()
-        .background(Lumen.Palette.canvas)
     }
 }
 
-private extension ColumnSpec {
-    var networkFlexible: Bool { if case .flexible = width { return true }; return false }
-    var networkFixed: CGFloat? { if case .fixed(let w) = width { return w }; return nil }
+/// "刚刚" / "5 分钟前" / "14:03" / "12/18 14:03".
+enum NetworkActivityTime {
+    static func relative(_ date: Date, now: Date = Date()) -> String {
+        let seconds = Int(now.timeIntervalSince(date))
+        if seconds < 60 { return L10n.text("刚刚") }
+        if seconds < 3600 { return L10n.format("%{0} 分钟前", arguments: [String(seconds / 60)]) }
+        if Calendar.current.isDateInToday(date) { return date.formatted(date: .omitted, time: .shortened) }
+        return date.formatted(.dateTime.month(.defaultDigits).day().hour().minute())
+    }
 }
 
-private struct NetworkRow: View {
-    let record: NetworkActivityRecord
-    let columns: [ColumnSpec]
+private struct NetworkProgramRow: View {
+    let program: NetworkProgram
+    let live: Bool
+    let connected: Bool
+    let rate: NetworkRate?
     let selected: Bool
     let onTap: () -> Void
 
     var body: some View {
         GridRow(selected: selected, onTap: onTap) {
             HStack(spacing: 0) {
-                // 应用
                 HStack(spacing: 8) {
-                    AppGlyph(name: record.connection.process, image: icon, size: 18)
-                    Text(record.connection.process)
+                    AppGlyph(name: program.name, image: icon, size: 18)
+                    Text(program.name)
                         .font(Lumen.Typo.dense())
                         .foregroundStyle(Lumen.Palette.text)
                         .lineLimit(1)
-                    MonoText(text: String(record.connection.pid), size: 9.5, color: Lumen.Palette.textGhost)
-                    if let root = record.connection.aiRootExecutable {
-                        Pill("AI", tone: .caution).help(L10n.format("归属到 AI 进程树：%{0}", arguments: [FileAuditRecord.applicationName(for: root)]))
+                    if let tool = program.aiTool {
+                        Pill(program.aiSelf ? "AI" : L10n.format("由 %{0} 启动", arguments: [tool]), tone: .caution)
+                            .help(program.aiSelf ? tool : L10n.format("这个程序由 %{0} 启动", arguments: [tool]))
+                    }
+                    if let burst = program.bursts.last, Date().timeIntervalSince(burst.date) < 86400 {
+                        Pill("大量上传", tone: .danger, symbol: "icloud.and.arrow.up")
+                            .help(L10n.format("约 %{0} 秒内上传了 %{1}", arguments: [String(burst.seconds), UnitFormat.bytes(UInt64(max(0, burst.bytes)))]))
                     }
                     Spacer(minLength: 0)
                 }
-                .help(record.connection.executable ?? "")
+                .help(program.executable ?? program.name)
                 .padding(.horizontal, 10)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                cell(record.connection.protocolName, width: 62, mono: true, tone: Lumen.Palette.textMuted)
-
-                // 远端 + 服务
-                HStack(spacing: 6) {
-                    Text(record.connection.remote)
-                        .font(Lumen.Typo.mono(11))
-                        .foregroundStyle(record.active ? Lumen.Palette.text : Lumen.Palette.textFaint)
+                HStack(spacing: 5) {
+                    if live { StatusDot(tone: connected ? .active : .neutral, size: 6) }
+                    Text(live ? L10n.text(connected ? "正在联网" : "监听中") : NetworkActivityTime.relative(program.lastSeen))
+                        .font(Lumen.Typo.dense())
+                        .foregroundStyle(live ? Lumen.Palette.text : Lumen.Palette.textMuted)
                         .lineLimit(1)
-                        .truncationMode(.middle)
-                    if record.service != "—" {
-                        Text(L10n.text(record.service))
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(Lumen.Palette.textGhost)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 0)
                 }
+                .help(rate.map { "↑ " + UnitFormat.rate($0.up) + "   ↓ " + UnitFormat.rate($0.down) } ?? "")
+                .frame(width: 96, alignment: .leading)
                 .padding(.horizontal, 10)
-                .frame(maxWidth: .infinity, alignment: .leading)
 
-                cell(record.connection.local, flexible: true, mono: true, tone: Lumen.Palette.textFaint)
-                cell(record.connection.state, width: 92, tone: Lumen.Palette.textMuted)
+                MonoText(text: "\(program.destinations.count)", size: 10.5, color: Lumen.Palette.textMuted)
+                    .frame(width: 48, alignment: .trailing)
+                    .padding(.horizontal, 10)
 
-                HStack {
-                    if record.active {
-                        Pill(record.change, tone: record.change == "新出现" ? .active : .neutral)
-                    } else {
-                        Pill("已结束", tone: .neutral)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 10)
-                .frame(width: 84)
+                Text(program.scopes.map { L10n.text($0) }.joined(separator: " · "))
+                    .font(Lumen.Typo.dense())
+                    .foregroundStyle(Lumen.Palette.textMuted)
+                    .lineLimit(1)
+                    .frame(width: 118, alignment: .leading)
+                    .padding(.horizontal, 10)
 
-                cell(L10n.text(record.scope), width: 66, tone: Lumen.Palette.textMuted)
-
-                HStack {
-                    Spacer(minLength: 0)
-                    MonoText(text: record.duration, size: 10.5, color: Lumen.Palette.textFaint)
-                }
-                .padding(.horizontal, 10)
-                .frame(width: 88)
+                MonoText(text: program.uploaded > 0 ? UnitFormat.bytes(UInt64(program.uploaded)) : "—", size: 10.5,
+                         color: program.bursts.isEmpty ? Lumen.Palette.textMuted : Lumen.Palette.dangerInk)
+                    .frame(width: 78, alignment: .trailing)
+                    .padding(.horizontal, 10)
+                MonoText(text: program.downloaded > 0 ? UnitFormat.bytes(UInt64(program.downloaded)) : "—", size: 10.5, color: Lumen.Palette.textMuted)
+                    .frame(width: 78, alignment: .trailing)
+                    .padding(.horizontal, 10)
+                MonoText(text: NetworkActivityTime.relative(program.firstSeen), size: 10.5, color: Lumen.Palette.textFaint)
+                    .frame(width: 96, alignment: .trailing)
+                    .padding(.horizontal, 10)
             }
-            .opacity(record.active ? 1 : 0.55)
         }
         .contextMenu {
-            Button(L10n.text("复制远端地址")) { copy(record.connection.remote) }
-            Button(L10n.text("复制本地地址")) { copy(record.connection.local) }
-            Divider()
             Button(L10n.text("查看详情")) { onTap() }
-        }
-    }
-
-    private func copy(_ value: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
-    }
-
-    private func cell(_ text: String, width: CGFloat? = nil, flexible: Bool = false, mono: Bool = false, tone: Color = Lumen.Palette.text) -> some View {
-        HStack {
-            if mono {
-                MonoText(text: text, size: 10.5, color: tone).lineLimit(1)
-            } else {
-                Text(text).font(Lumen.Typo.dense()).foregroundStyle(tone).lineLimit(1)
+            if let path = program.executable {
+                Button(L10n.text("在 Finder 中显示")) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
             }
-            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 10)
-        .frame(width: flexible ? nil : width)
-        .frame(maxWidth: flexible ? .infinity : nil, alignment: .leading)
     }
 
     private var icon: NSImage? {
-        // The extension supplies the executable path, so command-line tools get their parent app's icon too.
-        ApplicationArtwork.process(pid: record.connection.pid, path: record.connection.executable ?? "")
+        guard let path = program.executable ?? (program.id.hasPrefix("/") ? program.id : nil) else { return nil }
+        return ApplicationArtwork.process(pid: 0, path: path)
     }
 }
 
 // ============================================================================
-// MARK: - 连接详情
+// MARK: - 程序详情
 // ============================================================================
 
-struct NetworkConnectionDetailView: View {
-    let record: NetworkActivityRecord
+private struct NetworkProgramDetailView: View {
+    @ObservedObject private var recorder = NetworkActivityRecorder.shared
+    let programID: String
     let onClose: () -> Void
-
-    @State private var reverseDNS: String?
+    @State private var resolved: [String: String] = [:]
 
     var body: some View {
         VStack(spacing: 0) {
-            PageHeader(title: "连接详情",
-                       eyebrow: "NET / CONNECTION",
-                       subtitle: "\(record.connection.process) · PID \(record.connection.pid)") {
-                Button(L10n.text("关闭")) { onClose() }
-                    .lumenButton(.secondary)
-            }
-
-            ScrollView(.vertical, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: Lumen.Metrics.s3) {
-                    LumenPanel("连接", code: record.connection.protocolName) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            DetailPair(key: "本地地址", value: record.connection.local, mono: true)
-                            DetailPair(key: "远端地址", value: record.connection.remote, mono: true)
-                            DetailPair(key: "状态", value: record.connection.state)
-                            DetailPair(key: "服务", value: L10n.text(record.service))
-                            DetailPair(key: "网络范围", value: L10n.text(record.scope))
-                            if let reverseDNS {
-                                DetailPair(key: "反向解析", value: reverseDNS, mono: true)
-                            }
-                        }
+            if let program = recorder.program(programID) {
+                PageHeader(title: program.name, eyebrow: "NET / PROGRAM", subtitle: program.executable) {
+                    if let path = program.executable {
+                        Button(L10n.text("在 Finder 中显示")) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
+                            .lumenButton(.secondary, compact: true)
                     }
-
-                    LumenPanel("观测", code: "SESSION") {
-                        VStack(alignment: .leading, spacing: 3) {
-                            DetailPair(key: "首次发现", value: record.firstSeen.formatted(date: .abbreviated, time: .standard))
-                            DetailPair(key: "最后发现", value: record.lastSeen.formatted(date: .abbreviated, time: .standard))
-                            DetailPair(key: "观测时长", value: record.duration)
-                            DetailPair(key: "当前状态", value: record.active ? "活动" : "已结束")
-                        }
-                    }
-
-                    LumenPanel("变化记录", code: "\(record.changes.count)", padding: 0) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            ForEach(Array(record.changes.enumerated()), id: \.offset) { _, change in
-                                MonoText(text: change, size: 10.5, color: Lumen.Palette.textMuted)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 6)
-                                    .hairlineBottom()
-                            }
-                        }
-                    }
-
-                    if reverseDNS == nil {
-                        Button(L10n.text("反向解析远端地址")) {
-                            reverseDNS = NetworkEndpoint.resolve(record.connection.remote)
-                        }
-                        .lumenButton(.secondary, icon: "arrow.triangle.2.circlepath")
-                    }
+                    Button(L10n.text("关闭")) { onClose() }
+                        .lumenButton(.secondary)
                 }
-                .padding(.horizontal, Lumen.Metrics.pageInset)
-                .padding(.bottom, Lumen.Metrics.s5)
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: Lumen.Metrics.s3) {
+                        if !program.bursts.isEmpty { bursts(program) }
+                        overview(program)
+                        destinations(program)
+                    }
+                    .padding(.horizontal, Lumen.Metrics.pageInset)
+                    .padding(.bottom, Lumen.Metrics.s5)
+                }
+                .scrollContentBackground(.hidden)
+            } else {
+                EmptyState(symbol: "network", title: "记录已清空", action: (label: "关闭", run: onClose))
             }
-            .scrollContentBackground(.hidden)
         }
         .background(Lumen.Palette.canvas)
-        .frame(width: 620, height: 520)
+        .frame(width: 680, height: 560)
+    }
+
+    private func overview(_ program: NetworkProgram) -> some View {
+        LumenPanel("概况", code: "SUMMARY") {
+            VStack(alignment: .leading, spacing: 3) {
+                DetailPair(key: "首次出现", value: program.firstSeen.formatted(date: .abbreviated, time: .standard))
+                DetailPair(key: "最近活动", value: program.lastSeen.formatted(date: .abbreviated, time: .standard))
+                DetailPair(key: "累计上传", value: UnitFormat.bytes(UInt64(max(0, program.uploaded))))
+                DetailPair(key: "累计下载", value: UnitFormat.bytes(UInt64(max(0, program.downloaded))))
+                if let tool = program.aiTool {
+                    DetailPair(key: "AI 关系", value: program.aiSelf ? L10n.format("%{0} 本身", arguments: [tool]) : L10n.format("由 %{0} 启动", arguments: [tool]))
+                }
+                Text(L10n.text("流量从记录开始累计；每隔几秒查看一次连接，很短的连接可能没被记下，但它的流量仍计入累计。"))
+                    .font(Lumen.Typo.caption())
+                    .foregroundStyle(Lumen.Palette.textFaint)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 4)
+            }
+        }
+    }
+
+    private func bursts(_ program: NetworkProgram) -> some View {
+        LumenPanel("大量上传", code: "\(program.bursts.count)") {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(program.bursts.reversed()) { burst in
+                    HStack(alignment: .firstTextBaseline, spacing: Lumen.Metrics.s3) {
+                        Text(burst.date.formatted(date: .abbreviated, time: .standard))
+                            .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
+                            .frame(width: 140, alignment: .leading)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L10n.format("约 %{0} 秒内上传了 %{1}", arguments: [String(burst.seconds), UnitFormat.bytes(UInt64(max(0, burst.bytes)))]))
+                                .font(Lumen.Typo.dense()).foregroundStyle(Lumen.Palette.text)
+                            if !burst.destinations.isEmpty {
+                                MonoText(text: burst.destinations.joined(separator: "  "), size: 10.5, color: Lumen.Palette.textMuted)
+                                    .lineLimit(2)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                        Pill(burst.outcome, tone: burst.outcome == "你已拦截" ? .active : burst.outcome == "仅记录" ? .neutral : .caution)
+                    }
+                }
+                Text(L10n.text("上传量按程序统计，同一时间连着的地址只是可能的去向。只有 AI 启动的程序会弹窗询问。"))
+                    .font(Lumen.Typo.caption())
+                    .foregroundStyle(Lumen.Palette.textFaint)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func destinations(_ program: NetworkProgram) -> some View {
+        let rows = program.destinations.sorted { $0.lastSeen > $1.lastSeen }
+        return LumenPanel("连接过的地址", code: "\(rows.count)", padding: 0) {
+            VStack(spacing: 0) {
+                ForEach(rows) { destination in
+                    HStack(spacing: Lumen.Metrics.s3) {
+                        MonoText(text: destination.protocolName, size: 10, color: Lumen.Palette.textFaint)
+                            .frame(width: 34, alignment: .leading)
+                        VStack(alignment: .leading, spacing: 1) {
+                            MonoText(text: destination.endpoint, size: 11, color: Lumen.Palette.text)
+                                .lineLimit(1).truncationMode(.middle)
+                            if let name = resolved[destination.endpoint] {
+                                Text(name).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint).lineLimit(1)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(L10n.text(destination.service))
+                            .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
+                            .frame(width: 96, alignment: .leading)
+                        Text(L10n.text(destination.scope))
+                            .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textMuted)
+                            .frame(width: 48, alignment: .leading)
+                        Text(L10n.format("%{0} 次", arguments: [String(destination.connections)]))
+                            .font(Lumen.Typo.caption()).monospacedDigit().foregroundStyle(Lumen.Palette.textMuted)
+                            .frame(width: 52, alignment: .trailing)
+                        Text(NetworkActivityTime.relative(destination.lastSeen))
+                            .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
+                            .frame(width: 90, alignment: .trailing)
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(height: 34)
+                    .hairlineBottom()
+                    .contextMenu {
+                        Button(L10n.text("复制地址")) {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(destination.endpoint, forType: .string)
+                        }
+                        if destination.scope != "监听", resolved[destination.endpoint] == nil {
+                            Button(L10n.text("反向解析主机名")) { resolve(destination.endpoint) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func resolve(_ endpoint: String) {
+        Task.detached(priority: .utility) {
+            let name = NetworkEndpoint.resolve(endpoint) ?? "无反向解析记录"
+            await MainActor.run { resolved[endpoint] = name }
+        }
     }
 }

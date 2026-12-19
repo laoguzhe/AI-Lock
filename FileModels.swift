@@ -123,6 +123,7 @@ enum AuditPathRules {
         case "listing": return "列出凭据目录"
         case "authorization": return "请求管理员授权"
         case "tamper": return "试图关闭或篡改 AI Lock"
+        case "upload": return "上传文件"
         default: return nil
         }
     }
@@ -181,6 +182,261 @@ enum AuditNotableCommands {
         if systemConfiguration.contains(executable) { return "系统配置 / 持久化命令" }
         if automation.contains(executable) { return "自动化 / 属性修改命令" }
         return nil
+    }
+}
+
+/// A command line that sends data to another machine, read from the arguments at exec. It covers the common
+/// transfer tools only; a program writing to its own sockets is not visible here.
+struct AuditUpload: Equatable {
+    let tool: String
+    /// Local files named on the command line; empty when the data comes from standard input or an interactive session.
+    let files: [String]
+    /// Host the data goes to, without user, port or path.
+    let host: String
+
+    static let tools: Set<String> = ["curl", "wget", "wget2", "scp", "sftp", "rsync", "rclone", "nc", "ncat", "netcat", "socat"]
+    /// The AUTH client only receives execs of these targets (inverted target muting). Homebrew paths carry versions.
+    static let systemExecutables = ["/usr/bin/curl", "/usr/bin/scp", "/usr/bin/sftp", "/usr/bin/rsync", "/usr/bin/nc"]
+    static let packagePrefixes: [String] = ["/opt/homebrew/Cellar/", "/usr/local/Cellar/"].flatMap { root in
+        ["curl", "wget", "wget2", "rsync", "rclone", "netcat", "nmap", "socat", "openssh"].map { root + $0 + "/" }
+    }
+
+    var source: String { files.first ?? "标准输入或交互会话" }
+    /// Language-neutral, because the extension writes it: "curl: id_rsa, notes.txt +2 → example.com".
+    var summary: String {
+        guard !files.isEmpty else { return "\(tool) → \(host)" }
+        let names = files.prefix(3).map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: ", ")
+        return "\(tool): \(names)\(files.count > 3 ? " +\(files.count - 3)" : "") → \(host)"
+    }
+
+    static func parse(executable: String, arguments: [String], cwd: String?) -> AuditUpload? {
+        let tool = URL(fileURLWithPath: executable).lastPathComponent.lowercased()
+        guard tools.contains(tool) else { return nil }
+        let args = Array(arguments.dropFirst())
+        let found: (files: [String], host: String)?
+        switch tool {
+        case "curl": found = curl(args)
+        case "wget", "wget2": found = wget(args)
+        case "scp": found = transfer(args, valued: "cDFiJloPSX", longValued: [], remote: scpRemote)
+        case "rsync": found = transfer(args, valued: "efBTM", longValued: rsyncLongValued, remote: rsyncRemote)
+        case "sftp": found = sftp(args)
+        case "rclone": found = rclone(args)
+        case "socat": found = socat(args)
+        default: found = netcat(args)
+        }
+        guard let found, !isLoopback(found.host) else { return nil }
+        return AuditUpload(tool: tool, files: found.files.prefix(16).map { absolute($0, cwd: cwd) }, host: found.host.isEmpty ? "未知地址" : found.host)
+    }
+
+    private static func isLoopback(_ host: String) -> Bool {
+        let host = host.lowercased()
+        return host == "localhost" || host.hasSuffix(".localhost") || host == "::1" || host.hasPrefix("127.") || host == "0.0.0.0"
+    }
+    private static func absolute(_ path: String, cwd: String?) -> String {
+        guard !path.hasPrefix("/"), let cwd, !cwd.isEmpty else { return path }
+        return URL(fileURLWithPath: cwd).appendingPathComponent(path).standardizedFileURL.path
+    }
+    private static func unquoted(_ value: Substring) -> String {
+        let text = String(value)
+        guard text.count >= 2, let first = text.first, first == text.last, first == "\"" || first == "'" else { return text }
+        return String(text.dropFirst().dropLast())
+    }
+    /// Host of a URL or of a bare `host/path`, without brackets around IPv6 addresses.
+    static func host(url value: String) -> String {
+        let text = value.contains("://") ? value : "http://" + value
+        return URLComponents(string: text)?.host?.trimmingCharacters(in: CharacterSet(charactersIn: "[]")) ?? ""
+    }
+    /// `[user@]host:path` → host; `scheme://[user@]host[:port]/path` → host.
+    private static func host(remote value: String) -> String {
+        if value.contains("://") { return host(url: value) }
+        var text = Substring(value)
+        if let at = text.firstIndex(of: "@"), !text[..<at].contains(where: { $0 == ":" || $0 == "/" }) { text = text[text.index(after: at)...] }
+        if text.hasPrefix("["), let close = text.firstIndex(of: "]") { return String(text[text.index(after: text.startIndex)..<close]) }
+        return String(text.prefix { $0 != ":" && $0 != "/" })
+    }
+
+    // curl long options never take `=value`; these consume the next argument.
+    private static let curlShortValued = Set("AbcCdDeEFHKmoPQrtTuUwxXyYz")
+    private static let curlLongValued: Set<String> = ["abstract-unix-socket", "alt-svc", "aws-sigv4", "cacert", "capath", "cert", "cert-type", "ciphers",
+        "config", "connect-timeout", "connect-to", "continue-at", "cookie", "cookie-jar", "create-file-mode", "data", "data-ascii", "data-binary",
+        "data-raw", "data-urlencode", "dns-servers", "doh-url", "dump-header", "etag-compare", "etag-save", "form", "form-string", "header", "hsts",
+        "interface", "json", "keepalive-time", "key", "key-type", "limit-rate", "local-port", "max-filesize", "max-redirs", "max-time", "netrc-file",
+        "noproxy", "oauth2-bearer", "output", "output-dir", "pass", "pinnedpubkey", "preproxy", "proto", "proto-default", "proto-redir", "proxy",
+        "proxy-header", "proxy-user", "quote", "range", "rate", "referer", "request", "request-target", "resolve", "retry", "retry-delay",
+        "retry-max-time", "socks4", "socks4a", "socks5", "socks5-hostname", "speed-limit", "speed-time", "stderr", "time-cond", "tls-max", "trace",
+        "trace-ascii", "unix-socket", "upload-file", "url", "url-query", "user", "user-agent", "variable", "write-out"]
+
+    private static func curl(_ args: [String]) -> (files: [String], host: String)? {
+        var files: [String] = [], uploads = false, urls: [String] = [], operands: [String] = [], unixSocket = false
+        func file(_ value: Substring) { let path = unquoted(value); if !path.isEmpty, path != "-", path != "." { files.append(path) } }
+        func take(_ option: String, _ value: String) {
+            switch option {
+            case "T", "upload-file": uploads = true; file(Substring(value))
+            case "F", "form":
+                // name=@file uploads the file; name=<file sends its content as the field value.
+                guard let equals = value.firstIndex(of: "="), let marker = value[value.index(after: equals)...].first, marker == "@" || marker == "<" else { return }
+                uploads = true
+                file(value[value.index(equals, offsetBy: 2)...].split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+            case "d", "data", "data-binary", "data-ascii", "json":
+                if value.hasPrefix("@") { uploads = true; file(value.dropFirst()) }
+            case "data-urlencode":
+                if let at = value.firstIndex(of: "@"), !value[..<at].contains("=") { uploads = true; file(value[value.index(after: at)...]) }
+            case "url": urls.append(value)
+            case "unix-socket", "abstract-unix-socket": unixSocket = true
+            default: break
+            }
+        }
+        var index = 0
+        while index < args.count {
+            let arg = args[index]; index += 1
+            if arg == "--" { operands += args[index...]; break }
+            if arg.hasPrefix("--") {
+                let name = String(arg.dropFirst(2))
+                if curlLongValued.contains(name) { if index < args.count { take(name, args[index]); index += 1 } }
+                continue
+            }
+            if arg.hasPrefix("-"), arg.count > 1 {
+                var characters = Substring(arg.dropFirst())
+                while let option = characters.first {
+                    characters = characters.dropFirst()
+                    guard curlShortValued.contains(option) else { continue }
+                    if !characters.isEmpty { take(String(option), String(characters)) }
+                    else if index < args.count { take(String(option), args[index]); index += 1 }
+                    break
+                }
+                continue
+            }
+            operands.append(arg)
+        }
+        guard uploads, !unixSocket else { return nil }
+        let target = (urls + operands).first { $0.contains("://") } ?? (urls + operands).first ?? ""
+        return (files, host(url: target))
+    }
+
+    private static func wget(_ args: [String]) -> (files: [String], host: String)? {
+        var files: [String] = [], uploads = false, operands: [String] = []
+        var index = 0
+        while index < args.count {
+            let arg = args[index]; index += 1
+            guard arg.hasPrefix("--post-file") || arg.hasPrefix("--body-file") else {
+                if !arg.hasPrefix("-") { operands.append(arg) }
+                continue
+            }
+            uploads = true
+            if let equals = arg.firstIndex(of: "=") { files.append(String(arg[arg.index(after: equals)...])) }
+            else if index < args.count { files.append(args[index]); index += 1 }
+        }
+        guard uploads else { return nil }
+        return (files.filter { $0 != "-" }, host(url: operands.first { $0.contains("://") } ?? operands.first ?? ""))
+    }
+
+    private static let rsyncLongValued: Set<String> = ["rsh", "filter", "exclude", "include", "exclude-from", "include-from", "files-from", "rsync-path",
+        "log-file", "temp-dir", "compare-dest", "copy-dest", "link-dest", "backup-dir", "suffix", "chmod", "chown", "timeout", "contimeout", "port",
+        "password-file", "bwlimit", "partial-dir", "max-size", "min-size", "block-size", "out-format", "info", "debug", "iconv", "remote-option", "address"]
+    private static func scpRemote(_ operand: String) -> Bool {
+        if operand.hasPrefix("scp://") { return true }
+        if operand.hasPrefix("[") { return operand.contains("]:") }
+        guard let colon = operand.firstIndex(of: ":"), colon != operand.startIndex else { return false }
+        return !operand[..<colon].contains("/")
+    }
+    private static func rsyncRemote(_ operand: String) -> Bool { operand.hasPrefix("rsync://") || scpRemote(operand) }
+    /// Copy tools: the last operand is the destination. Data leaves the machine when it is remote and a source is local.
+    private static func transfer(_ args: [String], valued: String, longValued: Set<String>, remote: (String) -> Bool) -> (files: [String], host: String)? {
+        var operands: [String] = []
+        var index = 0
+        while index < args.count {
+            let arg = args[index]; index += 1
+            if arg == "--" { operands += args[index...]; break }
+            if arg.hasPrefix("--") {
+                if !arg.contains("="), longValued.contains(String(arg.dropFirst(2))) { index += 1 }
+                continue
+            }
+            if arg.hasPrefix("-"), arg.count > 1 {
+                // A valued option takes the rest of the cluster, or the next argument when it ends the cluster.
+                if let position = arg.dropFirst().firstIndex(where: { valued.contains($0) }), arg.index(after: position) == arg.endIndex { index += 1 }
+                continue
+            }
+            operands.append(arg)
+        }
+        guard operands.count >= 2, let destination = operands.last, remote(destination) else { return nil }
+        let local = operands.dropLast().filter { !remote($0) }
+        guard !local.isEmpty else { return nil }
+        return (Array(local), host(remote: destination))
+    }
+
+    private static func sftp(_ args: [String]) -> (files: [String], host: String)? {
+        var operands: [String] = []
+        var index = 0
+        while index < args.count {
+            let arg = args[index]; index += 1
+            if arg.hasPrefix("-"), arg.count > 1 {
+                if let last = arg.last, "BbcDFiJlPRSsoX".contains(last) { index += 1 }
+                continue
+            }
+            operands.append(arg)
+        }
+        // `sftp host:file` fetches; a plain destination opens a session in which anything can be put.
+        guard let destination = operands.first else { return nil }
+        let target = destination.hasPrefix("sftp://") ? String(destination.dropFirst(7)) : destination
+        if let colon = target.firstIndex(of: ":"), !target.hasPrefix("["), !target[target.index(after: colon)...].isEmpty,
+           Int(target[target.index(after: colon)...]) == nil { return nil }
+        return ([], host(remote: destination))
+    }
+
+    private static func rclone(_ args: [String]) -> (files: [String], host: String)? {
+        let operands = args.filter { !$0.hasPrefix("-") }
+        guard let command = operands.first else { return nil }
+        let rest = Array(operands.dropFirst())
+        func remote(_ value: String) -> Bool {
+            guard let colon = value.firstIndex(of: ":"), colon != value.startIndex else { return false }
+            return !value[..<colon].contains("/")
+        }
+        func name(_ value: String) -> String { String(value.prefix { $0 != ":" }) }
+        switch command {
+        case "rcat":
+            guard let destination = rest.first, remote(destination) else { return nil }
+            return ([], name(destination))
+        case "copy", "copyto", "move", "moveto", "sync", "bisync":
+            guard rest.count >= 2, let source = rest.first, let destination = rest.last, remote(destination), !remote(source) else { return nil }
+            return ([source], name(destination))
+        default: return nil
+        }
+    }
+
+    private static func socat(_ args: [String]) -> (files: [String], host: String)? {
+        let addresses = args.filter { !$0.hasPrefix("-") || $0 == "-" }
+        let network = ["tcp:", "tcp4:", "tcp6:", "tcp-connect:", "tcp4-connect:", "tcp6-connect:", "udp:", "udp4:", "udp6:", "udp-sendto:",
+                       "openssl:", "openssl-connect:", "ssl:", "proxy:", "socks4:", "socks4a:", "socks5:"]
+        guard let target = addresses.first(where: { address in network.contains { address.lowercased().hasPrefix($0) } }) else { return nil }
+        let fields = target.split(separator: ",", maxSplits: 1)[0].split(separator: ":")
+        let host = fields.count >= 2 ? String(fields[1]) : ""
+        let files = addresses.compactMap { address -> String? in
+            let lower = address.lowercased()
+            guard let prefix = ["file:", "open:", "gopen:"].first(where: lower.hasPrefix) else { return nil }
+            return String(address.dropFirst(prefix.count).split(separator: ",", maxSplits: 1).first ?? "")
+        }
+        return (files, host)
+    }
+
+    private static func netcat(_ args: [String]) -> (files: [String], host: String)? {
+        var operands: [String] = []
+        var index = 0
+        while index < args.count {
+            let arg = args[index]; index += 1
+            if arg.hasPrefix("--") {
+                if ["--listen", "--udp-listen"].contains(arg) { return nil }
+                continue
+            }
+            if arg.hasPrefix("-"), arg.count > 1 {
+                // Listening receives data and -z only probes ports; -U talks to a local socket.
+                if arg.contains(where: { "lzU".contains($0) }) { return nil }
+                if let last = arg.last, "IiOPpsTVwXxe".contains(last) { index += 1 }
+                continue
+            }
+            operands.append(arg)
+        }
+        guard let host = operands.first else { return nil }
+        return ([], host)
     }
 }
 
@@ -272,6 +528,7 @@ struct FileAuditRecord: Identifiable, Codable {
     private static func behaviorKind(_ action: String?) -> String {
         switch action {
         case "exec": return "exec"
+        case "upload": return "upload"
         case "uipc_connect": return "socket"
         case let action? where tamperActions.contains(action): return "tamper"
         default: return "auth"
@@ -279,7 +536,7 @@ struct FileAuditRecord: Identifiable, Codable {
     }
     /// Behaviour events describe what a process did rather than which file it touched.
     var isBehavior: Bool {
-        AuditPathRules.behaviorKinds.contains(kind) || (kind == "auth" && action.map { ["exec", "uipc_connect"].contains($0) || Self.tamperActions.contains($0) } == true)
+        AuditPathRules.behaviorKinds.contains(kind) || (kind == "auth" && action.map { ["exec", "upload", "uipc_connect"].contains($0) || Self.tamperActions.contains($0) } == true)
     }
     var isSecurity: Bool { category == "security" || AuditPathRules.securityKinds.contains(kind) }
     init(from decoder: Decoder) throws {
@@ -349,6 +606,7 @@ struct FileAuditRecord: Identifiable, Codable {
         case "unlink": return "删除"
         case "truncate": return "截断"
         case "exec": return "执行命令"
+        case "upload": return "上传文件"
         case "uipc_connect": return "连接本机 socket"
         case "signal": return "向 AI Lock 发送信号"
         case "proc_suspend_resume": return "挂起 AI Lock"
@@ -371,6 +629,9 @@ struct FileAuditRecord: Identifiable, Codable {
         }
         if action == "exec" {
             return decision == "denied" ? "AI 进程树尝试执行受限命令，已按保护策略拒绝；该命令不会运行。" : "演练模式：AI 进程树执行了受限命令，按保护策略本应拒绝，实际已放行。"
+        }
+        if action == "upload" {
+            return decision == "denied" ? "AI 进程树用命令行工具把文件或数据上传到其他机器，已按保护策略拒绝；该命令不会运行。" : "演练模式：AI 进程树用命令行工具上传了文件或数据，按保护策略本应拒绝，实际已放行。"
         }
         if action == "uipc_connect" {
             return decision == "denied" ? "AI 进程树尝试连接凭据代理或容器 socket，已按保护策略拒绝。" : "演练模式：AI 进程树连接了凭据代理或容器 socket，按保护策略本应拒绝，实际已放行。"
@@ -489,10 +750,11 @@ struct FileAuditRecord: Identifiable, Codable {
 // MARK: - Plain-language threats
 
 enum AuditThreatCategory: String, CaseIterable {
-    case credentials, persistence, privilege, execution, tampering, other
+    case credentials, upload, persistence, privilege, execution, tampering, other
     var title: String {
         switch self {
         case .credentials: return "密钥与隐私"
+        case .upload: return "文件外传"
         case .persistence: return "开机自启与配置"
         case .privilege: return "管理员权限"
         case .execution: return "下载与运行"
@@ -503,6 +765,7 @@ enum AuditThreatCategory: String, CaseIterable {
     var symbol: String {
         switch self {
         case .credentials: return "key.fill"
+        case .upload: return "icloud.and.arrow.up.fill"
         case .persistence: return "power.circle.fill"
         case .privilege: return "lock.open.fill"
         case .execution: return "arrow.down.app.fill"
@@ -552,6 +815,7 @@ struct AuditThreat: Equatable {
         if record.kind == "auth" {
             switch record.action {
             case "exec"?: behaviorKind = "exec"
+            case "upload"?: behaviorKind = "upload"
             case "uipc_connect"?: behaviorKind = "socket"
             case let action? where FileAuditRecord.tamperActions.contains(action): behaviorKind = "tamper"
             default: behaviorKind = nil
@@ -611,7 +875,11 @@ struct AuditThreat: Equatable {
         case "试图关闭或篡改 AI Lock"?: return AuditThreat(.tampering, .high, "关闭或篡改 AI Lock", "AI 想让防护失效。")
         case "干预其他进程"?: return AuditThreat(.tampering, .suspicious, "结束或暂停其他程序", "可能是正常操作，也可能在干扰安全软件。")
         case "调试 / 注入其他进程"?: return AuditThreat(.tampering, .high, "读取或修改其他程序的内存", "可以窃取其他程序里的密码和数据。")
-        case "写入外部卷 / 网络共享"?: return AuditThreat(.other, .suspicious, "向外接磁盘或网络共享写入文件", "文件可能被拷到这台电脑以外的地方。")
+        case "写入外部卷 / 网络共享"?: return AuditThreat(.upload, .suspicious, "向外接磁盘或网络共享写入文件", "文件可能被拷到这台电脑以外的地方。")
+        case "上传文件"?:
+            return AuditPathRules.sensitiveReason(path: record.path) != nil
+                ? AuditThreat(.upload, .high, "把密钥等敏感文件传到网上", "文件一旦传出去就收不回来，别人可以直接用里面的密钥或密码。")
+                : AuditThreat(.upload, .high, "把文件传到网上", "文件一旦传出去就收不回来，可能包含你的代码、资料或隐私。")
         case "挂载卷"?: return AuditThreat(.other, .suspicious, "挂载磁盘或磁盘映像", "磁盘映像常用来分发安装程序，也可能夹带恶意软件。")
         case "远程屏幕共享"?, "SSH 远程登录"?: return AuditThreat(.other, .high, "建立远程连接", "有人可以远程看到或控制这台电脑。")
         case let reason?: return AuditThreat(.other, .suspicious, reason, "需要结合当时在做的事判断是否正常。")
@@ -898,7 +1166,7 @@ enum AuditProtectionMode: String, Codable, CaseIterable {
 enum AuditProtectedCategory: String, Codable, CaseIterable, Identifiable {
     case ssh, cloud, gitCredentials, gpg, containers, packageTokens, launchItems
     case agentSockets, dockerSocket
-    case privilegeCommands, credentialCommands, systemConfigurationCommands, automationCommands
+    case privilegeCommands, credentialCommands, systemConfigurationCommands, automationCommands, uploadCommands
     case selfProtection
     enum Kind: String, CaseIterable { case location, socket, command, tamper
         var title: String {
@@ -915,7 +1183,7 @@ enum AuditProtectedCategory: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .ssh, .cloud, .gitCredentials, .gpg, .containers, .packageTokens, .launchItems: return .location
         case .agentSockets, .dockerSocket: return .socket
-        case .privilegeCommands, .credentialCommands, .systemConfigurationCommands, .automationCommands: return .command
+        case .privilegeCommands, .credentialCommands, .systemConfigurationCommands, .automationCommands, .uploadCommands: return .command
         case .selfProtection: return .tamper
         }
     }
@@ -934,13 +1202,14 @@ enum AuditProtectedCategory: String, Codable, CaseIterable, Identifiable {
         case .credentialCommands: return "钥匙串与密钥代理命令（security / ssh-add）"
         case .systemConfigurationCommands: return "系统配置与持久化命令（launchctl / profiles / spctl / tccutil / crontab…）"
         case .automationCommands: return "自动化与属性命令（osascript / xattr）"
+        case .uploadCommands: return "用命令上传文件（curl / wget / scp / sftp / rsync / rclone / nc）"
         case .selfProtection: return "防止 AI 结束或篡改 AI Lock"
         }
     }
     /// Commands that AI tools legitimately run for themselves (Claude Code stores its login in the keychain via
     /// `security`; agents commonly call launchctl and osascript) stay off until the user opts in. Self-protection is
     /// off because deploying or restarting AI Lock from an AI tool is exactly what it refuses.
-    var enabledByDefault: Bool { [.ssh, .cloud, .gitCredentials, .launchItems, .agentSockets, .privilegeCommands].contains(self) }
+    var enabledByDefault: Bool { [.ssh, .cloud, .gitCredentials, .launchItems, .agentSockets, .privilegeCommands, .uploadCommands].contains(self) }
     var note: String? {
         switch self {
         case .launchItems: return "AI 仍可读取和列出启动项配置；拒绝的是创建、改写、重命名或删除，即植入开机自启的常见手法。"
@@ -948,6 +1217,7 @@ enum AuditProtectedCategory: String, Codable, CaseIterable, Identifiable {
         case .dockerSocket: return "开启拦截后 AI 进程树无法使用 docker 命令。"
         case .credentialCommands: return "Claude Code 等工具自身也用 security 读写登录凭据；开启拦截可能影响其登录。"
         case .systemConfigurationCommands: return "包含 launchctl / profiles / spctl / tccutil / nvram / systemsetup / kmutil / csrutil / crontab。"
+        case .uploadCommands: return "只在命令行能看出要往其他机器发送数据时才询问，例如 curl -T / -F / -d @文件、scp 和 rsync 传到远程主机、nc 直连；下载和发往本机的请求不受影响。程序自己联网上传不经过这些命令，大量上传会在「网络活动」提醒。"
         case .selfProtection: return "阻止 AI 进程树结束、挂起或调试 AI Lock 与审计扩展，改写应用包、历史数据和偏好设置。在 AI 工具中部署或重启 AI Lock 前请先取消此项；用 AppleScript 让应用退出不在拦截范围内。"
         default: return nil
         }
@@ -984,6 +1254,7 @@ enum AuditProtectedCategory: String, Codable, CaseIterable, Identifiable {
         case .credentialCommands: return AuditProtectionTargets(executables: AuditNotableCommands.credentials)
         case .systemConfigurationCommands: return AuditProtectionTargets(executables: AuditNotableCommands.systemConfiguration)
         case .automationCommands: return AuditProtectionTargets(executables: AuditNotableCommands.automation)
+        case .uploadCommands: return AuditProtectionTargets(uploads: true)
         case .selfProtection:
             // The preference file is written by cfprefsd on behalf of `defaults`, so the command line is guarded too.
             // The agent-hook database is written by AI Lock's hook helper, which runs inside the AI tree by design.
@@ -1009,6 +1280,8 @@ struct AuditProtectionTargets {
     /// Executables of processes that must not be signalled, suspended or inspected.
     var processes: [String] = []
     var preferenceDomains: [String] = []
+    /// Command lines of the upload tools are parsed at exec; see AuditUpload.
+    var uploads = false
 }
 
 /// Host-side settings; the extension only receives the expanded AuditProtectionPolicy.
@@ -1017,31 +1290,51 @@ struct AuditProtectionSettings: Codable, Equatable {
     var mode: AuditProtectionMode = .ask
     var categories: [AuditProtectedCategory] = AuditProtectedCategory.allCases.filter(\.enabledByDefault)
     var exceptions: [String] = ["/usr/bin/ssh"]
+    /// Bumped when a default-on category is added, so settings saved before it get the category the way new installs do.
+    var revision = Self.currentRevision
+    static let currentRevision = 2
+    private enum CodingKeys: String, CodingKey { case mode, categories, exceptions, revision }
+    init(mode: AuditProtectionMode = .ask, categories: [AuditProtectedCategory] = AuditProtectedCategory.allCases.filter(\.enabledByDefault),
+         exceptions: [String] = ["/usr/bin/ssh"]) {
+        self.mode = mode; self.categories = categories; self.exceptions = exceptions
+    }
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try values.decode(AuditProtectionMode.self, forKey: .mode)
+        categories = try values.decode([AuditProtectedCategory].self, forKey: .categories)
+        exceptions = try values.decode([String].self, forKey: .exceptions)
+        if (try values.decodeIfPresent(Int.self, forKey: .revision) ?? 1) < 2, !categories.contains(.uploadCommands) { categories.append(.uploadCommands) }
+    }
     func policy(home: String, appBundle: String = "/Applications/AILock.app") -> AuditProtectionPolicy {
         let selected = AuditProtectedCategory.allCases.filter(categories.contains).map { $0.targets(home: home, appBundle: appBundle) }
         return AuditProtectionPolicy(mode: mode, directories: selected.flatMap(\.directories), files: selected.flatMap(\.files), exceptions: exceptions,
                                      sockets: selected.flatMap(\.sockets), executables: selected.flatMap(\.executables),
                                      writeDirectories: selected.flatMap(\.writeDirectories), writeExemptions: selected.flatMap(\.writeExemptions),
-                                     processes: selected.flatMap(\.processes), preferenceDomains: selected.flatMap(\.preferenceDomains))
+                                     processes: selected.flatMap(\.processes), preferenceDomains: selected.flatMap(\.preferenceDomains),
+                                     uploads: selected.contains(where: \.uploads))
     }
 }
 
 enum AuditProtectionDecision: Equatable { case allow, observe, ask, deny }
 
 /// What an AUTH event asks permission for: a read-only open, any other file access (write, create, rename,
-/// link, clone, copy, delete, truncate), the program about to be executed, the socket being connected, a signal,
-/// suspension or task-port request aimed at a process (named by its executable), or a `defaults` change of a domain.
+/// link, clone, copy, delete, truncate), the program about to be executed, a command line that uploads data, the
+/// socket being connected, a signal, suspension or task-port request aimed at a process (named by its executable),
+/// or a `defaults` change of a domain.
 enum AuditProtectionRequest: Equatable {
     case read([String])
     case files([String])
     case exec(String)
+    case upload(AuditUpload)
     case socket(String)
     case process(String)
     case preferences(String)
+    /// For an upload: what is sent, then where it goes.
     var paths: [String] {
         switch self {
         case .read(let paths), .files(let paths): return paths
         case .exec(let path), .socket(let path), .process(let path), .preferences(let path): return [path]
+        case .upload(let upload): return [upload.source, upload.host]
         }
     }
 }
@@ -1082,15 +1375,16 @@ struct AuditProtectionPolicy: Codable, Equatable {
     var writeExemptions: [String] = []
     var processes: [String] = []
     var preferenceDomains: [String] = []
+    var uploads = false
     struct Invalid: LocalizedError { let errorDescription: String? }
-    private enum CodingKeys: String, CodingKey { case mode, directories, files, exceptions, sockets, executables, writeDirectories, writeExemptions, processes, preferenceDomains }
+    private enum CodingKeys: String, CodingKey { case mode, directories, files, exceptions, sockets, executables, writeDirectories, writeExemptions, processes, preferenceDomains, uploads }
     init(mode: AuditProtectionMode, directories: [String], files: [String], exceptions: [String], sockets: [AuditSocketRule] = [], executables: [String] = [],
-         writeDirectories: [String] = [], writeExemptions: [String] = [], processes: [String] = [], preferenceDomains: [String] = []) {
+         writeDirectories: [String] = [], writeExemptions: [String] = [], processes: [String] = [], preferenceDomains: [String] = [], uploads: Bool = false) {
         self.mode = mode; self.directories = directories; self.files = files; self.exceptions = exceptions
         self.sockets = sockets; self.executables = executables; self.writeDirectories = writeDirectories; self.writeExemptions = writeExemptions
-        self.processes = processes; self.preferenceDomains = preferenceDomains
+        self.processes = processes; self.preferenceDomains = preferenceDomains; self.uploads = uploads
     }
-    /// Policies from an older host omit the socket, command, write-only and self-protection rules; they must still decode.
+    /// Policies from an older host omit the socket, command, write-only, self-protection and upload rules; they must still decode.
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         mode = try values.decode(AuditProtectionMode.self, forKey: .mode)
@@ -1103,6 +1397,7 @@ struct AuditProtectionPolicy: Codable, Equatable {
         writeExemptions = try values.decodeIfPresent([String].self, forKey: .writeExemptions) ?? []
         processes = try values.decodeIfPresent([String].self, forKey: .processes) ?? []
         preferenceDomains = try values.decodeIfPresent([String].self, forKey: .preferenceDomains) ?? []
+        uploads = try values.decodeIfPresent(Bool.self, forKey: .uploads) ?? false
     }
     /// Shallow roots are rejected: every open under a protected prefix waits for an AUTH decision.
     func validated() throws -> AuditProtectionPolicy {
@@ -1133,7 +1428,7 @@ struct AuditProtectionPolicy: Codable, Equatable {
             let directory = rule.prefix.hasSuffix("/") ? String(rule.prefix.dropLast()) : String(rule.prefix[..<slash])
             return valid(directory, depth: 2)
         }) else { throw Invalid(errorDescription: "socket 规则必须是绝对路径前缀") }
-        guard mode == .off || !(directories.isEmpty && files.isEmpty && sockets.isEmpty && executables.isEmpty && writeDirectories.isEmpty
+        guard mode == .off || uploads || !(directories.isEmpty && files.isEmpty && sockets.isEmpty && executables.isEmpty && writeDirectories.isEmpty
                                 && processes.isEmpty && preferenceDomains.isEmpty) else {
             throw Invalid(errorDescription: "请至少选择一类受保护位置")
         }
@@ -1164,6 +1459,7 @@ struct AuditProtectionPolicy: Codable, Equatable {
         case .read(let paths): return paths.lazy.compactMap(readRule).first
         case .files(let paths): return paths.lazy.compactMap { readRule($0) ?? writeRule($0) }.first
         case .exec(let target): return executables.contains(target) ? target : nil
+        case .upload(let upload): return uploads ? "upload:" + upload.host : nil
         case .socket(let path): return sockets.first { $0.matches(path) }?.pattern ?? readRule(path)
         case .process(let path): let path = Self.canonical(path); return processes.contains(path) ? path : nil
         case .preferences(let domain): return preferenceDomains.first { $0.caseInsensitiveCompare(domain) == .orderedSame }
@@ -1196,6 +1492,8 @@ struct AuditPrompt: Identifiable, Equatable {
     let rule: String
     let lineage: [String]
     let threat: AuditThreat
+    /// Set for uploads: what is sent and where, in one line ("curl: id_rsa → example.com").
+    let upload: String?
     init?(_ payload: [String: Any]) {
         guard payload["kind"] as? String == "auth-prompt", let id = payload["promptID"] as? String, let respondBy = payload["respondBy"] as? Double,
               let record = FileAuditRecord(payload.merging(["kind": "auth"]) { $1 }) else { return nil }
@@ -1209,5 +1507,6 @@ struct AuditPrompt: Identifiable, Equatable {
         rule = payload["rule"] as? String ?? record.path
         lineage = record.attribution?.lineage ?? []
         threat = record.threat ?? .protectedLocation
+        upload = record.action == "upload" ? record.detail : nil
     }
 }

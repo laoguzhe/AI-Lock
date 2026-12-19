@@ -9,7 +9,14 @@ struct NetTopParser {
     private var currentSample: [pid_t: Sample] = [:]
     private var currentTime: TimeInterval?
     private(set) var rates: [pid_t: Rate] = [:]
+    /// Bytes per process summed over every complete frame since the last `takeBytes()`.
+    private var accumulated: [pid_t: Sample] = [:]
     private static let regex = try! NSRegularExpression(pattern: #"^\S+\s+(.*?)\.(\d+)\s+(.*)$"#)
+
+    mutating func takeBytes() -> [pid_t: Sample] {
+        defer { accumulated = [:] }
+        return accumulated
+    }
 
     mutating func ingest(_ text: String, timestamp: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         pending += text
@@ -50,8 +57,12 @@ struct NetTopParser {
         var updated: [pid_t: Rate] = [:]
         for (pid, sample) in currentSample {
             guard let previous = lastSample[pid] else { continue }
-            updated[pid] = (Double(sample.bytesIn >= previous.bytesIn ? sample.bytesIn - previous.bytesIn : 0) / interval,
-                            Double(sample.bytesOut >= previous.bytesOut ? sample.bytesOut - previous.bytesOut : 0) / interval)
+            let change = Sample(bytesIn: sample.bytesIn >= previous.bytesIn ? sample.bytesIn - previous.bytesIn : 0,
+                                bytesOut: sample.bytesOut >= previous.bytesOut ? sample.bytesOut - previous.bytesOut : 0)
+            updated[pid] = (Double(change.bytesIn) / interval, Double(change.bytesOut) / interval)
+            guard change.bytesIn > 0 || change.bytesOut > 0 else { continue }
+            let total = accumulated[pid] ?? Sample(bytesIn: 0, bytesOut: 0)
+            accumulated[pid] = Sample(bytesIn: total.bytesIn &+ change.bytesIn, bytesOut: total.bytesOut &+ change.bytesOut)
         }
         rates = updated
     }
@@ -61,11 +72,14 @@ struct NetTopParser {
 final class ProcessNetworkMonitor: @unchecked Sendable {
     typealias Rate = NetTopParser.Rate
     private let queue = DispatchQueue(label: "com.laogu.ailock.process-network")
+    private let interval: Int
     private var task: Process?
     private var parser = NetTopParser()
     private var wantsRunning = false
     private var generation = 0
     private var lastDataAt: TimeInterval?
+
+    init(interval: Int = 1) { self.interval = max(1, interval) }
 
     func start() {
         queue.sync {
@@ -88,9 +102,14 @@ final class ProcessNetworkMonitor: @unchecked Sendable {
 
     func currentRates() -> [pid_t: Rate] {
         queue.sync {
-            guard let lastDataAt, ProcessInfo.processInfo.systemUptime - lastDataAt < 5 else { return [:] }
+            guard let lastDataAt, ProcessInfo.processInfo.systemUptime - lastDataAt < Double(interval) + 4 else { return [:] }
             return parser.rates
         }
+    }
+
+    /// Bytes each process received and sent since the previous call.
+    func drainBytes() -> [pid_t: NetTopParser.Sample] {
+        queue.sync { parser.takeBytes() }
     }
 
     private func launch(_ request: Int) {
@@ -98,7 +117,7 @@ final class ProcessNetworkMonitor: @unchecked Sendable {
         parser = NetTopParser(); lastDataAt = nil
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
-        process.arguments = ["-P", "-x", "-l", "0", "-s", "1"]
+        process.arguments = ["-P", "-x", "-l", "0", "-s", String(interval)]
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice

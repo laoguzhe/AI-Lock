@@ -64,6 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             AuditPromptPanelController.shared.start()
             AIProcessWatcher.shared.start()
         }
+        NetworkActivityRecorder.shared.start()
         if !attemptStart() {
             waitTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] timer in
                 if self?.attemptStart() == true { timer.invalidate() }

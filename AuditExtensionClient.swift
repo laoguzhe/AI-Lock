@@ -68,6 +68,7 @@ final class ProcessTelemetryClient: ObservableObject {
     private var lastSnapshotFetch: TimeInterval = -.infinity
     private var fetchingEvents = false
     private var fetchingConnections = false
+    private var lastConnectionsFetch: TimeInterval = -.infinity
     private var cursor = "0"
     private var retryAt: TimeInterval = 0
     private let retryInterval: TimeInterval = 60
@@ -78,7 +79,7 @@ final class ProcessTelemetryClient: ObservableObject {
     private var latestConnections: (at: TimeInterval, snapshot: AuditConnectionSnapshot)?
 
     /// The extension's socket table when it is fresh; nil tells the observation service to use lsof.
-    func freshConnectionSnapshot(maxAge: TimeInterval = 6) -> AuditConnectionSnapshot? {
+    func freshConnectionSnapshot(maxAge: TimeInterval = 8) -> AuditConnectionSnapshot? {
         connectionsLock.lock(); defer { connectionsLock.unlock() }
         guard let latestConnections, ProcessInfo.processInfo.systemUptime - latestConnections.at <= maxAge else { return nil }
         return latestConnections.snapshot
@@ -120,7 +121,10 @@ final class ProcessTelemetryClient: ObservableObject {
     }
 
     private func fetchConnections() {
-        guard connected, !fetchingConnections, let connection else { return }
+        // The network recorder holds this all the time; a full socket scan every few seconds is enough for it.
+        let now = ProcessInfo.processInfo.systemUptime
+        guard connected, !fetchingConnections, now - lastConnectionsFetch >= 4.5, let connection else { return }
+        lastConnectionsFetch = now
         let current = generation; fetchingConnections = true
         guard let proxy = connection.remoteObjectProxyWithErrorHandler({ [weak self] error in DispatchQueue.main.async {
             guard let self, self.generation == current else { return }
@@ -390,6 +394,16 @@ final class AuditExtensionClient: ObservableObject {
 
     func notificationsMuted(tool: String, title: String) -> Bool {
         alwaysAllowed.contains { $0.tool == tool && $0.rule.isEmpty && $0.title == title }
+    }
+
+    /// Standing answers for prompts the app raises itself (an AI-started program uploading a lot), listed and revoked
+    /// in the same place as the extension's.
+    func allowsAlways(tool: String, rule: String) -> Bool {
+        alwaysAllowed.contains { $0.tool == tool && $0.rule == rule }
+    }
+
+    func addAlwaysAllow(_ rule: AuditAllowRule) {
+        if !alwaysAllowed.contains(rule) { alwaysAllowed.append(rule); saveAlwaysAllowed() }
     }
 
     private func saveAlwaysAllowed() {

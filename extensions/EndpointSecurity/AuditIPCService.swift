@@ -577,6 +577,16 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
         if !effective.preferenceDomains.isEmpty, es_mute_path(created, AuditPreferenceCommand.executable, ES_MUTE_PATH_TYPE_TARGET_LITERAL) != ES_RETURN_SUCCESS {
             return fail("ES 保护范围设置失败；未启用拦截")
         }
+        if effective.uploads {
+            for executable in AuditUpload.systemExecutables where es_mute_path(created, executable, ES_MUTE_PATH_TYPE_TARGET_LITERAL) != ES_RETURN_SUCCESS {
+                return fail("ES 保护范围设置失败；未启用拦截")
+            }
+            for prefix in AuditUpload.packagePrefixes {
+                for volume in volumes where es_mute_path(created, volume + prefix, ES_MUTE_PATH_TYPE_TARGET_PREFIX) != ES_RETURN_SUCCESS {
+                    return fail("ES 保护范围设置失败；未启用拦截")
+                }
+            }
+        }
         if var token = AuditSystemProbe.selfAuditToken() { _ = es_mute_process(created, &token) }
         prompts.activate(created)
         var types = protectionEventTypes + (effective.processes.isEmpty ? [] : tamperEventTypes)
@@ -602,6 +612,7 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
         let paths = target.request.paths
         var payload = auditPayload(message, kind: "auth", path: paths.first ?? "", destination: paths.dropFirst().first, facts: facts, node: node)
         payload["authEvent"] = target.action
+        if case .upload(let upload) = target.request { payload["detail"] = upload.summary }
         guard decision == .ask else {
             payload["decision"] = decision == .deny ? "denied" : "would-deny"
             broadcast(payload, paths: paths)

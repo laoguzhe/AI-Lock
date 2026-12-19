@@ -168,24 +168,37 @@ final class AuditPromptPanelController {
 
     func start() {
         guard subscription == nil else { return }
-        subscription = AuditExtensionClient.shared.$prompts.receive(on: RunLoop.main).sink { [weak self] prompts in self?.show(prompts) }
+        subscription = AuditExtensionClient.shared.$prompts.combineLatest(NetworkActivityRecorder.shared.$uploadPrompts)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] prompts, uploads in self?.show(prompts, uploads) }
     }
 
-    private func show(_ prompts: [AuditPrompt]) {
-        guard let prompt = prompts.first else { panel?.orderOut(nil); shownID = nil; return }
+    /// Extension requests come first: they hold a program back and expire on their own.
+    private func show(_ prompts: [AuditPrompt], _ uploads: [NetworkUploadPrompt]) {
+        let queued = prompts.count + uploads.count - 1
+        let id: String
+        let content: AnyView
+        if let prompt = prompts.first {
+            id = prompt.id
+            content = AnyView(AuditPromptView(prompt: prompt, queued: queued, onResize: { [weak self] in self?.fit() }).id(prompt.id))
+        } else if let upload = uploads.first {
+            id = upload.id.uuidString
+            content = AnyView(NetworkUploadPromptView(prompt: upload, queued: queued, onResize: { [weak self] in self?.fit() }).id(upload.id))
+        } else {
+            panel?.orderOut(nil); shownID = nil; return
+        }
         let panel = self.panel ?? Self.makePanel()
         self.panel = panel
         // The request on screen keeps its view, so a newly queued one does not reset the checkbox or the details.
-        let view = AnyView(AuditPromptView(prompt: prompt, queued: prompts.count - 1, onResize: { [weak self] in self?.fit() }).id(prompt.id))
         let replacing = shownID != nil
-        if let host, shownID == prompt.id {
-            host.rootView = view
+        if let host, shownID == id {
+            host.rootView = content
         } else {
-            let host = NSHostingView(rootView: view)
+            let host = NSHostingView(rootView: content)
             self.host = host
             panel.contentView = host
         }
-        shownID = prompt.id
+        shownID = id
         fit(keepTop: replacing)
         panel.orderFrontRegardless()
     }
@@ -242,6 +255,14 @@ private struct AuditPromptView: View {
                     Text(L10n.text(prompt.threat.risk))
                         .font(Lumen.Typo.body())
                         .foregroundStyle(Lumen.Palette.textMuted)
+                    if let upload = prompt.upload {
+                        Text(upload)
+                            .font(Lumen.Typo.mono(11))
+                            .foregroundStyle(Lumen.Palette.text)
+                            .padding(.horizontal, 8).padding(.vertical, 5)
+                            .background(Lumen.Palette.sunken, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .textSelection(.enabled)
+                    }
                 }
                 .fixedSize(horizontal: false, vertical: true)
             }
@@ -271,8 +292,8 @@ private struct AuditPromptView: View {
             .foregroundStyle(Lumen.Palette.textFaint)
             if details {
                 VStack(alignment: .leading, spacing: 3) {
-                    DetailPair(key: "位置", value: prompt.path, mono: true)
-                    if let destination = prompt.destination { DetailPair(key: "目标路径", value: destination, mono: true) }
+                    DetailPair(key: prompt.upload == nil ? "位置" : "上传内容", value: prompt.path, mono: true)
+                    if let destination = prompt.destination { DetailPair(key: prompt.upload == nil ? "目标路径" : "目标主机", value: destination, mono: true) }
                     DetailPair(key: "发起程序", value: prompt.executable, mono: true)
                     DetailPair(key: "具体动作", value: L10n.text(prompt.action))
                     DetailPair(key: "命中规则", value: prompt.rule, mono: true)
@@ -284,5 +305,81 @@ private struct AuditPromptView: View {
         .padding(18)
         .frame(width: 460, alignment: .leading)
         .onReceive(tick) { now = $0 }
+    }
+}
+
+/// An AI-started program is already sending; nothing waits on this answer, so there is no countdown.
+private struct NetworkUploadPromptView: View {
+    let prompt: NetworkUploadPrompt
+    let queued: Int
+    let onResize: () -> Void
+    @State private var details = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "icloud.and.arrow.up.fill")
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(Lumen.Palette.danger)
+                    .frame(width: 46, height: 46)
+                    .background(Lumen.Palette.danger.opacity(0.13), in: Circle())
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Pill("高危", tone: .danger)
+                        Text(L10n.text("文件外传")).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
+                    }
+                    Text(L10n.format("%{0} 启动的 %{1} 正在大量上传数据", arguments: [prompt.aiTool, prompt.program]))
+                        .font(.system(size: 15 * Lumen.scale, weight: .semibold))
+                        .foregroundStyle(Lumen.Palette.text)
+                    Text(L10n.format("约 %{0} 秒内已经上传了 %{1}。如果这不是你让它做的，它可能正在把你的文件传出去。",
+                                     arguments: [String(prompt.seconds), UnitFormat.bytes(UInt64(max(0, prompt.bytes)))]))
+                        .font(Lumen.Typo.body())
+                        .foregroundStyle(Lumen.Palette.textMuted)
+                    if !prompt.destinations.isEmpty {
+                        Text(prompt.destinations.prefix(3).joined(separator: "\n"))
+                            .font(Lumen.Typo.mono(11))
+                            .foregroundStyle(Lumen.Palette.text)
+                            .padding(.horizontal, 8).padding(.vertical, 5)
+                            .background(Lumen.Palette.sunken, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .textSelection(.enabled)
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 8) {
+                Button(L10n.text("总是允许")) { NetworkActivityRecorder.shared.answer(prompt, .allowAlways) }
+                    .lumenButton(.plain)
+                    .help(L10n.text("以后这个 AI 启动的同一程序大量上传时直接放行，不再提示。可在设置 › AI 活动中撤销。"))
+                Spacer()
+                Button(L10n.text("放行")) { NetworkActivityRecorder.shared.answer(prompt, .allow) }
+                    .lumenButton(.secondary)
+                Button(L10n.text("拦截（推荐）")) { NetworkActivityRecorder.shared.answer(prompt, .block) }
+                    .lumenButton(.primary, icon: "hand.raised.fill")
+                    .help(L10n.text("立即结束这个程序；已经传出去的数据无法收回。"))
+            }
+            HStack(spacing: 8) {
+                Text(L10n.text("拦截会立即结束这个程序"))
+                if queued > 0 { Text(L10n.format("另有 %{0} 个请求等待", arguments: [String(queued)])) }
+                Spacer()
+                Button(L10n.text(details ? "收起详情" : "技术详情")) {
+                    details.toggle()
+                    DispatchQueue.main.async(execute: onResize)
+                }
+                .lumenButton(.plain, compact: true)
+            }
+            .font(Lumen.Typo.caption())
+            .foregroundStyle(Lumen.Palette.textFaint)
+            if details {
+                VStack(alignment: .leading, spacing: 3) {
+                    DetailPair(key: "程序", value: prompt.executable ?? prompt.program, mono: true)
+                    DetailPair(key: "进程号", value: String(prompt.pid), mono: true)
+                    DetailPair(key: "判断依据", value: L10n.format("1 分钟内上传超过 %{0}", arguments: [UnitFormat.bytes(UInt64(NetworkActivityRecorder.uploadThreshold))]))
+                    if prompt.destinations.count > 3 { DetailPair(key: "当时的连接", value: prompt.destinations.joined(separator: "\n"), mono: true) }
+                }
+                .textSelection(.enabled)
+            }
+        }
+        .padding(18)
+        .frame(width: 460, alignment: .leading)
     }
 }

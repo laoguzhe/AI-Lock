@@ -529,6 +529,11 @@ func protectionTarget(_ message: UnsafePointer<es_message_t>) -> (action: String
         let executable = tokenString(event.exec.target.pointee.executable.pointee.path)
         if executable == AuditPreferenceCommand.executable, let exec = execEvent(message),
            let domain = AuditPreferenceCommand.mutatedDomain(execArguments(exec, limit: 8)) { return ("preferences", .preferences(domain)) }
+        if AuditUpload.tools.contains(URL(fileURLWithPath: executable).lastPathComponent.lowercased()), let exec = execEvent(message),
+           let upload = AuditUpload.parse(executable: executable, arguments: execArguments(exec, limit: 64),
+                                          cwd: message.pointee.version >= 3 ? tokenString(event.exec.cwd.pointee.path) : nil) {
+            return ("upload", .upload(upload))
+        }
         return ("exec", .exec(executable))
     case ES_EVENT_TYPE_AUTH_UIPC_CONNECT: return ("uipc_connect", .socket(tokenString(event.uipc_connect.file.pointee.path)))
     case ES_EVENT_TYPE_AUTH_SIGNAL:

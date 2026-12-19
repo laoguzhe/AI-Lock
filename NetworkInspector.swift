@@ -11,9 +11,11 @@ struct NetworkConnection: Identifiable {
     let remote: String
     let state: String
     var processStartTime: Date? = nil
-    /// Full path and AI attribution are only known when the extension supplied the row.
+    /// Full path from the extension, or from proc_pidpath for lsof rows; AI attribution only comes from the extension.
     var executable: String? = nil
     var aiRootExecutable: String? = nil
+    /// "self" for the AI tool's own processes, "descendant" and the like for programs it started.
+    var attribution: String? = nil
 
     /// Rows from the audit extension's root-level socket table, shaped like the lsof-derived ones.
     static func from(_ snapshot: AuditConnectionSnapshot) -> [NetworkConnection] {
@@ -22,7 +24,8 @@ struct NetworkConnection: Identifiable {
             return NetworkConnection(id: "\(row.pid)|\(row.descriptor)|\(row.local)|\(row.remote)|\(row.protocolName)", pid: row.pid, process: name,
                                      protocolName: row.protocolName, local: row.local, remote: row.remote, state: row.state,
                                      processStartTime: Date(timeIntervalSince1970: Double(row.start) / 1_000_000),
-                                     executable: row.executable.isEmpty ? nil : row.executable, aiRootExecutable: row.aiRootExecutable)
+                                     executable: row.executable.isEmpty ? nil : row.executable, aiRootExecutable: row.aiRootExecutable,
+                                     attribution: row.aiRootExecutable == nil ? nil : row.attribution)
         }
     }
 }
@@ -32,15 +35,39 @@ enum NetworkInspector {
         let output = try CommandRunner.run("/usr/sbin/lsof", arguments: ["-nP", "-iTCP", "-iUDP", "-FpcfPnT"], allowEmptyExit: true)
         var entries = parse(output)
         var starts: [pid_t: Date] = [:]
+        var paths: [pid_t: String] = [:]
         for pid in Set(entries.map(\.pid)) {
             var info = proc_bsdinfo()
             let size = Int32(MemoryLayout<proc_bsdinfo>.size)
             if proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size {
                 starts[pid] = Date(timeIntervalSince1970: TimeInterval(info.pbi_start_tvsec) + TimeInterval(info.pbi_start_tvusec) / 1_000_000)
             }
+            // The path groups an app's helper processes with the app; lsof only knows the command name.
+            var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            if proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 { paths[pid] = String(cString: buffer) }
         }
-        for index in entries.indices { entries[index].processStartTime = starts[entries[index].pid] }
+        for index in entries.indices {
+            entries[index].processStartTime = starts[entries[index].pid]
+            entries[index].executable = paths[entries[index].pid]
+        }
         return entries
+    }
+
+    /// lsof prints bytes outside printable ASCII as `\xHH`; Chinese command names arrive as escaped UTF-8.
+    static func unescaped(_ value: String) -> String {
+        guard value.contains("\\x") else { return value }
+        let source = Array(value.utf8)
+        var bytes: [UInt8] = []
+        var index = 0
+        while index < source.count {
+            if source[index] == UInt8(ascii: "\\"), index + 3 < source.count, source[index + 1] == UInt8(ascii: "x"),
+               let byte = UInt8(String(decoding: source[(index + 2)...(index + 3)], as: UTF8.self), radix: 16) {
+                bytes.append(byte); index += 4
+            } else {
+                bytes.append(source[index]); index += 1
+            }
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     static func parse(_ output: String) -> [NetworkConnection] {
@@ -66,7 +93,7 @@ enum NetworkInspector {
             case "f":
                 appendConnection(pid: pid, process: process, local: local, remote: remote, state: state, descriptor: descriptor, protocolName: protocolName, to: &entries)
                 protocolName = "TCP"; descriptor = value; local = ""; remote = ""; state = ""
-            case "c": process = value
+            case "c": process = unescaped(value)
             case "P": protocolName = value
             case "n":
                 let endpoints = value.components(separatedBy: "->")
