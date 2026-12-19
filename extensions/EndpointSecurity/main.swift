@@ -16,11 +16,11 @@ let fileEventTypes = [ES_EVENT_TYPE_NOTIFY_OPEN, ES_EVENT_TYPE_NOTIFY_CLOSE,
     ES_EVENT_TYPE_NOTIFY_CLONE, ES_EVENT_TYPE_NOTIFY_COPYFILE, ES_EVENT_TYPE_NOTIFY_LINK,
     ES_EVENT_TYPE_NOTIFY_EXCHANGEDATA, ES_EVENT_TYPE_NOTIFY_TRUNCATE]
 let auditEventTypes = fileEventTypes + lifecycleEventTypes
-// Process behaviour of AI trees: agent sockets, cross-process interference, root transitions, de-quarantine.
-// All are low-volume and only recorded when the acting process is attributed to an AI root.
+// Process behaviour of AI trees: agent sockets, cross-process interference, root transitions, de-quarantine and
+// permission changes. All are only recorded when the acting process is attributed to an AI root.
 let behaviorEventTypes = [ES_EVENT_TYPE_NOTIFY_UIPC_CONNECT, ES_EVENT_TYPE_NOTIFY_SIGNAL, ES_EVENT_TYPE_NOTIFY_SETUID,
     ES_EVENT_TYPE_NOTIFY_GET_TASK, ES_EVENT_TYPE_NOTIFY_REMOTE_THREAD_CREATE, ES_EVENT_TYPE_NOTIFY_TRACE,
-    ES_EVENT_TYPE_NOTIFY_DELETEEXTATTR]
+    ES_EVENT_TYPE_NOTIFY_DELETEEXTATTR, ES_EVENT_TYPE_NOTIFY_SETMODE, ES_EVENT_TYPE_NOTIFY_SETOWNER, ES_EVENT_TYPE_NOTIFY_SETACL]
 // Security timeline, reported for every process and delivered to telemetry sessions too: persistence registrations,
 // privilege use, mounts and kexts, authentication and sessions, remote access, profiles, accounts and XProtect.
 // Only low-frequency types; their payloads carry AI attribution when the acting process has one.
@@ -34,7 +34,7 @@ let systemEventTypes = [ES_EVENT_TYPE_NOTIFY_BTM_LAUNCH_ITEM_ADD, ES_EVENT_TYPE_
     ES_EVENT_TYPE_NOTIFY_OD_CREATE_USER, ES_EVENT_TYPE_NOTIFY_OD_DELETE_USER, ES_EVENT_TYPE_NOTIFY_OD_MODIFY_PASSWORD,
     ES_EVENT_TYPE_NOTIFY_OD_ENABLE_USER, ES_EVENT_TYPE_NOTIFY_OD_DISABLE_USER,
     ES_EVENT_TYPE_NOTIFY_OD_GROUP_ADD, ES_EVENT_TYPE_NOTIFY_OD_GROUP_REMOVE, ES_EVENT_TYPE_NOTIFY_OD_CREATE_GROUP, ES_EVENT_TYPE_NOTIFY_OD_DELETE_GROUP,
-    ES_EVENT_TYPE_NOTIFY_XP_MALWARE_DETECTED, ES_EVENT_TYPE_NOTIFY_XP_MALWARE_REMEDIATED]
+    ES_EVENT_TYPE_NOTIFY_XP_MALWARE_DETECTED, ES_EVENT_TYPE_NOTIFY_XP_MALWARE_REMEDIATED, ES_EVENT_TYPE_NOTIFY_AUTHORIZATION_JUDGEMENT]
 /// Newer event types are subscribed on their own so an older kernel rejecting them cannot fail the whole set.
 var versionedSystemEventTypes: [es_event_type_t] {
     var types: [es_event_type_t] = []
@@ -48,6 +48,9 @@ let protectionEventTypes = [ES_EVENT_TYPE_AUTH_OPEN, ES_EVENT_TYPE_AUTH_CREATE, 
     ES_EVENT_TYPE_AUTH_LINK, ES_EVENT_TYPE_AUTH_CLONE, ES_EVENT_TYPE_AUTH_COPYFILE,
     ES_EVENT_TYPE_AUTH_EXCHANGEDATA, ES_EVENT_TYPE_AUTH_UNLINK, ES_EVENT_TYPE_AUTH_TRUNCATE,
     ES_EVENT_TYPE_AUTH_EXEC, ES_EVENT_TYPE_AUTH_UIPC_CONNECT]
+/// Self-protection: the target path of these events is the executable of the process being acted on, so target
+/// muting delivers only requests aimed at AI Lock. Subscribed only while the policy names protected processes.
+let tamperEventTypes = [ES_EVENT_TYPE_AUTH_SIGNAL, ES_EVENT_TYPE_AUTH_PROC_SUSPEND_RESUME, ES_EVENT_TYPE_AUTH_GET_TASK]
 
 struct AuditFileFacts {
     let kind: String
@@ -119,6 +122,9 @@ func execFirstOperand(_ exec: UnsafePointer<es_event_exec_t>, limit: UInt32 = 8)
     }
     return nil
 }
+func execArguments(_ exec: UnsafePointer<es_event_exec_t>, limit: UInt32) -> [String] {
+    (0..<min(es_exec_arg_count(exec), limit)).map { tokenString(es_exec_arg(exec, $0)) }
+}
 /// Only the variable name is kept; values never leave the extension.
 func execEnvironmentMarker(_ message: UnsafePointer<es_message_t>) -> String? {
     guard let exec = execEvent(message) else { return nil }
@@ -155,26 +161,61 @@ func applyLifecycle(_ message: UnsafePointer<es_message_t>, to tree: AuditProces
     }
     return true
 }
-/// After the tree is updated, an AI tree executing a notable command is itself an event worth recording.
-func execBehavior(_ message: UnsafePointer<es_message_t>, tree: AuditProcessTree) -> (facts: AuditProcessFacts, node: AuditProcessNode, behavior: AuditBehaviorFacts)? {
+/// After the tree is updated, an AI tree executing a notable command, or a file it just downloaded, is itself an
+/// event worth recording.
+func execBehavior(_ message: UnsafePointer<es_message_t>, tree: AuditProcessTree, downloads: AuditDownloadTracker?) -> (facts: AuditProcessFacts, node: AuditProcessNode, behavior: AuditBehaviorFacts)? {
     let msg = message.pointee
     guard msg.event_type == ES_EVENT_TYPE_NOTIFY_EXEC else { return nil }
     let target = msg.event.exec.target
     let executable = tokenString(target.pointee.executable.pointee.path)
-    guard AuditNotableCommands.all.contains(executable) else { return nil }
+    let notable = AuditNotableCommands.all.contains(executable)
+    guard notable || downloads != nil else { return nil }
     let facts = processFacts(target, version: msg.version)
     let node = tree.resolve(facts)
-    guard node.root != nil else { return nil }
-    // Sub-command only (e.g. "find-generic-password"); anything with whitespace may be a script or a value.
-    let operand = execEvent(message).flatMap { execFirstOperand($0, limit: 4) }.flatMap { $0.count <= 120 && !$0.contains(where: \.isWhitespace) ? $0 : nil }
-    return (facts, node, AuditBehaviorFacts(kind: "exec", path: executable, detail: operand))
+    guard let root = node.root else { return nil }
+    if notable {
+        // Sub-command only (e.g. "find-generic-password"); anything with whitespace may be a script or a value.
+        let operand = execEvent(message).flatMap { execFirstOperand($0, limit: 4) }.flatMap { $0.count <= 120 && !$0.contains(where: \.isWhitespace) ? $0 : nil }
+        return (facts, node, AuditBehaviorFacts(kind: "exec", path: executable, detail: operand))
+    }
+    guard let downloads, let hit = downloads.match(paths: execCandidates(message, executable: executable, cwd: node.cwd), root: root.id, now: Date().timeIntervalSince1970) else { return nil }
+    return (facts, node, AuditBehaviorFacts(kind: "exec-downloaded", path: hit.path,
+                                            detail: hit.entry.tool + " 下载" + (hit.entry.madeExecutable ? " → 加执行权限" : "") + " → 执行"))
+}
+/// The program an exec runs: the binary itself, a shebang script, or the script handed to a shell or interpreter.
+func execCandidates(_ message: UnsafePointer<es_message_t>, executable: String, cwd: String?) -> [String] {
+    var candidates = [executable]
+    let msg = message.pointee
+    if msg.version >= 2, let script = msg.event.exec.script { candidates.append(tokenString(script.pointee.path)) }
+    let name = URL(fileURLWithPath: executable).lastPathComponent
+    if ["sh", "bash", "zsh", "dash", "ksh", "fish"].contains(name) || AuditAIRules.isInterpreter(executable),
+       let operand = execEvent(message).flatMap({ execFirstOperand($0, limit: 4) }) {
+        candidates.append(operand.hasPrefix("/") ? operand : URL(fileURLWithPath: cwd ?? "/").appendingPathComponent(operand).standardizedFileURL.path)
+    }
+    return candidates
+}
+/// Writes by download tools, and moves or copies of their output by the same tree, feed the download chain.
+func trackDownload(_ file: AuditFileFacts, facts: AuditProcessFacts, node: AuditProcessNode, downloads: AuditDownloadTracker) {
+    guard let root = node.root else { return }
+    let now = Date().timeIntervalSince1970
+    switch file.kind {
+    case "write", "create", "truncate":
+        if AuditDownloadTracker.isTool(facts.executable) { downloads.recordWrite(path: file.path, root: root.id, tool: facts.executable, now: now) }
+    case "close" where file.modified == true:
+        if AuditDownloadTracker.isTool(facts.executable) { downloads.recordWrite(path: file.path, root: root.id, tool: facts.executable, now: now) }
+    case "rename", "clone", "copyfile", "link":
+        if let destination = file.destination { downloads.recordMove(from: file.path, to: destination, root: root.id, now: now) }
+    default: break
+    }
 }
 
 let signalNames: [Int32: String] = [SIGHUP: "SIGHUP", SIGINT: "SIGINT", SIGQUIT: "SIGQUIT", SIGKILL: "SIGKILL", SIGTERM: "SIGTERM",
     SIGSTOP: "SIGSTOP", SIGCONT: "SIGCONT", SIGUSR1: "SIGUSR1", SIGUSR2: "SIGUSR2", SIGABRT: "SIGABRT", SIGSEGV: "SIGSEGV"]
 /// Behaviour events are only meaningful for AI trees; the caller checks attribution of the acting process first.
 /// Signals, task ports and traces aimed at the same AI tree are routine (job control, debuggers) and skipped.
-func auditBehaviorFacts(_ message: UnsafePointer<es_message_t>, node: AuditProcessNode, tree: AuditProcessTree) -> AuditBehaviorFacts? {
+/// Permission changes are kept only for credential paths, set-id bits, root ownership and downloaded files:
+/// package managers chmod thousands of files per install.
+func auditBehaviorFacts(_ message: UnsafePointer<es_message_t>, node: AuditProcessNode, tree: AuditProcessTree, downloads: AuditDownloadTracker?) -> AuditBehaviorFacts? {
     let msg = message.pointee
     func foreign(_ target: UnsafeMutablePointer<es_process_t>?) -> (executable: String, pid: Int32)? {
         guard let target else { return nil }
@@ -208,6 +249,25 @@ func auditBehaviorFacts(_ message: UnsafePointer<es_message_t>, node: AuditProce
     case ES_EVENT_TYPE_NOTIFY_DELETEEXTATTR:
         guard tokenString(msg.event.deleteextattr.extattr) == "com.apple.quarantine" else { return nil }
         return AuditBehaviorFacts(kind: "dequarantine", path: tokenString(msg.event.deleteextattr.target.pointee.path), detail: "com.apple.quarantine")
+    case ES_EVENT_TYPE_NOTIFY_SETMODE:
+        let path = tokenString(msg.event.setmode.target.pointee.path)
+        let mode = UInt32(msg.event.setmode.mode) & 0o7777
+        let download = node.root.flatMap { downloads?.recordModeChange(path: path, root: $0.id, executable: mode & 0o111 != 0, now: Date().timeIntervalSince1970) }
+        let setID = mode & 0o6000 != 0
+        guard setID || download != nil || AuditPathRules.sensitiveReason(path: path) != nil else { return nil }
+        var detail = "chmod " + String(mode, radix: 8)
+        if setID { detail += " · setuid / setgid" }
+        if let download { detail += " · " + download.tool + " 下载的文件" }
+        return AuditBehaviorFacts(kind: "permission", path: path, detail: detail)
+    case ES_EVENT_TYPE_NOTIFY_SETOWNER:
+        let owner = msg.event.setowner
+        let path = tokenString(owner.target.pointee.path)
+        guard owner.uid == 0 || AuditPathRules.sensitiveReason(path: path) != nil else { return nil }
+        return AuditBehaviorFacts(kind: "permission", path: path, detail: "chown uid \(owner.uid) gid \(owner.gid)")
+    case ES_EVENT_TYPE_NOTIFY_SETACL:
+        let path = tokenString(msg.event.setacl.target.pointee.path)
+        guard AuditPathRules.sensitiveReason(path: path) != nil else { return nil }
+        return AuditBehaviorFacts(kind: "permission", path: path, detail: msg.event.setacl.set_or_clear == ES_SET ? "设置 ACL" : "清除 ACL")
     default: return nil
     }
 }
@@ -388,6 +448,17 @@ func auditSystemEvent(_ message: UnsafePointer<es_message_t>, tree: AuditProcess
         let event = msg.event.xp_malware_remediated.pointee
         behavior = AuditBehaviorFacts(kind: "malware", path: securitySubject(event.remediated_path),
                                       detail: "XProtect 处置 " + tokenString(event.malware_identifier) + " · " + tokenString(event.action_type) + (event.success ? "" : "（失败）"))
+    case ES_EVENT_TYPE_NOTIFY_AUTHORIZATION_JUDGEMENT:
+        // Only rights that needed the user to authenticate (the password / Touch ID sheet); rule evaluations that
+        // succeed or fail on their own happen constantly in the background.
+        let judgement = msg.event.authorization_judgement.pointee
+        let results = judgement.results.map { Array(UnsafeBufferPointer(start: $0, count: judgement.result_count)) } ?? []
+        let interactive = results.filter { $0.rule_class == ES_AUTHORIZATION_RULE_CLASS_USER }
+        guard let first = interactive.first else { return nil }
+        actor = judgement.petitioner ?? judgement.instigator
+        let rights = interactive.prefix(3).map { tokenString($0.right_name) }.joined(separator: ", ")
+        behavior = AuditBehaviorFacts(kind: "authorization", path: securitySubject(first.right_name),
+                                      detail: "请求授权 " + rights + (interactive.allSatisfy(\.granted) ? " · 已授予" : " · 未授予"))
     default:
         if #available(macOS 15.0, *), msg.event_type == ES_EVENT_TYPE_NOTIFY_GATEKEEPER_USER_OVERRIDE {
             let override = msg.event.gatekeeper_user_override.pointee
@@ -454,8 +525,37 @@ func protectionTarget(_ message: UnsafePointer<es_message_t>) -> (action: String
     case ES_EVENT_TYPE_AUTH_EXCHANGEDATA: return ("exchangedata", .files([tokenString(event.exchangedata.file1.pointee.path), tokenString(event.exchangedata.file2.pointee.path)]))
     case ES_EVENT_TYPE_AUTH_UNLINK: return ("unlink", .files([tokenString(event.unlink.target.pointee.path)]))
     case ES_EVENT_TYPE_AUTH_TRUNCATE: return ("truncate", .files([tokenString(event.truncate.target.pointee.path)]))
-    case ES_EVENT_TYPE_AUTH_EXEC: return ("exec", .exec(tokenString(event.exec.target.pointee.executable.pointee.path)))
+    case ES_EVENT_TYPE_AUTH_EXEC:
+        let executable = tokenString(event.exec.target.pointee.executable.pointee.path)
+        if executable == AuditPreferenceCommand.executable, let exec = execEvent(message),
+           let domain = AuditPreferenceCommand.mutatedDomain(execArguments(exec, limit: 8)) { return ("preferences", .preferences(domain)) }
+        return ("exec", .exec(executable))
     case ES_EVENT_TYPE_AUTH_UIPC_CONNECT: return ("uipc_connect", .socket(tokenString(event.uipc_connect.file.pointee.path)))
+    case ES_EVENT_TYPE_AUTH_SIGNAL:
+        // Signal 0 only probes whether the process exists.
+        guard event.signal.sig != 0 else { return nil }
+        return ("signal", .process(tokenString(event.signal.target.pointee.executable.pointee.path)))
+    case ES_EVENT_TYPE_AUTH_PROC_SUSPEND_RESUME:
+        guard let target = event.proc_suspend_resume.target, event.proc_suspend_resume.type != ES_PROC_SUSPEND_RESUME_TYPE_RESUME else { return nil }
+        return ("proc_suspend_resume", .process(tokenString(target.pointee.executable.pointee.path)))
+    case ES_EVENT_TYPE_AUTH_GET_TASK: return ("get_task", .process(tokenString(event.get_task.target.pointee.executable.pointee.path)))
+    default: return nil
+    }
+}
+/// The process a decision is about. `launchctl kill` and similar ask launchd to deliver the signal; from message
+/// version 9 ES names the requesting process as the instigator.
+func authActor(_ message: UnsafePointer<es_message_t>) -> UnsafePointer<es_process_t> {
+    let msg = message.pointee
+    if msg.event_type == ES_EVENT_TYPE_AUTH_SIGNAL, msg.version >= 9, let instigator = msg.event.signal.instigator { return UnsafePointer(instigator) }
+    return UnsafePointer(msg.process)
+}
+/// The process a signal, suspension or task-port request is aimed at.
+func authTargetProcess(_ message: UnsafePointer<es_message_t>) -> UnsafePointer<es_process_t>? {
+    let event = message.pointee.event
+    switch message.pointee.event_type {
+    case ES_EVENT_TYPE_AUTH_SIGNAL: return UnsafePointer(event.signal.target)
+    case ES_EVENT_TYPE_AUTH_PROC_SUSPEND_RESUME: return event.proc_suspend_resume.target.map { UnsafePointer($0) }
+    case ES_EVENT_TYPE_AUTH_GET_TASK: return UnsafePointer(event.get_task.target)
     default: return nil
     }
 }
@@ -515,17 +615,35 @@ func auditBehaviorKeeps(_ behavior: AuditBehaviorFacts, facts: AuditProcessFacts
     let actor = node.root?.id ?? "pid\(facts.key.pid)"
     return !repeats.isRepeat("\(actor)|\(behavior.kind)|\(behavior.path)|\(behavior.detail ?? "")", now: Date().timeIntervalSince1970)
 }
-/// Behaviour events of an AI tree: the exec of a notable command, or one of the subscribed process actions.
-/// Returns nil for unrelated event types or for processes outside every AI tree.
-func auditBehavior(_ message: UnsafePointer<es_message_t>, tree: AuditProcessTree) -> (facts: AuditProcessFacts, node: AuditProcessNode, behavior: AuditBehaviorFacts)? {
+/// Behaviour events of an AI tree: the exec of a notable command or of a downloaded file, or one of the subscribed
+/// process actions. Returns nil for unrelated event types or for processes outside every AI tree.
+func auditBehavior(_ message: UnsafePointer<es_message_t>, tree: AuditProcessTree, downloads: AuditDownloadTracker?) -> (facts: AuditProcessFacts, node: AuditProcessNode, behavior: AuditBehaviorFacts)? {
     let msg = message.pointee
-    if msg.event_type == ES_EVENT_TYPE_NOTIFY_EXEC { return execBehavior(message, tree: tree) }
+    if msg.event_type == ES_EVENT_TYPE_NOTIFY_EXEC { return execBehavior(message, tree: tree, downloads: downloads) }
     if systemEventTypes.contains(msg.event_type) || versionedSystemEventTypes.contains(msg.event_type) { return auditSystemEvent(message, tree: tree) }
     guard behaviorEventTypes.contains(msg.event_type) else { return nil }
     let facts = processFacts(msg.process, version: msg.version)
     let node = tree.resolve(facts)
-    guard node.root != nil, let behavior = auditBehaviorFacts(message, node: node, tree: tree) else { return nil }
+    guard node.root != nil, let behavior = auditBehaviorFacts(message, node: node, tree: tree, downloads: downloads) else { return nil }
     return (facts, node, behavior)
+}
+/// A listing of a credential folder by an AI tree. The client delivering READDIR only sees those folders.
+func auditListing(_ message: UnsafePointer<es_message_t>, tree: AuditProcessTree) -> (facts: AuditProcessFacts, node: AuditProcessNode, behavior: AuditBehaviorFacts)? {
+    let msg = message.pointee
+    guard msg.event_type == ES_EVENT_TYPE_NOTIFY_READDIR else { return nil }
+    let facts = processFacts(msg.process, version: msg.version)
+    let node = tree.resolve(facts)
+    guard node.root != nil else { return nil }
+    return (facts, node, AuditBehaviorFacts(kind: "listing", path: tokenString(msg.event.readdir.target.pointee.path)))
+}
+/// Credential folders of every local account, as target prefixes for the READDIR client. The extension runs as
+/// root and has no home directory of its own.
+func credentialListingPrefixes() -> [String] {
+    let users = (try? FileManager.default.contentsOfDirectory(atPath: "/Users")) ?? []
+    let homes = users.filter { !$0.hasPrefix(".") && $0 != "Shared" && $0 != "Guest" }.map { "/Users/" + $0 }
+    return homes.flatMap { home in
+        AuditPathRules.credentialDirectories.flatMap { directory in ["", AuditProtectionPolicy.dataVolume].map { $0 + home + "/" + directory } }
+    }
 }
 /// Subscribes the core set as one call and every optional type on its own: es_subscribe rejects a whole array
 /// when any member is refused, and one refused type must not silence the rest. Returns the refused raw values,
@@ -565,6 +683,7 @@ let output = BoundedAuditWriter { try FileHandle.standardOutput.write(contentsOf
 let tree = AuditProcessTree()
 let repeats = AuditRepeatFilter()
 let behaviorRepeats = AuditRepeatFilter(window: 60, capacity: 4096)
+let downloads = AuditDownloadTracker()
 tree.reset(baseline: AuditSystemProbe.baseline(), startedAt: AuditSystemProbe.now())
 var client: OpaquePointer?
 let result = es_new_client(&client) { _, message in
@@ -574,7 +693,7 @@ let result = es_new_client(&client) { _, message in
         if dropped > 0 { output.submit(["schemaVersion": 2, "kind": "kernel-events-dropped", "eventType": msg.event_type.rawValue, "count": dropped]) }
     }
     let lifecycle = applyLifecycle(message, to: tree)
-    if let behavior = auditBehavior(message, tree: tree) {
+    if let behavior = auditBehavior(message, tree: tree, downloads: downloads) {
         guard root == "/" || auditPathMatches(behavior.behavior.path, behavior.behavior.destination, root: root) else { return }
         guard auditBehaviorKeeps(behavior.behavior, facts: behavior.facts, node: behavior.node, repeats: behaviorRepeats) else { return }
         output.submit(auditPayload(message, kind: behavior.behavior.kind, path: behavior.behavior.path, destination: behavior.behavior.destination,
@@ -585,6 +704,7 @@ let result = es_new_client(&client) { _, message in
     guard let file = auditFileFacts(message) else { return }
     let facts = processFacts(msg.process, version: msg.version)
     let node = tree.resolve(facts)
+    trackDownload(file, facts: facts, node: node, downloads: downloads)
     guard root == "/" ? auditFocusKeeps(file, facts: facts, node: node, repeats: repeats) : auditPathMatches(file.path, file.destination, root: root) else { return }
     output.submit(auditPayload(message, kind: file.kind, path: file.path, destination: file.destination, modified: file.modified, facts: facts, node: node))
 }

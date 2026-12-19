@@ -45,7 +45,7 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
 
     enum Module: String {
         var displayTitle: String { self == .logs ? "应用日志" : rawValue }
-        case menuBarOrganizer = "菜单栏收纳", files = "安全活动", processes = "进程管理", network = "网络活动", networkDiagnostics = "网络诊断", logs = "系统日志", clipboard = "剪贴板历史", settings = "监控预警", preferences = "设置", dockLock = "DockLock", search = "快速文件搜索", cacheCleaner = "系统健康检查", uninstaller = "应用卸载", launchItems = "启动项检查", launcher = "快捷操作", screenRecorder = "录屏工具", displayBrightness = "显示器控制"
+        case menuBarOrganizer = "菜单栏收纳", files = "AI 活动", processes = "进程管理", network = "网络活动", networkDiagnostics = "网络诊断", logs = "系统日志", clipboard = "剪贴板历史", settings = "监控预警", preferences = "设置", dockLock = "DockLock", search = "快速文件搜索", cacheCleaner = "系统健康检查", uninstaller = "应用卸载", launchItems = "启动项检查", launcher = "快捷操作", screenRecorder = "录屏工具", displayBrightness = "显示器控制"
     }
 
     static var dockLockEnabled: Bool { lockController?.enabled ?? (UserDefaults.standard.object(forKey: "dockLock.enabled") as? Bool ?? true) }
@@ -865,7 +865,7 @@ struct DashboardOverviewView: View {
         ("系统健康检查", "stethoscope", .cacheCleaner),
         ("DockLock", "dock.rectangle", .dockLock),
         ("菜单栏收纳", "menubar.rectangle", .menuBarOrganizer),
-        ("安全活动", "shield.lefthalf.filled", .files),
+        ("AI 活动", "sparkles.rectangle.stack", .files),
         ("应用卸载", "app.dashed", .uninstaller),
         ("启动项检查", "rectangle.stack.badge.play", .launchItems),
         ("进程管理", "cpu", .processes),
@@ -1845,7 +1845,7 @@ private struct PreferencesWindowView: View {
     }
 
     private func moduleSymbol(_ module: DashboardWindow.Module) -> String {
-        ["DockLock 设置": "dock.rectangle", "快捷操作": "command", "菜单栏收纳": "menubar.rectangle", "安全活动": "shield.lefthalf.filled", "应用卸载": "app.dashed", "启动项检查": "rectangle.stack.badge.play", "进程管理": "cpu", "网络活动": "network", "网络诊断": "speedometer", "录屏工具": "record.circle", "显示器控制": "sun.max", "系统日志": "list.bullet.rectangle", "剪贴板历史": "clipboard", "系统健康检查": "stethoscope", "设置": "gearshape"][module.rawValue] ?? "square"
+        ["DockLock 设置": "dock.rectangle", "快捷操作": "command", "菜单栏收纳": "menubar.rectangle", "AI 活动": "sparkles.rectangle.stack", "应用卸载": "app.dashed", "启动项检查": "rectangle.stack.badge.play", "进程管理": "cpu", "网络活动": "network", "网络诊断": "speedometer", "录屏工具": "record.circle", "显示器控制": "sun.max", "系统日志": "list.bullet.rectangle", "剪贴板历史": "clipboard", "系统健康检查": "stethoscope", "设置": "gearshape"][module.rawValue] ?? "square"
     }
 
 
@@ -2470,7 +2470,7 @@ private struct CommandPaletteCommand: Identifiable {
     var id: String { title }
 
     static let all: [CommandPaletteCommand] = [
-        .init(title: L10n.text("打开安全活动 / 分析文件"), keywords: "security file activity 文件", module: .files, action: nil),
+        .init(title: L10n.text("打开 AI 活动"), keywords: "AI security file activity 文件", module: .files, action: nil),
         .init(title: L10n.text("打开系统健康检查"), keywords: "health cache 清理 缓存", module: .cacheCleaner, action: nil),
         .init(title: L10n.text("打开应用卸载"), keywords: "uninstall app 卸载 应用", module: .uninstaller, action: nil),
         .init(title: L10n.text("打开启动项检查"), keywords: "startup login background 后台 登录项", module: .launchItems, action: nil),
@@ -3983,7 +3983,7 @@ final class QuickActionWindowController: NSWindowController, NSTextFieldDelegate
     private let separator = NSBox()
     private let actions: [(String, String, DashboardWindow.Module)] = [
         ("搜索应用与文件", "search apps files", .search), ("剪贴板历史", "clipboard history", .clipboard),
-        ("安全活动", "security files audit", .files), ("进程管理", "process", .processes),
+        ("AI 活动", "AI security files audit", .files), ("进程管理", "process", .processes),
         ("网络活动", "network", .network), ("网络诊断", "speed dns ping route 网络测速", .networkDiagnostics), ("录屏工具", "screen recording", .screenRecorder), ("应用日志", "logs", .logs),
         ("系统健康检查", "cache clean", .cacheCleaner), ("应用卸载", "uninstall", .uninstaller),
         ("启动项检查", "startup", .launchItems), ("设置", "settings preferences", .preferences)

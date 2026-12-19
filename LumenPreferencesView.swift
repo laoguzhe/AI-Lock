@@ -27,12 +27,12 @@ struct LumenPreferencesView: View {
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var loginMessage: String?
 
-    private static let sections = ["通用", "快捷键", "首页图标", "预警阈值", "系统扩展", "程序坞锁定", "菜单栏收纳", "关于"]
+    private static let sections = ["通用", "快捷键", "首页图标", "预警阈值", "AI 活动", "系统扩展", "程序坞锁定", "菜单栏收纳", "关于"]
 
     /// 侧栏分组。设置项很多，按用途归类比一长条列表好扫。
     private static let groups: [(String, [String])] = [
         ("常规", ["通用", "快捷键", "首页图标"]),
-        ("监控", ["预警阈值", "系统扩展"]),
+        ("监控", ["预警阈值", "AI 活动", "系统扩展"]),
         ("屏幕", ["程序坞锁定", "菜单栏收纳"]),
         ("系统", ["关于"])
     ]
@@ -143,6 +143,7 @@ struct LumenPreferencesView: View {
         case "快捷键": hotkeySection
         case "首页图标": homeIconsSection
         case "预警阈值": thresholdsSection
+        case "AI 活动": LumenAIAuditSettingsView()
         case "系统扩展": ExtensionSettingsView()
         case "程序坞锁定": dockLockSection
         case "菜单栏收纳": LumenMenuBarOrganizerView()
@@ -506,6 +507,103 @@ struct LumenPreferencesView: View {
 // ============================================================================
 // MARK: - 预警阈值（设置页与「监控预警」模块共用）
 // ============================================================================
+
+struct LumenAIAuditSettingsView: View {
+    @ObservedObject private var audit = AuditExtensionClient.shared
+    @ObservedObject private var hooks = AgentHookManager.shared
+    @ObservedObject private var extensions = SystemExtensionController.shared
+    @State private var confirmEnforce = false
+    @State private var exceptions = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Lumen.Metrics.s4) {
+            LumenPanel("AI 调用监视", code: "AGENT HOOKS") {
+                VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
+                    Text(L10n.text("选择要记录调用信息的 AI 工具。接入后需重启对应程序生效。"))
+                        .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textMuted)
+                    ForEach(AgentHookProvider.allCases) { provider in
+                        let status = hooks.statuses[provider] ?? "未接入"
+                        let monitoring = status.contains("仅监视已接入")
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(provider.rawValue).font(Lumen.Typo.dense())
+                                Text(L10n.text(status)).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
+                            }
+                            Spacer()
+                            Button(L10n.text(monitoring ? "移除" : "接入监视")) {
+                                if monitoring { hooks.uninstall(provider) }
+                                else { hooks.installMonitor(provider) }
+                            }.lumenButton(.secondary, compact: true)
+                        }
+                    }
+                }
+            }
+            LumenPanel("敏感目录保护", code: "PROTECTION") {
+                VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
+                    Picker(L10n.text("保护模式"), selection: Binding(get: { audit.protection.mode }, set: { mode in
+                        if mode == .enforce { confirmEnforce = true; return }
+                        var settings = audit.protection
+                        settings.mode = mode
+                        audit.updateProtection(settings)
+                    })) {
+                        ForEach(AuditProtectionMode.allCases, id: \.self) { Text(L10n.text($0.title)).tag($0) }
+                    }.pickerStyle(.segmented)
+                    if audit.protection.mode == .ask {
+                        Text(L10n.text("询问模式：AI 进程树访问所选位置时先挂起并在屏幕右上角弹窗询问；到系统截止时间（通常十几秒到一分钟）仍未回答则放行并记录。"))
+                            .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    ForEach(AuditProtectedCategory.allCases) { category in
+                        Toggle(L10n.text(category.title), isOn: Binding(get: {
+                            audit.protection.categories.contains(category)
+                        }, set: { enabled in
+                            var settings = audit.protection
+                            settings.categories.removeAll { $0 == category }
+                            if enabled { settings.categories.append(category) }
+                            audit.updateProtection(settings)
+                        })).toggleStyle(.checkbox)
+                        if let note = category.note {
+                            Text(L10n.text(note))
+                                .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.leading, 20)
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(L10n.text("例外程序（每行一个绝对路径）")).font(Lumen.Typo.caption())
+                        TextEditor(text: $exceptions)
+                            .font(Lumen.Typo.mono(10))
+                            .frame(height: 56)
+                        Button(L10n.text("保存例外")) {
+                            var settings = audit.protection
+                            settings.exceptions = exceptions.split(whereSeparator: \.isNewline)
+                                .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                            audit.updateProtection(settings)
+                        }.lumenButton(.secondary, compact: true)
+                    }
+                    Text(L10n.text(audit.protectionStatus)).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
+                    HStack {
+                        Button(L10n.text("查询审计扩展")) { extensions.queryAudit() }
+                            .lumenButton(.secondary, compact: true).disabled(extensions.busy)
+                        Button(L10n.text("安装 / 更新审计扩展")) { extensions.activateAudit() }
+                            .lumenButton(.secondary, compact: true).disabled(extensions.busy)
+                    }
+                }
+            }
+        }
+        .onAppear { exceptions = audit.protection.exceptions.joined(separator: "\n") }
+        .alert(L10n.text("开启拦截？"), isPresented: $confirmEnforce) {
+            Button(L10n.text("取消"), role: .cancel) {}
+            Button(L10n.text("开启拦截")) {
+                var settings = audit.protection
+                settings.mode = .enforce
+                audit.updateProtection(settings)
+            }
+        } message: {
+            Text(L10n.text("AI 进程树中的程序访问所选位置时会收到拒绝错误。建议先用演练模式确认影响。"))
+        }
+    }
+}
 
 struct LumenAlertsThresholdsView: View {
     @ObservedObject private var localizationState = LumenLanguageState.shared

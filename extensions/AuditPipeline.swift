@@ -45,6 +45,56 @@ final class AuditRepeatFilter {
     }
 }
 
+/// Files that a download tool wrote inside an AI tree, so that executing one can be reported as one chain:
+/// downloaded → (made executable) → executed. Compiling and running one's own code is what coding agents do all
+/// day and is deliberately not tracked; only files that arrived through a network copy tool are.
+final class AuditDownloadTracker {
+    static let tools: Set<String> = ["curl", "wget", "wget2", "aria2c", "scp", "sftp", "ftp", "tftp", "nc", "ncat", "socat"]
+    struct Entry: Equatable {
+        let root: String
+        let tool: String
+        let at: TimeInterval
+        var madeExecutable = false
+    }
+    private let lock = NSLock()
+    private let window: TimeInterval
+    private let capacity: Int
+    private var entries: [String: Entry] = [:]
+    init(window: TimeInterval = 600, capacity: Int = 1024) { self.window = window; self.capacity = capacity }
+
+    static func isTool(_ executable: String) -> Bool { tools.contains(URL(fileURLWithPath: executable).lastPathComponent.lowercased()) }
+
+    /// `curl url > file` opens the file in the shell before exec, but the writes come from curl itself.
+    func recordWrite(path: String, root: String, tool: String, now: TimeInterval) {
+        lock.lock(); defer { lock.unlock() }
+        if entries[path] == nil, entries.count >= capacity { entries = entries.filter { now - $0.value.at < window } }
+        if entries[path] == nil, entries.count >= capacity { entries.removeAll() }
+        let previous = entries[path]
+        entries[path] = Entry(root: root, tool: URL(fileURLWithPath: tool).lastPathComponent, at: now, madeExecutable: previous?.root == root && previous?.madeExecutable == true)
+    }
+    /// A tracked file moved or copied by the same AI tree keeps its origin at the new path.
+    func recordMove(from source: String, to destination: String, root: String, now: TimeInterval) {
+        lock.lock(); defer { lock.unlock() }
+        guard let entry = entries[source], entry.root == root, now - entry.at < window else { return }
+        entries[destination] = entry
+    }
+    /// Returns the entry when the file is a tracked download of this AI tree.
+    @discardableResult
+    func recordModeChange(path: String, root: String, executable: Bool, now: TimeInterval) -> Entry? {
+        lock.lock(); defer { lock.unlock() }
+        guard var entry = entries[path], entry.root == root, now - entry.at < window else { return nil }
+        if executable { entry.madeExecutable = true; entries[path] = entry }
+        return entry
+    }
+    func match(paths: [String], root: String, now: TimeInterval) -> (path: String, entry: Entry)? {
+        lock.lock(); defer { lock.unlock() }
+        for path in paths {
+            if let entry = entries[path], entry.root == root, now - entry.at < window { return (path, entry) }
+        }
+        return nil
+    }
+}
+
 /// Only one drain task is scheduled; slow output never creates an unbounded task queue.
 final class BoundedAuditWriter {
     private let lock = NSLock()

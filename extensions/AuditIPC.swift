@@ -13,6 +13,9 @@ import Security
     func processSnapshot(reply: @escaping (Data?, String?) -> Void)
     /// JSON `AuditConnectionSnapshot`: every TCP/UDP socket of every process, read as root. Same gate as processSnapshot.
     func connectionSnapshot(reply: @escaping (Data?, String?) -> Void)
+    /// Answers an "ask" prompt announced by an `auth-prompt` event. `remember` applies the answer to later requests
+    /// from the same AI process for the same rule until that process exits or the policy changes.
+    func answerPrompt(_ id: String, allow: Bool, remember: Bool, reply: @escaping (Bool, String) -> Void)
 }
 
 enum AuditIPCIdentity {

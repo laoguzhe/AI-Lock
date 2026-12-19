@@ -326,6 +326,109 @@ final class CoreTests: XCTestCase {
         XCTAssertThrowsError(try AuditProtectionPolicy(mode: .enforce, directories: [], files: [], exceptions: [], sockets: [AuditSocketRule(prefix: "/private/var/run/x", name: "a/b")]).validated())
     }
 
+    func testAskModeRulesAndSelfProtection() throws {
+        var settings = AuditProtectionSettings()
+        XCTAssertFalse(settings.categories.contains(.selfProtection), "Self-protection is opt-in: deploying AI Lock from an AI tool is what it refuses")
+        settings.mode = .ask
+        let policy = try settings.policy(home: "/Users/test").validated()
+        XCTAssertEqual(policy.decision(.read(["/Users/test/.ssh/id_rsa"]), executable: "/bin/cat", attributedToAI: true), .ask)
+        XCTAssertEqual(policy.decision(.read(["/Users/test/.ssh/id_rsa"]), executable: "/bin/cat", attributedToAI: false), .allow)
+        XCTAssertEqual(policy.decision(.read(["/Users/test/.ssh/id_rsa"]), executable: "/usr/bin/ssh", attributedToAI: true), .allow, "Exceptions apply in ask mode too")
+        XCTAssertEqual(policy.rule(for: .read(["/Users/test/.ssh/id_rsa"])), "/Users/test/.ssh", "Every file in a folder shares its rule, so one answer covers a recursive copy")
+        XCTAssertEqual(policy.rule(for: .files(["/tmp/x", "/System/Volumes/Data/Users/test/.netrc"])), "/Users/test/.netrc")
+        XCTAssertEqual(policy.rule(for: .socket("/private/var/run/com.apple.launchd.abc/Listeners")), "/private/var/run/com.apple.launchd.*/Listeners")
+        XCTAssertEqual(policy.rule(for: .socket("/Users/test/.gnupg/S.gpg-agent.ssh")), "/Users/test/.gnupg/S.gpg-agent*")
+        XCTAssertNil(policy.rule(for: .read(["/Users/test/notes.txt"])))
+        XCTAssertNil(policy.rule(for: .process("/Applications/AILock.app/Contents/MacOS/AILock")))
+        settings.categories.append(.selfProtection)
+        let guarded = try settings.policy(home: "/Users/test", appBundle: "/Applications/AILock.app").validated()
+        let host = "/Applications/AILock.app/Contents/MacOS/AILock"
+        XCTAssertEqual(guarded.decision(.process(host), executable: "/usr/bin/pkill", attributedToAI: true), .ask)
+        XCTAssertEqual(guarded.decision(.process("/System/Volumes/Data" + host), executable: "/bin/kill", attributedToAI: true), .ask)
+        XCTAssertEqual(guarded.decision(.process(host), executable: "/usr/bin/pkill", attributedToAI: false), .allow, "The user can still quit AI Lock")
+        XCTAssertEqual(guarded.decision(.process("/Applications/Safari.app/Contents/MacOS/Safari"), executable: "/usr/bin/pkill", attributedToAI: true), .allow)
+        XCTAssertEqual(guarded.decision(.read(["/Applications/AILock.app/Contents/Info.plist"]), executable: "/bin/cat", attributedToAI: true), .allow, "The bundle stays readable")
+        XCTAssertEqual(guarded.decision(.files([host]), executable: "/usr/bin/ditto", attributedToAI: true), .ask)
+        XCTAssertEqual(guarded.decision(.files(["/Users/test/Library/Application Support/AILock/file-audit-history.json"]), executable: "/bin/rm", attributedToAI: true), .ask)
+        let hookDatabase = "/Users/test/Library/Application Support/AILock/agent-hook-history.sqlite3"
+        XCTAssertEqual(guarded.decision(.files([hookDatabase]), executable: host, attributedToAI: true), .allow, "The agent-hook helper writes its database from inside the AI tree")
+        XCTAssertEqual(guarded.decision(.files([hookDatabase + "-wal"]), executable: host, attributedToAI: true), .allow)
+        XCTAssertEqual(guarded.decision(.files(["/Users/test/Library/Application Support/AILock/security-timeline.json", hookDatabase]), executable: "/bin/mv", attributedToAI: true), .ask,
+                       "Renaming a protected file onto the exempt name is still a write to the protected file")
+        XCTAssertEqual(guarded.decision(.read(["/Users/test/Library/Preferences/com.laogu.ailock.plist"]), executable: "/usr/bin/plutil", attributedToAI: true), .ask)
+        XCTAssertEqual(guarded.decision(.preferences("com.laogu.ailock"), executable: "/usr/bin/defaults", attributedToAI: true), .ask)
+        XCTAssertEqual(guarded.decision(.preferences("ailock"), executable: "/usr/bin/defaults", attributedToAI: true), .ask, "-app names match case-insensitively")
+        XCTAssertEqual(guarded.decision(.preferences("com.apple.dock"), executable: "/usr/bin/defaults", attributedToAI: true), .allow)
+        var enforce = guarded; enforce.mode = .enforce
+        XCTAssertEqual(enforce.decision(.process(host), executable: "/usr/bin/pkill", attributedToAI: true), .deny)
+        XCTAssertEqual(try JSONDecoder().decode(AuditProtectionPolicy.self, from: JSONEncoder().encode(guarded)), guarded)
+        XCTAssertEqual(try JSONDecoder().decode(AuditProtectionMode.self, from: Data(#""ask""#.utf8)), .ask)
+        XCTAssertNoThrow(try AuditProtectionPolicy(mode: .ask, directories: [], files: [], exceptions: [], processes: [host]).validated(), "Self-protection alone is a valid policy")
+        XCTAssertThrowsError(try AuditProtectionPolicy(mode: .enforce, directories: [], files: [], exceptions: [], processes: ["AILock"]).validated())
+        XCTAssertThrowsError(try AuditProtectionPolicy(mode: .enforce, directories: [], files: [], exceptions: [], preferenceDomains: ["com.x/../y"]).validated())
+    }
+
+    func testPreferenceCommandParsing() {
+        XCTAssertEqual(AuditPreferenceCommand.mutatedDomain(["defaults", "write", "com.laogu.ailock", "audit.protection.v1", "-data", "00"]), "com.laogu.ailock")
+        XCTAssertEqual(AuditPreferenceCommand.mutatedDomain(["defaults", "-currentHost", "delete", "com.laogu.ailock"]), "com.laogu.ailock")
+        XCTAssertEqual(AuditPreferenceCommand.mutatedDomain(["defaults", "-host", "mac", "write", "com.laogu.ailock", "k", "v"]), "com.laogu.ailock")
+        XCTAssertEqual(AuditPreferenceCommand.mutatedDomain(["defaults", "write", "-app", "/Applications/AILock.app", "k", "v"]), "AILock")
+        XCTAssertEqual(AuditPreferenceCommand.mutatedDomain(["defaults", "import", "/Users/test/Library/Preferences/com.laogu.ailock.plist", "/tmp/x.plist"]), "com.laogu.ailock")
+        XCTAssertEqual(AuditPreferenceCommand.mutatedDomain(["defaults", "write", "-g", "AppleLanguages", "x"]), "NSGlobalDomain")
+        XCTAssertNil(AuditPreferenceCommand.mutatedDomain(["defaults", "read", "com.laogu.ailock"]), "Reads are not changes")
+        XCTAssertNil(AuditPreferenceCommand.mutatedDomain(["defaults", "write"]))
+    }
+
+    func testDownloadChainAndPersistenceReasons() {
+        let tracker = AuditDownloadTracker(window: 600)
+        XCTAssertTrue(AuditDownloadTracker.isTool("/usr/bin/curl"))
+        XCTAssertFalse(AuditDownloadTracker.isTool("/usr/bin/swiftc"), "Building and running one's own code is not a download")
+        tracker.recordWrite(path: "/private/tmp/x.sh", root: "1@1", tool: "/usr/bin/curl", now: 100)
+        XCTAssertNil(tracker.match(paths: ["/private/tmp/x.sh"], root: "2@2", now: 110), "Another AI tree's download is not this chain")
+        XCTAssertEqual(tracker.recordModeChange(path: "/private/tmp/x.sh", root: "1@1", executable: true, now: 120)?.tool, "curl")
+        tracker.recordMove(from: "/private/tmp/x.sh", to: "/Users/test/bin/x", root: "1@1", now: 130)
+        let hit = tracker.match(paths: ["/bin/sh", "/Users/test/bin/x"], root: "1@1", now: 140)
+        XCTAssertEqual(hit?.path, "/Users/test/bin/x")
+        XCTAssertEqual(hit?.entry.madeExecutable, true)
+        XCTAssertNil(tracker.match(paths: ["/private/tmp/x.sh"], root: "1@1", now: 800), "Old downloads expire")
+        XCTAssertEqual(AuditPathRules.persistenceReason(path: "/Users/test/.zshrc"), "Shell 启动脚本")
+        XCTAssertEqual(AuditPathRules.persistenceReason(path: "/System/Volumes/Data/Users/test/.gitconfig"), "Git 全局配置")
+        XCTAssertNotNil(AuditPathRules.persistenceReason(path: "/Users/test/project/.git/hooks/pre-commit"))
+        XCTAssertNil(AuditPathRules.persistenceReason(path: "/Users/test/project/.git/hooks/pre-commit.sample"), "git init writes sample hooks that never run")
+        XCTAssertNil(AuditPathRules.persistenceReason(path: "/Users/test/project/.zshrc"), "Only the home folder's startup files run")
+        func record(_ kind: String, _ path: String, ai: Bool) -> FileAuditRecord {
+            var payload: [String: Any] = ["kind": kind, "path": path, "executable": "/bin/zsh", "receivedAt": 1.0, "pid": 5, "attribution": ai ? "descendant" : "none"]
+            if ai { payload["aiRootKey"] = "1@1" }
+            return FileAuditRecord(payload)!
+        }
+        XCTAssertEqual(record("write", "/Users/test/.zshrc", ai: true).sensitiveReason, "Shell 启动脚本")
+        XCTAssertNil(record("open", "/Users/test/.zshrc", ai: true).sensitiveReason, "Every shell reads .zshrc; only changes count")
+        XCTAssertNil(record("write", "/Users/test/.zshrc", ai: false).sensitiveReason)
+        XCTAssertEqual(record("copyfile", "/Volumes/USB/notes.txt", ai: true).sensitiveReason, "写入外部卷 / 网络共享")
+        XCTAssertEqual(record("exec-downloaded", "/tmp/x", ai: true).sensitiveReason, "执行刚下载的文件")
+        XCTAssertTrue(record("listing", "/Users/test/.ssh", ai: true).isBehavior)
+        XCTAssertTrue(record("authorization", "system.privilege.admin", ai: false).isSecurity)
+    }
+
+    func testAskPromptAndOutcomeRecords() {
+        let payload: [String: Any] = ["kind": "auth-prompt", "promptID": "p1", "respondBy": 1_000.0, "rule": "/Users/test/.ssh", "authEvent": "open",
+                                      "path": "/Users/test/.ssh/id_rsa", "executable": "/bin/cat", "receivedAt": 900.0, "pid": 7, "attribution": "descendant",
+                                      "aiRootKey": "1@1", "aiRootExecutable": "/Applications/Claude.app/Contents/MacOS/Claude", "lineage": ["Claude", "zsh", "cat"]]
+        let prompt = AuditPrompt(payload)
+        XCTAssertEqual(prompt?.application, "Claude")
+        XCTAssertEqual(prompt?.action, "打开")
+        XCTAssertEqual(prompt?.rule, "/Users/test/.ssh")
+        XCTAssertEqual(prompt?.lineage, ["Claude", "zsh", "cat"])
+        XCTAssertNil(AuditPrompt(payload.merging(["kind": "auth"]) { $1 }), "Only announcements are prompts")
+        for (decision, operation) in [("user-allowed", "询问：已允许"), ("user-denied", "询问：已拒绝"), ("timeout-allowed", "询问超时：已放行"), ("denied", "已拦截访问"), ("would-deny", "演练：本应拦截")] {
+            XCTAssertEqual(FileAuditRecord(payload.merging(["kind": "auth", "decision": decision]) { $1 })?.operation, operation)
+        }
+        let tamper = FileAuditRecord(payload.merging(["kind": "auth", "decision": "denied", "authEvent": "signal", "path": "/Applications/AILock.app/Contents/MacOS/AILock"]) { $1 })!
+        XCTAssertTrue(tamper.isBehavior)
+        XCTAssertEqual(tamper.sensitiveReason, "试图关闭或篡改 AI Lock")
+        XCTAssertEqual(tamper.actionTitle, "向 AI Lock 发送信号")
+    }
+
     func testCredentialSocketHeuristicAndBaselineSigningID() {
         XCTAssertTrue(AuditSocketRule.isCredentialSocket("/private/var/run/com.apple.launchd.dEIUEUn9dz/Listeners"))
         XCTAssertTrue(AuditSocketRule.isCredentialSocket("/Users/u/.gnupg/S.gpg-agent.ssh"))

@@ -5,7 +5,7 @@ extension Notification.Name {
 }
 
 final class ResourceAlerts {
-    enum Threshold { case cpu, memory, diskFreePercent }
+    enum Threshold { case cpu, memory, diskFreePercent, network }
     enum Metric: String, CaseIterable { case cpu, memory, disk, network, swap, battery, thermal, camera, microphone }
     private let defaults: UserDefaults
     private(set) var activeMetrics: Set<Metric> = []
@@ -17,6 +17,8 @@ final class ResourceAlerts {
         case .cpu: return value("alert.cpu", fallback: 90)
         case .memory: return value("alert.memory", fallback: 80)
         case .diskFreePercent: return diskFreePercentThreshold
+        /// Megabytes per second in either direction.
+        case .network: return value("alert.networkMB", fallback: 50)
         }
     }
 
@@ -29,7 +31,7 @@ final class ResourceAlerts {
         let freeDisk = snapshot.diskTotal > snapshot.diskUsed ? snapshot.diskTotal - snapshot.diskUsed : 0
         let freeDiskPercent = snapshot.diskTotal > 0 ? Double(freeDisk) / Double(snapshot.diskTotal) * 100 : 100
         if snapshot.diskTotal > 0 && freeDiskPercent <= diskFreePercentThreshold { active.insert(.disk) }
-        if Double(max(snapshot.networkDownload, snapshot.networkUpload)) >= value("alert.networkMB", fallback: 50) * 1_000_000 { active.insert(.network) }
+        if Double(max(snapshot.networkDownload, snapshot.networkUpload)) >= threshold(for: .network) * 1_000_000 { active.insert(.network) }
         if snapshot.isOnBattery, let percent = snapshot.batteryPercent,
            Double(percent) <= value("alert.batteryPercent", fallback: 20) { active.insert(.battery) }
         if snapshot.thermalLevel >= Int(value("alert.thermalLevel", fallback: 2)) { active.insert(.thermal) }

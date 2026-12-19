@@ -240,6 +240,8 @@ final class AuditExtensionClient: ObservableObject {
     @Published private(set) var historyStatus = "本地历史加载中"
     @Published private(set) var protection: AuditProtectionSettings
     @Published private(set) var protectionStatus = "敏感目录保护未启用"
+    /// "Ask" mode requests waiting for an answer, oldest first; the extension answers on its own at `respondBy`.
+    @Published private(set) var prompts: [AuditPrompt] = []
     private static let protectionKey = "audit.protection.v1"
     private let historyQueue = DispatchQueue(label: "com.laogu.ailock.audit-history")
     private let historyURL: URL
@@ -321,15 +323,16 @@ final class AuditExtensionClient: ObservableObject {
     // MARK: Protection policy
 
     private static var home: String { FilesystemPath.canonical(URL(fileURLWithPath: NSHomeDirectory())).path }
+    private static var appBundle: String { FilesystemPath.canonical(Bundle.main.bundleURL).path }
     func updateProtection(_ settings: AuditProtectionSettings) {
-        do { _ = try settings.policy(home: Self.home).validated() } catch { protectionStatus = error.localizedDescription; return }
+        do { _ = try settings.policy(home: Self.home, appBundle: Self.appBundle).validated() } catch { protectionStatus = error.localizedDescription; return }
         protection = settings
         if let data = try? JSONEncoder().encode(settings) { defaults.set(data, forKey: Self.protectionKey) }
         if active { sendProtection() }
         else { protectionStatus = settings.mode == .off ? "敏感目录保护未启用" : "保护策略已保存；开始文件审计后生效" }
     }
     private func sendProtection() {
-        guard let connection, let data = try? JSONEncoder().encode(protection.policy(home: Self.home)) else { return }
+        guard let connection, let data = try? JSONEncoder().encode(protection.policy(home: Self.home, appBundle: Self.appBundle)) else { return }
         let current = generation
         let report: (String) -> Void = { [weak self] message in DispatchQueue.main.async {
             guard let self, self.generation == current else { return }; self.protectionStatus = message
@@ -337,6 +340,13 @@ final class AuditExtensionClient: ObservableObject {
         guard let proxy = connection.remoteObjectProxyWithErrorHandler({ report("保护策略未能下发：" + $0.localizedDescription) }) as? AILockAuditIPC else { return }
         protectionStatus = "正在下发保护策略…"
         proxy.configureProtection(data) { _, message in report(message) }
+    }
+
+    /// The prompt leaves the queue at once; a late answer is refused by the extension, which has already allowed it.
+    func answer(_ prompt: AuditPrompt, allow: Bool, remember: Bool) {
+        prompts.removeAll { $0.id == prompt.id }
+        guard let connection, let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in }) as? AILockAuditIPC else { return }
+        proxy.answerPrompt(prompt.id, allow: allow, remember: remember) { _, _ in }
     }
 
     // MARK: Connection
@@ -414,6 +424,8 @@ final class AuditExtensionClient: ObservableObject {
     private func disconnect() {
         generation = UUID(); timer?.invalidate(); timer = nil; active = false; busy = false; fetching = false
         connection?.invalidationHandler = nil; connection?.interruptionHandler = nil; connection?.invalidate(); connection = nil
+        // The extension answers pending prompts itself once this session is gone.
+        if !prompts.isEmpty { prompts = [] }
         protectionStatus = protection.mode == .off ? "敏感目录保护未启用" : "文件审计未连接；保护未生效"
     }
     private func fetch() {
@@ -440,6 +452,8 @@ final class AuditExtensionClient: ObservableObject {
         if payload["reset"] as? Bool == true { lines.insert("扩展交付窗口已重置", at: 0); gaps.append("扩展交付窗口已重置"); changed = true }
         if let gap = payload["deliveryGap"] as? String, gap != "0" { lines.insert("交付窗口遗漏 \(gap) 条；不是完整审计日志", at: 0); gaps.append("交付遗漏 \(gap) 条"); changed = true }
         if let value = payload["filtered"] as? String, let count = UInt64(value) { pendingFiltered &+= count }
+        let expired = prompts.filter { $0.respondBy < Date().addingTimeInterval(-5) }.map(\.id)
+        if !expired.isEmpty { prompts.removeAll { expired.contains($0.id) } }
         // An empty page must not publish anything: every published change re-renders the activity page.
         guard !events.isEmpty || changed else { return }
         var knownFiles = Set(self.events.map(\.id)), knownNetwork = Set(network.map(\.id))
@@ -454,6 +468,10 @@ final class AuditExtensionClient: ObservableObject {
             case "network":
                 if let record = NetworkAuditRecord(event), accepted(record.date), knownNetwork.insert(record.id).inserted { newNetwork.append(record) }
                 newLines.append("network · PID \(event["pid"] ?? "?") · \(event["protocol"] ?? "") \(event["remote"] ?? "")")
+            case "auth-prompt":
+                if let prompt = AuditPrompt(event), prompt.respondBy > Date(), !prompts.contains(where: { $0.id == prompt.id }) { prompts.append(prompt) }
+            case "auth-prompt-closed":
+                if let id = event["promptID"] as? String, prompts.contains(where: { $0.id == id }) { prompts.removeAll { $0.id == id } }
             default:
                 if let record = FileAuditRecord(event), accepted(record.date), knownFiles.insert(record.id).inserted { newFiles.append(record) }
                 newLines.append("\(kind) · PID \(event["pid"] ?? "?") · \(event["path"] ?? "")" + (event["destinationPath"].map { " → \($0)" } ?? ""))

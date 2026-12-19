@@ -18,6 +18,10 @@ final class TestService: NSObject, AILockAuditIPC {
         guard telemetry else { reply(nil, "telemetry off"); return }
         reply(Data(#"{"generatedAt":2.5,"connections":[{"pid":42,"start":7,"executable":"/bin/zsh","protocolName":"TCP","local":"*:8080","remote":"*","state":"LISTEN","descriptor":5}]}"#.utf8), nil)
     }
+    var answers: [String] = []
+    func answerPrompt(_ id: String, allow: Bool, remember: Bool, reply: @escaping (Bool, String) -> Void) {
+        answers.append("\(id)|\(allow)|\(remember)"); reply(id == "known", allow ? "allowed" : "denied")
+    }
 }
 final class TestListener: NSObject, NSXPCListenerDelegate {
     let service = TestService()
@@ -77,6 +81,10 @@ proxy.connectionSnapshot { data, error in DispatchQueue.main.async {
     connectionsDelivered = error == nil && first?["state"] as? String == "LISTEN" && first?["descriptor"] as? Int == 5
 } }
 check("connection snapshot data crosses NSXPC transport") { connectionsDelivered }
+var answered = false, lateRefused = false
+proxy.answerPrompt("known", allow: false, remember: true) { ok, value in DispatchQueue.main.async { answered = ok && value == "denied" } }
+proxy.answerPrompt("expired", allow: true, remember: false) { ok, _ in DispatchQueue.main.async { lateRefused = !ok } }
+check("prompt answers cross NSXPC transport and a late answer is refused") { answered && lateRefused && delegate.service.answers.contains("known|false|true") }
 
 final class HealthFixture: NSObject, AILockFilterHealthIPC {
     var revision = ""

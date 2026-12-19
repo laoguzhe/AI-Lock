@@ -21,6 +21,141 @@ final class AuditIPCSession: NSObject, AILockAuditIPC {
     func configureTelemetry(_ enabled: Bool, reply: @escaping (Bool, String) -> Void) { service?.configureTelemetry(self, enabled: enabled, reply: reply) }
     func processSnapshot(reply: @escaping (Data?, String?) -> Void) { service?.processSnapshot(self, reply: reply) }
     func connectionSnapshot(reply: @escaping (Data?, String?) -> Void) { service?.connectionSnapshot(self, reply: reply) }
+    func answerPrompt(_ id: String, allow: Bool, remember: Bool, reply: @escaping (Bool, String) -> Void) {
+        guard let service else { reply(false, "审计服务不可用"); return }
+        service.prompts.answer(id, allow: allow, remember: remember, reply: reply)
+    }
+}
+
+/// AUTH requests waiting for the user in "ask" mode. Every message is retained and answered from here no later than
+/// shortly before its kernel deadline: one AUTH event left unanswered past its deadline kills the whole extension.
+/// Requests from one AI process under one rule (a recursive copy of ~/.ssh opens many files) share one prompt.
+final class AuditPromptBroker {
+    private final class Prompt {
+        let id = UUID().uuidString
+        let key: String
+        let client: OpaquePointer
+        let payload: [String: Any]
+        let paths: [String]
+        var messages: [UnsafePointer<es_message_t>] = []
+        var respondAt: DispatchTime
+        let timer: DispatchSourceTimer
+        init(key: String, client: OpaquePointer, payload: [String: Any], paths: [String], respondAt: DispatchTime, queue: DispatchQueue) {
+            self.key = key; self.client = client; self.payload = payload; self.paths = paths; self.respondAt = respondAt
+            timer = DispatchSource.makeTimerSource(queue: queue)
+        }
+    }
+    /// Answer this long before the deadline; deadlines vary per message and some are short.
+    private static let margin: UInt64 = 2_000_000_000
+    private static let shortest: UInt64 = 3_000_000_000
+    /// The requesting process is blocked meanwhile; nobody should wait longer than this for an absent user.
+    private static let longest: UInt64 = 45_000_000_000
+    private let queue = DispatchQueue(label: "com.laogu.ailock.audit-prompts")
+    private let lock = NSLock()
+    // Guarded by `lock`: read on the ES handler thread for every protected request.
+    private var grants: [String: Bool] = [:]
+    /// The AUTH client whose requests may still be held. Checked and enqueued under `lock`, so a request either
+    /// reaches `queue` before `flush` drains it or is answered at once, never held for a client about to be deleted.
+    private var activeClient: OpaquePointer?
+    // Touched only on `queue`.
+    private var prompts: [String: Prompt] = [:]
+    private var byKey: [String: String] = [:]
+    /// Set once by the service before its listener starts, so before any prompt exists.
+    var publish: ([String: Any], [String]) -> Void = { _, _ in }
+
+    /// Call before subscribing a new AUTH client.
+    func activate(_ client: OpaquePointer) { lock.lock(); activeClient = client; lock.unlock() }
+
+    func remembered(_ key: String) -> Bool? { lock.lock(); defer { lock.unlock() }; return grants[key] }
+
+    /// Called on the ES handler thread and returns at once; the message is answered later from `queue`.
+    func ask(client: OpaquePointer, message: UnsafePointer<es_message_t>, key: String, payload: [String: Any], paths: [String]) {
+        lock.lock()
+        let current = client == activeClient
+        guard current, let respondAt = Self.respondAt(deadline: message.pointee.deadline) else {
+            lock.unlock()
+            respondProtection(client, message, allow: true)
+            publish(Self.outcome(payload, decision: "timeout-allowed", detail: current ? "系统截止时间过短，未弹出询问" : "保护策略已变更"), paths)
+            return
+        }
+        es_retain_message(message)
+        defer { lock.unlock() }
+        queue.async { [self] in
+            if let id = byKey[key], let prompt = prompts[id] {
+                prompt.messages.append(message)
+                if respondAt < prompt.respondAt { prompt.respondAt = respondAt; prompt.timer.schedule(deadline: respondAt) }
+                return
+            }
+            let prompt = Prompt(key: key, client: client, payload: payload, paths: paths, respondAt: respondAt, queue: queue)
+            prompt.messages = [message]
+            prompt.timer.setEventHandler { [weak self, weak prompt] in
+                guard let self, let prompt else { return }
+                self.finish(prompt, allow: true, decision: "timeout-allowed", detail: nil)
+            }
+            prompt.timer.schedule(deadline: respondAt)
+            prompt.timer.resume()
+            prompts[prompt.id] = prompt
+            byKey[key] = prompt.id
+            var announcement = payload
+            announcement["kind"] = "auth-prompt"
+            announcement["promptID"] = prompt.id
+            let remaining = Double(respondAt.uptimeNanoseconds &- min(respondAt.uptimeNanoseconds, DispatchTime.now().uptimeNanoseconds)) / 1_000_000_000
+            announcement["respondBy"] = Date().timeIntervalSince1970 + remaining
+            publish(announcement, paths)
+        }
+    }
+
+    func answer(_ id: String, allow: Bool, remember: Bool, reply: @escaping (Bool, String) -> Void) {
+        queue.async { [self] in
+            guard let prompt = prompts[id] else { reply(false, "请求已结束：已超时放行或策略已变更"); return }
+            if remember {
+                lock.lock()
+                if grants.count >= 512 { grants.removeAll() }
+                grants[prompt.key] = allow
+                lock.unlock()
+            }
+            finish(prompt, allow: allow, decision: allow ? "user-allowed" : "user-denied", detail: remember ? "本会话记住此选择" : nil)
+            reply(true, allow ? "已允许" : "已拒绝")
+        }
+    }
+
+    /// Answers everything still waiting before the AUTH client goes away; responses need a live client.
+    /// Remembered answers belong to the old policy's rules and are dropped with it.
+    func flush(reason: String) {
+        lock.lock(); activeClient = nil; grants = [:]; lock.unlock()
+        queue.sync { for prompt in Array(prompts.values) { finish(prompt, allow: true, decision: "timeout-allowed", detail: reason) } }
+    }
+
+    private func finish(_ prompt: Prompt, allow: Bool, decision: String, detail: String?) {
+        guard prompts.removeValue(forKey: prompt.id) != nil else { return }
+        if byKey[prompt.key] == prompt.id { byKey.removeValue(forKey: prompt.key) }
+        prompt.timer.cancel()
+        for message in prompt.messages {
+            respondProtection(prompt.client, message, allow: allow)
+            es_release_message(message)
+        }
+        let parts = [detail, prompt.messages.count > 1 ? "合并 \(prompt.messages.count) 次请求" : nil].compactMap { $0 }
+        publish(Self.outcome(prompt.payload, decision: decision, detail: parts.isEmpty ? nil : parts.joined(separator: " · ")), prompt.paths)
+        publish(["schemaVersion": 2, "kind": "auth-prompt-closed", "promptID": prompt.id, "receivedAt": Date().timeIntervalSince1970], prompt.paths)
+    }
+
+    private static func outcome(_ payload: [String: Any], decision: String, detail: String?) -> [String: Any] {
+        var record = payload
+        record["eventID"] = UUID().uuidString
+        record["decision"] = decision
+        if let detail { record["detail"] = detail }
+        return record
+    }
+
+    /// ES deadlines are mach absolute times; DispatchTime counts the same clock in nanoseconds.
+    private static func respondAt(deadline: UInt64) -> DispatchTime? {
+        var timebase = mach_timebase_info_data_t()
+        mach_timebase_info(&timebase)
+        let deadlineNanoseconds = deadline.multipliedReportingOverflow(by: UInt64(timebase.numer)).partialValue / UInt64(max(timebase.denom, 1))
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard deadlineNanoseconds > now + margin + shortest else { return nil }
+        return DispatchTime(uptimeNanoseconds: now + min(deadlineNanoseconds - now - margin, longest))
+    }
 }
 
 /// Signed host connections own independent roots and bounded in-memory windows. One NOTIFY client feeds the
@@ -36,10 +171,15 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
     private let tree = AuditProcessTree()
     private let repeats = AuditRepeatFilter()
     private let behaviorRepeats = AuditRepeatFilter(window: 60, capacity: 4096)
+    private let rememberedRepeats = AuditRepeatFilter(window: 60, capacity: 1024)
+    private let downloads = AuditDownloadTracker()
+    let prompts = AuditPromptBroker()
     private var sessions: [UUID: AuditIPCSession] = [:]
     private var stamp: UInt64 = 0
     // Touched only on `queue`.
     private var client: OpaquePointer?
+    /// Receives READDIR of credential folders only, while file events are subscribed.
+    private var listingClient: OpaquePointer?
     private var fileEventsSubscribed = false
     /// Raw ES event types the kernel refused when the client was created; reported in configure replies.
     private var refusedEventTypes: [UInt32] = []
@@ -55,7 +195,10 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
     private var lastSnapshot: (at: Int64, data: Data)?
     private var lastConnections: (at: Int64, data: Data)?
 
-    init(team: String, serviceName: String) { self.team = team; listener = NSXPCListener(machServiceName: serviceName); super.init(); listener.delegate = self }
+    init(team: String, serviceName: String) {
+        self.team = team; listener = NSXPCListener(machServiceName: serviceName); super.init(); listener.delegate = self
+        prompts.publish = { [weak self] payload, paths in self?.broadcast(payload, paths: paths) }
+    }
     func start() { listener.resume() }
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
         lock.lock()
@@ -188,6 +331,7 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
             case .off: reply(true, "敏感目录保护已关闭")
             case _ where client == nil: reply(true, "保护策略已保存；开始文件审计后生效")
             case .observe: reply(true, "演练已开启：只记录本应拦截的访问")
+            case .ask: reply(true, "询问已开启：AI 进程树访问受保护位置时先询问，超时放行并记录")
             case .enforce: reply(true, "拦截已开启：AI 进程树访问受保护位置将被拒绝")
             }
         }
@@ -260,12 +404,38 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
         let result = wantsFiles ? es_subscribe(client, &types, UInt32(types.count)) : es_unsubscribe(client, &types, UInt32(types.count))
         if result == ES_RETURN_SUCCESS { fileEventsSubscribed = wantsFiles; log.notice("file events \(wantsFiles ? "subscribed" : "unsubscribed", privacy: .public)") }
         else { log.error("file event subscription change failed (wanted \(wantsFiles))") }
+        if wantsFiles, listingClient == nil { listingClient = startListingClient() }
+        if !wantsFiles, let listingClient { es_delete_client(listingClient); self.listingClient = nil }
+    }
+
+    /// READDIR happens constantly (Spotlight, Finder, file watchers); a separate client with inverted target muting
+    /// is handed listings of credential folders only. Optional: a failure leaves the rest of the audit running.
+    private func startListingClient() -> OpaquePointer? {
+        var created: OpaquePointer?
+        let result = es_new_client(&created) { [weak self] _, message in self?.handleListing(message) }
+        guard result == ES_NEW_CLIENT_RESULT_SUCCESS, let created else { log.error("listing client not created: \(result.rawValue)"); return nil }
+        var types = [ES_EVENT_TYPE_NOTIFY_READDIR]
+        guard es_unmute_all_target_paths(created) == ES_RETURN_SUCCESS, es_invert_muting(created, ES_MUTE_INVERSION_TYPE_TARGET_PATH) == ES_RETURN_SUCCESS,
+              credentialListingPrefixes().allSatisfy({ es_mute_path(created, $0, ES_MUTE_PATH_TYPE_TARGET_PREFIX) == ES_RETURN_SUCCESS }),
+              es_subscribe(created, &types, UInt32(types.count)) == ES_RETURN_SUCCESS else {
+            es_delete_client(created); log.error("listing client setup failed"); return nil
+        }
+        if var token = AuditSystemProbe.selfAuditToken() { _ = es_mute_process(created, &token) }
+        return created
+    }
+
+    private func handleListing(_ message: UnsafePointer<es_message_t>) {
+        guard let listing = auditListing(message, tree: tree),
+              auditBehaviorKeeps(listing.behavior, facts: listing.facts, node: listing.node, repeats: behaviorRepeats) else { return }
+        broadcast(auditPayload(message, kind: listing.behavior.kind, path: listing.behavior.path, destination: nil, facts: listing.facts, node: listing.node),
+                  paths: [listing.behavior.path])
     }
 
     private func stopIfUnused() {
         lock.lock(); let active = sessions.values.contains { $0.root != nil || $0.telemetry }; lock.unlock()
         guard !active else { return }
-        if let protectionClient { es_delete_client(protectionClient); self.protectionClient = nil; activeProtection = nil }
+        if let protectionClient { prompts.flush(reason: "审计已停止"); es_delete_client(protectionClient); self.protectionClient = nil; activeProtection = nil }
+        if let listingClient { es_delete_client(listingClient); self.listingClient = nil }
         if let client { es_delete_client(client); self.client = nil }
         fileEventsSubscribed = false
         sampler?.cancel(); sampler = nil
@@ -278,7 +448,7 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
         let gap = msg.version >= 2 ? tracker.observe(type: msg.event_type.rawValue, sequence: msg.seq_num) : 0
         if gap > 0 { broadcast(["kind": "kernel-events-dropped", "eventType": msg.event_type.rawValue, "count": String(gap)]) }
         let lifecycle = applyLifecycle(message, to: tree)
-        if let behavior = auditBehavior(message, tree: tree) {
+        if let behavior = auditBehavior(message, tree: tree, downloads: downloads) {
             guard auditBehaviorKeeps(behavior.behavior, facts: behavior.facts, node: behavior.node, repeats: behaviorRepeats) else { return }
             var payload = auditPayload(message, kind: behavior.behavior.kind, path: behavior.behavior.path, destination: behavior.behavior.destination,
                                        facts: behavior.facts, node: behavior.node, detail: behavior.behavior.detail)
@@ -291,6 +461,7 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
         guard let file = auditFileFacts(message) else { return }
         let facts = processFacts(msg.process, version: msg.version)
         let node = tree.resolve(facts)
+        trackDownload(file, facts: facts, node: node, downloads: downloads)
         let targets = activeTargets()
         guard !targets.isEmpty else { return }
         var focus: Bool?
@@ -356,11 +527,15 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
     /// Applies the newest policy among active sessions. Without a NOTIFY client there is no process tree, so no AUTH client.
     private func refreshProtection() -> String? {
         lock.lock()
-        let desired = sessions.values.filter { $0.root != nil && $0.protection != nil }.max { $0.protectionStamp < $1.protectionStamp }?.protection
+        var desired = sessions.values.filter { $0.root != nil && $0.protection != nil }.max { $0.protectionStamp < $1.protectionStamp }?.protection
         lock.unlock()
+        // Protecting the host also protects this extension, whose path only the extension knows.
+        if var policy = desired, !policy.processes.isEmpty, let own = Bundle.main.executablePath, !policy.processes.contains(own) {
+            policy.processes.append(own); desired = policy
+        }
         let effective = client == nil ? nil : desired
         if effective == activeProtection, (protectionClient != nil) == (effective != nil) { return nil }
-        if let protectionClient { es_delete_client(protectionClient); self.protectionClient = nil }
+        if let protectionClient { prompts.flush(reason: "保护策略已变更"); es_delete_client(protectionClient); self.protectionClient = nil }
         activeProtection = nil
         guard let effective else { return nil }
         var created: OpaquePointer?
@@ -393,8 +568,18 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
                 return fail("ES 保护范围设置失败；未启用拦截")
             }
         }
+        // Signals, suspension and task ports name the target process by its executable.
+        for process in effective.processes {
+            for volume in volumes where es_mute_path(created, volume + process, ES_MUTE_PATH_TYPE_TARGET_LITERAL) != ES_RETURN_SUCCESS {
+                return fail("ES 保护范围设置失败；未启用拦截")
+            }
+        }
+        if !effective.preferenceDomains.isEmpty, es_mute_path(created, AuditPreferenceCommand.executable, ES_MUTE_PATH_TYPE_TARGET_LITERAL) != ES_RETURN_SUCCESS {
+            return fail("ES 保护范围设置失败；未启用拦截")
+        }
         if var token = AuditSystemProbe.selfAuditToken() { _ = es_mute_process(created, &token) }
-        var types = protectionEventTypes
+        prompts.activate(created)
+        var types = protectionEventTypes + (effective.processes.isEmpty ? [] : tamperEventTypes)
         guard es_subscribe(created, &types, UInt32(types.count)) == ES_RETURN_SUCCESS else { return fail("ES 保护订阅失败；未启用拦截") }
         protectionClient = created
         activeProtection = effective
@@ -403,15 +588,37 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
 
     private func authorize(_ client: OpaquePointer, _ message: UnsafePointer<es_message_t>, policy: AuditProtectionPolicy) {
         guard let target = protectionTarget(message) else { respondProtection(client, message, allow: true); return }
-        let facts = processFacts(message.pointee.process, version: message.pointee.version)
+        // AI Lock's agent-hook helper runs the same executable inside the AI tree; the agent must stay able to stop
+        // it on timeout. The instance being protected was started outside every AI tree.
+        if case .process = target.request, let process = authTargetProcess(message),
+           tree.resolve(processFacts(process, version: message.pointee.version)).root != nil {
+            respondProtection(client, message, allow: true); return
+        }
+        let facts = processFacts(authActor(message), version: message.pointee.version)
         let node = tree.resolve(facts)
         let decision = policy.decision(target.request, executable: facts.executable, attributedToAI: node.root != nil)
-        respondProtection(client, message, allow: decision != .deny)
+        if decision != .ask { respondProtection(client, message, allow: decision != .deny) }
         guard decision != .allow else { return }
         let paths = target.request.paths
         var payload = auditPayload(message, kind: "auth", path: paths.first ?? "", destination: paths.dropFirst().first, facts: facts, node: node)
         payload["authEvent"] = target.action
-        payload["decision"] = decision == .deny ? "denied" : "would-deny"
+        guard decision == .ask else {
+            payload["decision"] = decision == .deny ? "denied" : "would-deny"
+            broadcast(payload, paths: paths)
+            return
+        }
+        let rule = policy.rule(for: target.request) ?? paths.first ?? ""
+        let key = (node.root?.id ?? "") + "|" + rule
+        payload["rule"] = rule
+        guard let remembered = prompts.remembered(key) else {
+            prompts.ask(client: client, message: message, key: key, payload: payload, paths: paths)
+            return
+        }
+        respondProtection(client, message, allow: remembered)
+        // A remembered answer can cover thousands of opens; one record per rule and minute is the fact.
+        guard !rememberedRepeats.isRepeat(key, now: Date().timeIntervalSince1970) else { return }
+        payload["decision"] = remembered ? "user-allowed" : "user-denied"
+        payload["detail"] = "按本会话记住的选择"
         broadcast(payload, paths: paths)
     }
 }

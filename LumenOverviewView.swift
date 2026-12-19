@@ -37,7 +37,6 @@ struct LumenOverviewView: View {
             topBar
             AuditSummaryCard().padding(.horizontal, 15).padding(.top, 9)
             resourceMeters
-            networkBlock
             moduleGrid
             bottomBar
         }
@@ -164,28 +163,31 @@ struct LumenOverviewView: View {
     // ---------------------------------------------------------------- 资源
 
     private var resourceMeters: some View {
-        HStack(spacing: 12) {
-            metric("处理器", snapshot.cpuUsage, snapshot.cpuUsage * 100 >= alerts.threshold(for: .cpu))
-            metric("内存", memoryFraction, memoryAlert)
-            metric("磁盘", diskFraction, diskLow)
-            if let battery = snapshot.batteryPercent, battery <= 30 {
-                metric("电池", Double(battery) / 100, true)
-            }
+        HStack(spacing: 9) {
+            metric("处理器", symbol: "cpu", value: String(format: "%.0f%%", snapshot.cpuUsage * 100), warning: snapshot.cpuUsage * 100 >= alerts.threshold(for: .cpu))
+            metric("内存", symbol: "memorychip", value: String(format: "%.0f%%", memoryFraction * 100), warning: memoryAlert)
+            metric("磁盘", symbol: "internaldrive", value: String(format: "%.0f%%", diskFraction * 100), warning: diskLow)
+            networkMetric
         }
         .padding(.horizontal, 15)
-        .padding(.vertical, 8)
+        .padding(.vertical, 7)
     }
 
-    private func metric(_ title: String, _ fraction: Double, _ warning: Bool) -> some View {
-        VStack(spacing: 4) {
-            HStack(spacing: 3) {
-                Text(L10n.text(title)).foregroundStyle(Lumen.Palette.textMuted)
-                Spacer(minLength: 0)
-                Text(String(format: "%.0f%%", fraction * 100)).monospacedDigit()
-                    .foregroundStyle(warning ? Lumen.Palette.danger : Lumen.Palette.text)
-            }.font(.system(size: 11)).lineLimit(1).minimumScaleFactor(0.75)
-            MeterBar(fraction: fraction, tone: warning ? Lumen.Palette.danger : Lumen.Palette.active)
+    private func metric(_ title: String, symbol: String, value: String, warning: Bool) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: symbol)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(warning ? Lumen.Palette.danger : Lumen.Palette.textMuted)
+            Text(L10n.text(title))
+                .foregroundStyle(Lumen.Palette.textMuted)
+            Text(value)
+                .monospacedDigit()
+                .foregroundStyle(warning ? Lumen.Palette.danger : Lumen.Palette.text)
         }
+        .font(.system(size: 11, weight: .medium))
+        .lineLimit(1)
+        .minimumScaleFactor(0.75)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var memoryFraction: Double {
@@ -203,26 +205,22 @@ struct LumenOverviewView: View {
         return Double(free) / Double(snapshot.diskTotal) * 100 <= alerts.threshold(for: .diskFreePercent)
     }
 
-    private var networkBlock: some View {
-            HStack(spacing: 8) {
-                MicroText("网络")
-                Spacer(minLength: 0)
-                let down = UnitFormat.rateParts(Double(snapshot.networkDownload))
-                let up = UnitFormat.rateParts(Double(snapshot.networkUpload))
-                HStack(spacing: 4) {
-                    Text("↓").font(.system(size: 10, weight: .bold)).foregroundStyle(Lumen.Palette.downlink)
-                    MonoText(text: down.value, size: 10.5, weight: .semibold)
-                    Text(down.unit).font(.system(size: 9.5)).foregroundStyle(Lumen.Palette.textFaint)
-                }
-                HStack(spacing: 4) {
-                    Text("↑").font(.system(size: 10, weight: .bold)).foregroundStyle(Lumen.Palette.activeInk)
-                    MonoText(text: up.value, size: 10.5, weight: .semibold)
-                    Text(up.unit).font(.system(size: 9.5)).foregroundStyle(Lumen.Palette.textFaint)
-                }
-            }
-            .padding(.horizontal, 15)
-            .padding(.bottom, 8)
-            .hairlineBottom()
+    private var networkMetric: some View {
+        let down = UnitFormat.rateParts(Double(snapshot.networkDownload))
+        let up = UnitFormat.rateParts(Double(snapshot.networkUpload))
+        let warning = Double(max(snapshot.networkDownload, snapshot.networkUpload)) >= alerts.threshold(for: .network) * 1_000_000
+        return HStack(spacing: 4) {
+            Image(systemName: "network")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(warning ? Lumen.Palette.danger : Lumen.Palette.textMuted)
+            Text("↓ \(down.value) \(down.unit)  ↑ \(up.value) \(up.unit)")
+                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(warning ? Lumen.Palette.danger : Lumen.Palette.text)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // ---------------------------------------------------------------- 模块
@@ -447,7 +445,7 @@ struct AuditSummaryCard: View {
         } label: {
             VStack(spacing: 9) {
                 HStack {
-                    Label(L10n.text("安全活动"), systemImage: "checkmark.shield")
+                    Label(L10n.text("AI 活动"), systemImage: "sparkles.rectangle.stack")
                         .font(.system(size: 13, weight: .semibold))
                     Spacer()
                     StatusDot(tone: audit.active ? .active : .caution, size: 6)
