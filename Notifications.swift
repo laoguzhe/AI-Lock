@@ -47,28 +47,31 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
 
     private var lastAuditAlert: [String: Date] = [:]
 
-    // Called on the main queue only for newly delivered, deduplicated events.
+    // Called on the main queue only for newly delivered, deduplicated events. Answered prompts are not repeated,
+    // and suspicious-but-common actions (an agent reading .env) stay on the activity page instead of interrupting.
     func reportAudit(_ records: [FileAuditRecord]) {
         guard auditEnabled else { return }
         let now = Date()
         lastAuditAlert = lastAuditAlert.filter { now.timeIntervalSince($0.value) < 30 }
-        for record in records where record.isAI {
-            let reason: String
+        for record in records {
+            guard let threat = record.threat else { continue }
+            let headline: String
             switch record.decision {
-            case "denied": reason = "已拦截"
-            case "would-deny": reason = "模拟拦截"
-            case "timeout-allowed": reason = "询问超时，已放行"
             case "user-allowed", "user-denied": continue
+            case "denied": headline = "已拦截 AI 危险操作"
+            case "timeout-allowed": headline = "AI 危险操作已超时放行"
             default:
-                guard record.sensitiveReason != nil else { continue }
-                reason = "AI 敏感访问"
+                guard threat.level == .high else { continue }
+                headline = "发现 AI 危险操作"
             }
-            let key = record.application + "|" + reason
+            let tool = record.aiTool
+            let key = tool + "|" + threat.title + "|" + headline
             guard lastAuditAlert[key] == nil else { continue }
             lastAuditAlert[key] = now
             let content = UNMutableNotificationContent()
-            content.title = L10n.text("AI 文件风险提醒")
-            content.body = [record.application, L10n.text(reason), L10n.text(record.sensitiveReason ?? record.kind)].joined(separator: " · ")
+            content.title = L10n.text(headline)
+            content.subtitle = tool + " · " + L10n.text(threat.title)
+            content.body = L10n.text(threat.risk)
             content.sound = .default
             UNUserNotificationCenter.current().add(UNNotificationRequest(
                 identifier: "ailock.audit.\(UUID().uuidString)", content: content, trigger: nil
@@ -103,6 +106,15 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         completionHandler([.banner, .list, .sound])
     }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        if response.notification.request.identifier.hasPrefix("ailock.audit.") {
+            DispatchQueue.main.async { _ = DashboardWindow.open(.files) }
+        }
+        completionHandler()
+    }
 }
 
 /// Floating panel for "ask" mode, one request at a time. A notification banner can be hidden by Focus modes and
@@ -112,6 +124,8 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
 final class AuditPromptPanelController {
     static let shared = AuditPromptPanelController()
     private var panel: NSPanel?
+    private var host: NSHostingView<AnyView>?
+    private var shownID: String?
     private var subscription: AnyCancellable?
 
     func start() {
@@ -120,21 +134,36 @@ final class AuditPromptPanelController {
     }
 
     private func show(_ prompts: [AuditPrompt]) {
-        guard let prompt = prompts.first else { panel?.orderOut(nil); return }
+        guard let prompt = prompts.first else { panel?.orderOut(nil); shownID = nil; return }
         let panel = self.panel ?? Self.makePanel()
         self.panel = panel
-        let host = NSHostingView(rootView: AuditPromptView(prompt: prompt, queued: prompts.count - 1))
-        panel.contentView = host
-        panel.setContentSize(host.fittingSize)
-        if let screen = NSScreen.main?.visibleFrame {
-            panel.setFrameTopLeftPoint(NSPoint(x: screen.maxX - panel.frame.width - 16, y: screen.maxY - 16))
+        // The request on screen keeps its view, so a newly queued one does not reset the checkbox or the details.
+        let view = AnyView(AuditPromptView(prompt: prompt, queued: prompts.count - 1, onResize: { [weak self] in self?.fit() }).id(prompt.id))
+        let replacing = shownID != nil
+        if let host, shownID == prompt.id {
+            host.rootView = view
+        } else {
+            let host = NSHostingView(rootView: view)
+            self.host = host
+            panel.contentView = host
         }
+        shownID = prompt.id
+        fit(keepTop: replacing)
         panel.orderFrontRegardless()
     }
 
+    /// Resizes to the content and keeps the panel at the top-right corner, or at its current top edge while shown.
+    private func fit(keepTop: Bool = true) {
+        guard let panel, let host else { return }
+        let top = panel.frame.maxY
+        panel.setContentSize(host.fittingSize)
+        guard let screen = NSScreen.main?.visibleFrame else { return }
+        panel.setFrameTopLeftPoint(NSPoint(x: screen.maxX - panel.frame.width - 16, y: keepTop && panel.isVisible ? top : screen.maxY - 16))
+    }
+
     private static func makePanel() -> NSPanel {
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 200), styleMask: [.titled, .nonactivatingPanel, .utilityWindow], backing: .buffered, defer: true)
-        panel.title = L10n.text("AI Lock 询问")
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 200), styleMask: [.titled, .nonactivatingPanel, .utilityWindow], backing: .buffered, defer: true)
+        panel.title = L10n.text("AI Lock 安全提醒")
         panel.level = .statusBar
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
@@ -148,46 +177,74 @@ final class AuditPromptPanelController {
 private struct AuditPromptView: View {
     let prompt: AuditPrompt
     let queued: Int
-    @State private var remember = false
+    let onResize: () -> Void
+    @State private var remember = true
+    @State private var details = false
     @State private var now = Date()
     private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    private var high: Bool { prompt.threat.level == .high }
+    private var tint: Color { high ? Lumen.Palette.danger : Lumen.Palette.caution }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(L10n.format("%{0} 请求%{1}", arguments: [prompt.application, L10n.text(prompt.action)]))
-                .font(Lumen.Typo.title()).foregroundStyle(Lumen.Palette.text)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(prompt.path).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
-                if let destination = prompt.destination {
-                    Text("→ " + destination).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "exclamationmark.shield.fill")
+                    .font(.system(size: 24, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 46, height: 46)
+                    .background(tint.opacity(0.13), in: Circle())
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Pill(prompt.threat.level.title, tone: high ? .danger : .caution)
+                        Text(L10n.text(prompt.threat.category.title)).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
+                    }
+                    Text(L10n.format("%{0} 想要%{1}", arguments: [prompt.application, L10n.text(prompt.threat.title)]))
+                        .font(.system(size: 15 * Lumen.scale, weight: .semibold))
+                        .foregroundStyle(Lumen.Palette.text)
+                    Text(L10n.text(prompt.threat.risk))
+                        .font(Lumen.Typo.body())
+                        .foregroundStyle(Lumen.Palette.textMuted)
                 }
+                .fixedSize(horizontal: false, vertical: true)
             }
-            .foregroundStyle(Lumen.Palette.text)
-            .fixedSize(horizontal: false, vertical: true)
-            Text(L10n.format("命中规则：%{0}", arguments: [prompt.rule]))
-                .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textMuted)
-            if !prompt.lineage.isEmpty {
-                Text(L10n.format("进程链：%{0}", arguments: [prompt.lineage.joined(separator: " → ")]))
-                    .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textMuted)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Toggle(L10n.text("本会话记住此选择（同一 AI 进程、同一规则）"), isOn: $remember)
+            Toggle(L10n.text("本次运行中不再询问同类操作"), isOn: $remember)
                 .toggleStyle(.checkbox).font(Lumen.Typo.dense())
             HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(L10n.format("%{0} 秒后自动放行并记录", arguments: [String(max(0, Int(prompt.respondBy.timeIntervalSince(now).rounded(.up))))]))
-                    if queued > 0 { Text(L10n.format("另有 %{0} 个请求等待", arguments: [String(queued)])) }
-                }
-                .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
+                Button(L10n.text("总是允许")) { AuditExtensionClient.shared.alwaysAllow(prompt) }
+                    .lumenButton(.plain)
+                    .help(L10n.text("以后这个 AI 的同类操作都直接放行，不再提示。可在设置 › AI 活动中撤销。"))
                 Spacer()
-                Button(L10n.text("拒绝")) { AuditExtensionClient.shared.answer(prompt, allow: false, remember: remember) }
-                    .lumenButton(.danger, compact: true)
-                Button(L10n.text("允许")) { AuditExtensionClient.shared.answer(prompt, allow: true, remember: remember) }
-                    .lumenButton(.secondary, compact: true)
+                Button(L10n.text("放行")) { AuditExtensionClient.shared.answer(prompt, allow: true, remember: remember) }
+                    .lumenButton(.secondary)
+                Button(L10n.text("拦截（推荐）")) { AuditExtensionClient.shared.answer(prompt, allow: false, remember: remember) }
+                    .lumenButton(.primary, icon: "hand.raised.fill")
+            }
+            HStack(spacing: 8) {
+                Text(L10n.format("%{0} 秒后自动放行并记录", arguments: [String(max(0, Int(prompt.respondBy.timeIntervalSince(now).rounded(.up))))]))
+                if queued > 0 { Text(L10n.format("另有 %{0} 个请求等待", arguments: [String(queued)])) }
+                Spacer()
+                Button(L10n.text(details ? "收起详情" : "技术详情")) {
+                    details.toggle()
+                    DispatchQueue.main.async(execute: onResize)
+                }
+                .lumenButton(.plain, compact: true)
+            }
+            .font(Lumen.Typo.caption())
+            .foregroundStyle(Lumen.Palette.textFaint)
+            if details {
+                VStack(alignment: .leading, spacing: 3) {
+                    DetailPair(key: "位置", value: prompt.path, mono: true)
+                    if let destination = prompt.destination { DetailPair(key: "目标路径", value: destination, mono: true) }
+                    DetailPair(key: "发起程序", value: prompt.executable, mono: true)
+                    DetailPair(key: "具体动作", value: L10n.text(prompt.action))
+                    DetailPair(key: "命中规则", value: prompt.rule, mono: true)
+                    if !prompt.lineage.isEmpty { DetailPair(key: "进程链", value: prompt.lineage.joined(separator: " → "), mono: true) }
+                }
+                .textSelection(.enabled)
             }
         }
-        .padding(16)
-        .frame(width: 440, alignment: .leading)
+        .padding(18)
+        .frame(width: 460, alignment: .leading)
         .onReceive(tick) { now = $0 }
     }
 }

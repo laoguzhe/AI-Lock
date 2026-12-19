@@ -1,4 +1,11 @@
 import Foundation
+/// The client reports new events to the app's notification manager, which needs AppKit; this check only needs the seam.
+final class NotificationManager {
+    static let shared = NotificationManager()
+    let auditEnabled = false
+    func reportAudit(_ records: [FileAuditRecord]) {}
+    func requestAuthorization(completion: @escaping (Int) -> Void) {}
+}
 struct Fixture: Codable { let events: [FileAuditRecord]; let gaps: [String]; let reviewed: Set<UUID> }
 let root = FileManager.default.temporaryDirectory.appendingPathComponent("ailock-audit-test-" + UUID().uuidString)
 try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -14,7 +21,8 @@ precondition(client.events.count == 1 && client.events[0].id == recent.id)
 precondition(client.reviewed.isEmpty && client.gaps == ["fixture gap"])
 client.markReviewed(recent)
 func waitFor(_ condition: () -> Bool) {
-    let deadline = Date().addingTimeInterval(5)
+    // The security timeline batches its writes for 5 s, so the deadline must be longer than that.
+    let deadline = Date().addingTimeInterval(10)
     while !condition() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
     precondition(condition())
 }
@@ -38,11 +46,12 @@ let defaults = UserDefaults(suiteName: suite)!
 defer { defaults.removePersistentDomain(forName: suite) }
 let policyURL = root.appendingPathComponent("policy-history.json")
 let protected = AuditExtensionClient(historyURL: policyURL, defaults: defaults)
-precondition(protected.protection == AuditProtectionSettings() && protected.protectionStatus == "敏感目录保护未启用")
+precondition(protected.protection == AuditProtectionSettings() && protected.protection.mode == .ask, "New installs ask before protected access")
+precondition(protected.protectionStatus == "文件审计未连接；保护未生效")
 var settings = protected.protection
 settings.mode = .observe; settings.exceptions = ["ssh"]
 protected.updateProtection(settings)
-precondition(protected.protection.mode == .off && protected.protectionStatus == "例外程序必须是绝对路径", "Invalid policies must not be saved")
+precondition(protected.protection.mode == .ask && protected.protectionStatus == "例外程序必须是绝对路径", "Invalid policies must not be saved")
 settings.exceptions = ["/usr/bin/ssh"]
 protected.updateProtection(settings)
 precondition(protected.protectionStatus == "保护策略已保存；开始文件审计后生效")
@@ -71,3 +80,18 @@ precondition(reopened.events.count == 1, "Reloaded IDs still deduplicate")
 timeline.clear()
 waitFor { (try? JSONDecoder().decode([FileAuditRecord].self, from: Data(contentsOf: timelineURL)))?.isEmpty == true }
 print("PASS: security timeline merge, deduplication, persistence and retention")
+
+// "Always allow" is kept per AI tool and rule, survives a restart and can be withdrawn.
+let prompt = AuditPrompt(["kind": "auth-prompt", "promptID": "p1", "respondBy": Date().addingTimeInterval(10).timeIntervalSince1970, "rule": "/Users/test/.ssh",
+                          "authEvent": "open", "path": "/Users/test/.ssh/id_rsa", "executable": "/bin/cat", "receivedAt": Date().timeIntervalSince1970, "pid": 7,
+                          "attribution": "descendant", "aiRootKey": "1@1", "aiRootExecutable": "/Users/test/.local/share/claude/versions/2.0.1", "lineage": ["2.0.1", "zsh", "cat"]])!
+precondition(prompt.application == "Claude Code" && prompt.threat.title == "访问你的 SSH 密钥")
+protected.alwaysAllow(prompt)
+precondition(protected.alwaysAllowed == [AuditAllowRule(tool: "Claude Code", rule: "/Users/test/.ssh", title: "访问你的 SSH 密钥")])
+protected.alwaysAllow(prompt)
+precondition(protected.alwaysAllowed.count == 1, "The same rule is stored once")
+let restarted = AuditExtensionClient(historyURL: policyURL, defaults: defaults)
+precondition(restarted.alwaysAllowed == protected.alwaysAllowed)
+restarted.removeAlwaysAllow(restarted.alwaysAllowed[0])
+precondition(AuditExtensionClient(historyURL: policyURL, defaults: defaults).alwaysAllowed.isEmpty)
+print("PASS: always-allow rules persist per AI tool and rule and can be withdrawn")

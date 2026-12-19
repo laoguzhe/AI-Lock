@@ -517,6 +517,99 @@ struct LumenAIAuditSettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Lumen.Metrics.s4) {
+            LumenPanel("防护方式", code: "MODE") {
+                VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
+                    Picker(L10n.text("防护方式"), selection: Binding(get: { audit.protection.mode }, set: { mode in
+                        if mode == .enforce { confirmEnforce = true; return }
+                        var settings = audit.protection
+                        settings.mode = mode
+                        audit.updateProtection(settings)
+                    })) {
+                        ForEach([AuditProtectionMode.ask, .enforce, .observe, .off], id: \.self) { Text(L10n.text($0.title)).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    Text(L10n.text(audit.protection.mode.detail))
+                        .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if audit.protection.mode == .ask {
+                        Text(L10n.text("询问弹窗出现在屏幕右上角；到系统规定的截止时间（通常十几秒）仍未回答时放行并记录。"))
+                            .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text(L10n.text(audit.protectionStatus)).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
+                }
+            }
+            LumenPanel("总是允许的操作", code: "ALLOW LIST") {
+                VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
+                    if audit.alwaysAllowed.isEmpty {
+                        Text(L10n.text("还没有设为总是允许的操作。在询问弹窗里点「总是允许」后会出现在这里。"))
+                            .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        ForEach(audit.alwaysAllowed) { rule in
+                            HStack(spacing: Lumen.Metrics.s3) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(rule.tool + " · " + L10n.text(rule.title)).font(Lumen.Typo.dense())
+                                    Text(rule.rule).font(Lumen.Typo.mono(10)).foregroundStyle(Lumen.Palette.textFaint)
+                                        .lineLimit(1).truncationMode(.middle)
+                                }
+                                Spacer()
+                                Button(L10n.text("恢复询问")) { audit.removeAlwaysAllow(rule) }
+                                    .lumenButton(.secondary, compact: true)
+                            }
+                        }
+                    }
+                }
+            }
+            LumenPanel("保护范围（高级）", code: "PROTECTION") {
+                VStack(alignment: .leading, spacing: Lumen.Metrics.s3) {
+                    Text(L10n.text("只对 AI 以及它启动的命令生效，其他程序不受影响。"))
+                        .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textMuted)
+                    ForEach(AuditProtectedCategory.Kind.allCases, id: \.self) { kind in
+                        VStack(alignment: .leading, spacing: 5) {
+                            MicroText(kind.title)
+                            ForEach(AuditProtectedCategory.allCases.filter { $0.kind == kind }) { category in
+                                Toggle(L10n.text(category.title), isOn: Binding(get: {
+                                    audit.protection.categories.contains(category)
+                                }, set: { enabled in
+                                    var settings = audit.protection
+                                    settings.categories.removeAll { $0 == category }
+                                    if enabled { settings.categories.append(category) }
+                                    audit.updateProtection(settings)
+                                })).toggleStyle(.checkbox)
+                                if let note = category.note {
+                                    Text(L10n.text(note))
+                                        .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .padding(.leading, 20)
+                                }
+                            }
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(L10n.text("例外程序（每行一个绝对路径）")).font(Lumen.Typo.caption())
+                        TextEditor(text: $exceptions)
+                            .font(Lumen.Typo.mono(10))
+                            .frame(height: 56)
+                        Button(L10n.text("保存例外")) {
+                            var settings = audit.protection
+                            settings.exceptions = exceptions.split(whereSeparator: \.isNewline)
+                                .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                            audit.updateProtection(settings)
+                        }.lumenButton(.secondary, compact: true)
+                        Text(L10n.text("默认例外 /usr/bin/ssh：SSH 认证需要读取密钥目录，移除后 AI 发起的 git push 等 SSH 操作会失败。"))
+                            .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    HStack {
+                        Button(L10n.text("查询审计扩展")) { extensions.queryAudit() }
+                            .lumenButton(.secondary, compact: true).disabled(extensions.busy)
+                        Button(L10n.text("安装 / 更新审计扩展")) { extensions.activateAudit() }
+                            .lumenButton(.secondary, compact: true).disabled(extensions.busy)
+                    }
+                }
+            }
             LumenPanel("AI 调用监视", code: "AGENT HOOKS") {
                 VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
                     Text(L10n.text("选择要记录调用信息的 AI 工具。接入后需重启对应程序生效。"))
@@ -538,69 +631,17 @@ struct LumenAIAuditSettingsView: View {
                     }
                 }
             }
-            LumenPanel("敏感目录保护", code: "PROTECTION") {
-                VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
-                    Picker(L10n.text("保护模式"), selection: Binding(get: { audit.protection.mode }, set: { mode in
-                        if mode == .enforce { confirmEnforce = true; return }
-                        var settings = audit.protection
-                        settings.mode = mode
-                        audit.updateProtection(settings)
-                    })) {
-                        ForEach(AuditProtectionMode.allCases, id: \.self) { Text(L10n.text($0.title)).tag($0) }
-                    }.pickerStyle(.segmented)
-                    if audit.protection.mode == .ask {
-                        Text(L10n.text("询问模式：AI 进程树访问所选位置时先挂起并在屏幕右上角弹窗询问；到系统截止时间（通常十几秒到一分钟）仍未回答则放行并记录。"))
-                            .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textMuted)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    ForEach(AuditProtectedCategory.allCases) { category in
-                        Toggle(L10n.text(category.title), isOn: Binding(get: {
-                            audit.protection.categories.contains(category)
-                        }, set: { enabled in
-                            var settings = audit.protection
-                            settings.categories.removeAll { $0 == category }
-                            if enabled { settings.categories.append(category) }
-                            audit.updateProtection(settings)
-                        })).toggleStyle(.checkbox)
-                        if let note = category.note {
-                            Text(L10n.text(note))
-                                .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(.leading, 20)
-                        }
-                    }
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(L10n.text("例外程序（每行一个绝对路径）")).font(Lumen.Typo.caption())
-                        TextEditor(text: $exceptions)
-                            .font(Lumen.Typo.mono(10))
-                            .frame(height: 56)
-                        Button(L10n.text("保存例外")) {
-                            var settings = audit.protection
-                            settings.exceptions = exceptions.split(whereSeparator: \.isNewline)
-                                .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-                            audit.updateProtection(settings)
-                        }.lumenButton(.secondary, compact: true)
-                    }
-                    Text(L10n.text(audit.protectionStatus)).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
-                    HStack {
-                        Button(L10n.text("查询审计扩展")) { extensions.queryAudit() }
-                            .lumenButton(.secondary, compact: true).disabled(extensions.busy)
-                        Button(L10n.text("安装 / 更新审计扩展")) { extensions.activateAudit() }
-                            .lumenButton(.secondary, compact: true).disabled(extensions.busy)
-                    }
-                }
-            }
         }
         .onAppear { exceptions = audit.protection.exceptions.joined(separator: "\n") }
-        .alert(L10n.text("开启拦截？"), isPresented: $confirmEnforce) {
+        .alert(L10n.text("开启自动拦截？"), isPresented: $confirmEnforce) {
             Button(L10n.text("取消"), role: .cancel) {}
-            Button(L10n.text("开启拦截")) {
+            Button(L10n.text("开启自动拦截")) {
                 var settings = audit.protection
                 settings.mode = .enforce
                 audit.updateProtection(settings)
             }
         } message: {
-            Text(L10n.text("AI 进程树中的程序访问所选位置时会收到拒绝错误。建议先用演练模式确认影响。"))
+            Text(L10n.text("AI 以及它启动的命令（ssh、git、docker 等）访问受保护位置时会直接失败，不再询问你。如果某个 AI 工具因此无法正常工作，可以改回「询问我」。"))
         }
     }
 }

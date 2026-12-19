@@ -1,28 +1,623 @@
 import AppKit
+import Charts
 import Darwin
 import SwiftUI
 
 // ============================================================================
-//  安全活动（应用、网络与 Endpoint Security 文件审计）
-//  筛选语义、导出字段、核实标记、免责说明全部保持原样；
-//  布局改为「概览 → 筛选 → 表格 → 详情」的单一纵向流。
+//  AI 活动
+//  首页按杀毒软件的思路只回答三件事：防护是否在运行、哪个 AI 做了什么危险操作、结果如何。
+//  事件表格、筛选、安全时间线、导出等专业内容放在「全部记录」高级视图里，语义保持原样。
 // ============================================================================
 
 struct LumenFileActivityView: View {
+    private let audit = AuditExtensionClient.shared
+    @State private var advanced = false
+
+    var body: some View {
+        Group {
+            if advanced {
+                AIActivityAdvancedView(onBack: { advanced = false })
+            } else {
+                AIProtectionDashboard(onAdvanced: { advanced = true })
+            }
+        }
+        .onAppear { if !audit.active && !audit.busy { audit.start(root: URL(fileURLWithPath: "/")) } }
+        .onAppear { reportBadge(audit.incidents) }
+        .onReceive(audit.$incidents) { reportBadge($0) }
+    }
+
+    /// The sidebar badge counts today's risky AI actions, not raw events.
+    private func reportBadge(_ incidents: [AuditThreatIncident]) {
+        ModuleBadgeCenter.shared.report(.files, AuditThreatStats(incidents).today.total)
+    }
+}
+
+// ============================================================================
+// MARK: - 首页
+// ============================================================================
+
+/// Dates follow the app's language choice, which can differ from the system locale.
+private var appLocale: Locale { Locale(identifier: L10n.isEnglish ? "en_US" : "zh_CN") }
+
+private struct AIProtectionDashboard: View {
+    let onAdvanced: () -> Void
+    @ObservedObject private var localizationState = LumenLanguageState.shared
+    @ObservedObject private var audit = AuditExtensionClient.shared
+    @ObservedObject private var extensions = SystemExtensionController.shared
+    @State private var expanded: UUID?
+    @State private var toolFilter: String?
+    @State private var categoryFilter: AuditThreatCategory?
+    @State private var visibleLimit = 20
+    @State private var confirmEnforce = false
+    @State private var hoveredDay: Date?
+
+    var body: some View {
+        let _ = localizationState.revision
+        let stats = AuditThreatStats(audit.incidents)
+        ModulePage(module: .files, subtitle: "实时监视 AI 的危险操作，必要时由你决定放行还是拦截", trailing: { headerActions }) {
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: Lumen.Metrics.s3) {
+                    hero(stats)
+                    tiles(stats)
+                    HStack(alignment: .top, spacing: Lumen.Metrics.s3) {
+                        trendPanel(stats).frame(maxWidth: .infinity)
+                        toolPanel(stats).frame(width: 300)
+                    }
+                    categoryPanel(stats)
+                    recentPanel
+                    Text(L10n.text("危险程度和说明按规则推断，帮你快速判断；需要核实时点「详情」或「全部记录」。"))
+                        .font(Lumen.Typo.caption())
+                        .foregroundStyle(Lumen.Palette.textFaint)
+                        .padding(.horizontal, 2)
+                }
+                .padding(.horizontal, Lumen.Metrics.pageInset)
+                .padding(.bottom, Lumen.Metrics.s5)
+            }
+            .scrollContentBackground(.hidden)
+            .background(Lumen.Palette.canvas)
+        }
+        .alert(L10n.text("开启自动拦截？"), isPresented: $confirmEnforce) {
+            Button(L10n.text("取消"), role: .cancel) {}
+            Button(L10n.text("开启自动拦截")) { setMode(.enforce) }
+        } message: {
+            Text(L10n.text("AI 以及它启动的命令（ssh、git、docker 等）访问受保护位置时会直接失败，不再询问你。如果某个 AI 工具因此无法正常工作，可以改回「询问我」。"))
+        }
+    }
+
+    private var headerActions: some View {
+        HStack(spacing: Lumen.Metrics.s2) {
+            Button(L10n.text("全部记录"), action: onAdvanced)
+                .lumenButton(.secondary, icon: "list.bullet.rectangle")
+            Button(L10n.text("设置")) { DashboardWindow.openPreferences(section: "AI 活动") }
+                .lumenButton(.secondary, icon: "gearshape")
+        }
+    }
+
+    private func setMode(_ mode: AuditProtectionMode) {
+        var settings = audit.protection
+        settings.mode = mode
+        audit.updateProtection(settings)
+    }
+
+    // ---------------------------------------------------------------- 状态横幅
+
+    private struct Hero {
+        let tone: PillTone
+        let symbol: String
+        let title: String
+        let detail: String
+        var action: (title: String, run: () -> Void)?
+    }
+
+    private func heroState(_ stats: AuditThreatStats) -> Hero {
+        if !audit.active {
+            if audit.busy || audit.status.contains("自动重连") {
+                return Hero(tone: .neutral, symbol: "shield.lefthalf.filled", title: L10n.text("正在启动 AI 防护…"),
+                            detail: L10n.text("正在连接审计扩展，通常几秒内完成。"))
+            }
+            if audit.status.contains("完全磁盘访问") {
+                return Hero(tone: .danger, symbol: "xmark.shield.fill", title: L10n.text("AI 防护未运行"),
+                            detail: L10n.text("需要在系统设置中为「AI Lock 审计扩展」开启完全磁盘访问。"),
+                            action: (L10n.text("打开完全磁盘访问设置"), Self.openFullDiskAccess))
+            }
+            if audit.status.contains("团队签名") {
+                return Hero(tone: .danger, symbol: "xmark.shield.fill", title: L10n.text("AI 防护未运行"),
+                            detail: L10n.text("当前构建没有有效签名，无法连接审计扩展。"))
+            }
+            return Hero(tone: .danger, symbol: "xmark.shield.fill", title: L10n.text("AI 防护未运行"),
+                        detail: L10n.text("审计扩展还没有安装，或还没有在系统设置中批准。"),
+                        action: (L10n.text("立即修复"), { extensions.activateAudit() }))
+        }
+        if audit.protection.mode == .off {
+            return Hero(tone: .caution, symbol: "exclamationmark.shield.fill", title: L10n.text("AI 防护已关闭"),
+                        detail: L10n.text("AI 的危险操作只会记录在下方，不会询问你，也不会拦截。"),
+                        action: (L10n.text("开启防护"), { setMode(.ask) }))
+        }
+        if stats.unblockedHighToday > 0 {
+            return Hero(tone: .caution, symbol: "exclamationmark.shield.fill",
+                        title: L10n.format("今天有 %{0} 次高危操作没有被拦截", arguments: [String(stats.unblockedHighToday)]),
+                        detail: L10n.text("可以在下方查看是哪个 AI 做的，以及当时的处理结果。"))
+        }
+        let detail = stats.today.total == 0
+            ? L10n.text("今天没有发现 AI 危险操作。")
+            : L10n.format("今天发现 %{0} 次危险操作，已拦截 %{1} 次。", arguments: [String(stats.today.total), String(stats.today.blocked)])
+        return Hero(tone: .active, symbol: "checkmark.shield.fill", title: L10n.text("AI 防护运行中"), detail: detail)
+    }
+
+    private static func colors(_ tone: PillTone) -> (ink: Color, wash: Color) {
+        switch tone {
+        case .active: return (Lumen.Palette.active, Lumen.Palette.activeWash)
+        case .caution: return (Lumen.Palette.caution, Lumen.Palette.cautionWash)
+        case .danger: return (Lumen.Palette.danger, Lumen.Palette.dangerWash)
+        case .neutral: return (Lumen.Palette.textMuted, Lumen.Palette.fill)
+        }
+    }
+
+    private static func openFullDiskAccess() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") { NSWorkspace.shared.open(url) }
+    }
+
+    private func hero(_ stats: AuditThreatStats) -> some View {
+        let state = heroState(stats)
+        let colors = Self.colors(state.tone)
+        return HStack(alignment: .center, spacing: 18) {
+            Image(systemName: state.symbol)
+                .font(.system(size: 34, weight: .semibold))
+                .foregroundStyle(colors.ink)
+                .frame(width: 72, height: 72)
+                .background(colors.wash, in: Circle())
+            VStack(alignment: .leading, spacing: 6) {
+                Text(state.title)
+                    .font(.system(size: 20 * Lumen.scale, weight: .semibold))
+                    .foregroundStyle(Lumen.Palette.text)
+                Text(state.detail)
+                    .font(Lumen.Typo.body())
+                    .foregroundStyle(Lumen.Palette.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let action = state.action {
+                    Button(action.title, action: action.run)
+                        .lumenButton(.primary)
+                        .disabled(extensions.busy)
+                        .padding(.top, 4)
+                }
+                if !audit.active && extensions.status != "尚未查询系统扩展" {
+                    Text(L10n.text(extensions.status))
+                        .font(Lumen.Typo.caption())
+                        .foregroundStyle(Lumen.Palette.textFaint)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: Lumen.Metrics.s4)
+            modeCard
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(LinearGradient(colors: [colors.wash, colors.wash.opacity(0.2)], startPoint: .leading, endPoint: .trailing),
+                    in: RoundedRectangle(cornerRadius: Lumen.Metrics.rPanel, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Lumen.Metrics.rPanel, style: .continuous).strokeBorder(colors.ink.opacity(0.22), lineWidth: 1))
+    }
+
+    private var modeCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            MicroText("防护方式")
+            Picker("", selection: Binding(get: { audit.protection.mode }, set: { mode in
+                if mode == .enforce { confirmEnforce = true } else { setMode(mode) }
+            })) {
+                ForEach([AuditProtectionMode.ask, .enforce, .observe, .off], id: \.self) { Text(L10n.text($0.title)).tag($0) }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .fixedSize()
+            .id(localizationState.revision)
+            Text(L10n.text(audit.protection.mode.detail))
+                .font(Lumen.Typo.caption())
+                .foregroundStyle(Lumen.Palette.textMuted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(width: 240, alignment: .leading)
+        .background(Lumen.Palette.raised.opacity(0.75), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    // ---------------------------------------------------------------- 今日统计
+
+    private func tiles(_ stats: AuditThreatStats) -> some View {
+        HStack(spacing: Lumen.Metrics.s3) {
+            tile("今日危险操作", stats.today.total, symbol: "exclamationmark.triangle.fill", tint: Lumen.Palette.danger)
+            tile("今日已拦截", stats.today.blocked, symbol: "hand.raised.fill", tint: Lumen.Palette.active)
+            tile("今日已放行", stats.today.allowed, symbol: "arrow.right.circle.fill", tint: Lumen.Palette.caution)
+            tile("近 7 天危险操作", stats.week.total, symbol: "calendar", tint: Lumen.Palette.textMuted)
+        }
+    }
+
+    private func tile(_ label: String, _ value: Int, symbol: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: symbol)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(tint)
+                Text(L10n.text(label))
+                    .font(Lumen.Typo.caption())
+                    .foregroundStyle(Lumen.Palette.textMuted)
+                    .lineLimit(1)
+            }
+            Text(String(value))
+                .font(.system(size: 26 * Lumen.scale, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(Lumen.Palette.text)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .lumenPanel()
+    }
+
+    // ---------------------------------------------------------------- 趋势
+
+    private static let outcomeColors: [AuditThreatOutcome: Color] = [.blocked: Lumen.Palette.active, .allowed: Lumen.Palette.caution, .recorded: Lumen.Palette.textFaint]
+
+    private func trendPanel(_ stats: AuditThreatStats) -> some View {
+        let locale = appLocale
+        let hovered = hoveredDay.flatMap { day in stats.days.first { Calendar.current.isDate($0.day, inSameDayAs: day) } }
+        return LumenPanel("近 7 天趋势", code: "TREND") {
+            VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
+                HStack(spacing: 14) {
+                    ForEach(AuditThreatOutcome.allCases, id: \.self) { outcome in
+                        HStack(spacing: 5) {
+                            RoundedRectangle(cornerRadius: 2).fill(Self.outcomeColors[outcome] ?? .gray).frame(width: 9, height: 9)
+                            Text(L10n.text(outcome.title)).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textMuted)
+                            Text(String(stats.week.value(outcome))).font(Lumen.Typo.caption()).monospacedDigit().foregroundStyle(Lumen.Palette.text)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                Chart {
+                    ForEach(stats.days, id: \.day) { entry in
+                        ForEach(AuditThreatOutcome.allCases, id: \.self) { outcome in
+                            BarMark(x: .value("Day", entry.day, unit: .day), y: .value("Count", entry.counts.value(outcome)), width: .ratio(0.5))
+                                .foregroundStyle(Self.outcomeColors[outcome] ?? .gray)
+                                .opacity(hovered == nil || hovered?.day == entry.day ? 1 : 0.45)
+                        }
+                    }
+                    if let hovered {
+                        RuleMark(x: .value("Day", hovered.day, unit: .day))
+                            .foregroundStyle(Lumen.Palette.hairlineHard)
+                            .annotation(position: .top, spacing: 4, overflowResolution: .init(x: .fit(to: .chart), y: .disabled)) {
+                                dayTooltip(hovered.day, hovered.counts, locale: locale)
+                            }
+                    }
+                }
+                .chartXSelection(value: $hoveredDay)
+                .chartXAxis {
+                    AxisMarks(values: .stride(by: .day)) { value in
+                        AxisValueLabel(centered: true) {
+                            if let day = value.as(Date.self) { Text(day.formatted(.dateTime.weekday(.abbreviated).locale(locale))) }
+                        }
+                    }
+                }
+                .chartYAxis {
+                    AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) { _ in
+                        AxisGridLine().foregroundStyle(Lumen.Palette.chartGrid)
+                        AxisValueLabel()
+                    }
+                }
+                .chartYScale(domain: 0...max(4, stats.days.map { $0.counts.total }.max() ?? 0))
+                .frame(height: 150)
+                .overlay {
+                    if stats.week.total == 0 {
+                        Text(L10n.text("近 7 天没有危险操作"))
+                            .font(Lumen.Typo.caption())
+                            .foregroundStyle(Lumen.Palette.textFaint)
+                    }
+                }
+            }
+        }
+    }
+
+    private func dayTooltip(_ day: Date, _ counts: AuditThreatStats.Counts, locale: Locale) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(day.formatted(.dateTime.month().day().weekday(.abbreviated).locale(locale)))
+                .font(.system(size: 10.5 * Lumen.scale, weight: .semibold))
+                .foregroundStyle(Lumen.Palette.text)
+            ForEach(AuditThreatOutcome.allCases, id: \.self) { outcome in
+                HStack(spacing: 5) {
+                    Circle().fill(Self.outcomeColors[outcome] ?? .gray).frame(width: 6, height: 6)
+                    Text(L10n.text(outcome.title)).foregroundStyle(Lumen.Palette.textMuted)
+                    Spacer(minLength: 8)
+                    Text(String(counts.value(outcome))).monospacedDigit().foregroundStyle(Lumen.Palette.text)
+                }
+            }
+        }
+        .font(.system(size: 10.5 * Lumen.scale))
+        .padding(8)
+        .frame(width: 120)
+        .background(Lumen.Palette.raised, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Lumen.Palette.hairlineHard))
+    }
+
+    // ---------------------------------------------------------------- 按 AI 工具
+
+    private func toolPanel(_ stats: AuditThreatStats) -> some View {
+        let tools = Array(stats.tools.prefix(6))
+        let top = max(1, tools.first?.count ?? 1)
+        return LumenPanel("各 AI 工具", code: "BY TOOL") {
+            if tools.isEmpty {
+                Text(L10n.text("近 7 天还没有 AI 触发危险操作。"))
+                    .font(Lumen.Typo.caption())
+                    .foregroundStyle(Lumen.Palette.textFaint)
+                    .frame(maxWidth: .infinity, minHeight: 150, alignment: .center)
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(tools, id: \.name) { tool in
+                        Button { toolFilter = toolFilter == tool.name ? nil : tool.name } label: {
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack(spacing: 8) {
+                                    AppGlyph(name: tool.name, image: toolIcon(tool.name), size: 18)
+                                    Text(tool.name)
+                                        .font(Lumen.Typo.dense())
+                                        .foregroundStyle(Lumen.Palette.text)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    if tool.high > 0 {
+                                        Text(L10n.format("高危 %{0}", arguments: [String(tool.high)]))
+                                            .font(Lumen.Typo.caption())
+                                            .foregroundStyle(Lumen.Palette.dangerInk)
+                                    }
+                                    Text(String(tool.count))
+                                        .font(.system(size: 12 * Lumen.scale, weight: .semibold))
+                                        .monospacedDigit()
+                                        .foregroundStyle(Lumen.Palette.text)
+                                }
+                                GeometryReader { proxy in
+                                    ZStack(alignment: .leading) {
+                                        Capsule().fill(Lumen.Palette.fill)
+                                        Capsule().fill(Lumen.Palette.caution)
+                                            .frame(width: max(4, proxy.size.width * CGFloat(tool.count) / CGFloat(top)))
+                                    }
+                                }
+                                .frame(height: 4)
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 6)
+                            .background(toolFilter == tool.name ? Lumen.Palette.rowSelected : .clear,
+                                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(L10n.text("点击只看这个 AI 的记录"))
+                    }
+                }
+            }
+        }
+    }
+
+    /// App bundles get their own icon; command-line tools fall back to initials.
+    private func toolIcon(_ tool: String) -> NSImage? {
+        guard let root = audit.incidents.first(where: { $0.tool == tool })?.records.first?.attribution?.rootExecutable,
+              let range = root.range(of: ".app/") else { return nil }
+        return ExecutableIconCache.icon(for: String(root[..<range.lowerBound]) + ".app")
+    }
+
+    // ---------------------------------------------------------------- 危险类型
+
+    private func categoryPanel(_ stats: AuditThreatStats) -> some View {
+        let counts = Dictionary(uniqueKeysWithValues: stats.categories.map { ($0.category, $0.count) })
+        return LumenPanel("危险类型", code: "BY TYPE") {
+            AdaptiveGrid(minimum: 150, spacing: 10) {
+                ForEach(AuditThreatCategory.allCases, id: \.self) { category in
+                    let count = counts[category] ?? 0
+                    let selected = categoryFilter == category
+                    Button { categoryFilter = selected ? nil : category } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: category.symbol)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(count > 0 ? Lumen.Palette.cautionInk : Lumen.Palette.textGhost)
+                                .frame(width: 32, height: 32)
+                                .background(count > 0 ? Lumen.Palette.cautionWash : Lumen.Palette.fill, in: Circle())
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(L10n.text(category.title))
+                                    .font(Lumen.Typo.dense())
+                                    .foregroundStyle(Lumen.Palette.text)
+                                    .lineLimit(1)
+                                Text(L10n.format("%{0} 次", arguments: [String(count)]))
+                                    .font(Lumen.Typo.caption())
+                                    .monospacedDigit()
+                                    .foregroundStyle(Lumen.Palette.textMuted)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(8)
+                        .background(selected ? Lumen.Palette.rowSelected : Lumen.Palette.sunken.opacity(0.6),
+                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(selected ? Lumen.Palette.active.opacity(0.5) : Lumen.Palette.hairlineSoft))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(count == 0 && !selected)
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- 最近的危险操作
+
+    private var recentPanel: some View {
+        let filtered = audit.incidents.filter {
+            (toolFilter == nil || $0.tool == toolFilter) && (categoryFilter == nil || $0.threat.category == categoryFilter)
+        }
+        return LumenPanel("最近的危险操作", code: "RECENT", trailing: AnyView(filterChips)) {
+            if filtered.isEmpty {
+                VStack(spacing: Lumen.Metrics.s2) {
+                    Image(systemName: audit.incidents.isEmpty ? "checkmark.shield" : "line.3.horizontal.decrease.circle")
+                        .font(.system(size: 28, weight: .light))
+                        .foregroundStyle(audit.incidents.isEmpty ? Lumen.Palette.activeInk : Lumen.Palette.textGhost)
+                    Text(L10n.text(audit.incidents.isEmpty ? "近 7 天没有发现 AI 危险操作" : "没有符合筛选条件的记录"))
+                        .font(Lumen.Typo.heading())
+                        .foregroundStyle(Lumen.Palette.textMuted)
+                    if audit.incidents.isEmpty {
+                        Text(L10n.text("AI Lock 会持续留意 AI 读取密钥、添加开机自启、获取管理员权限、运行下载的程序等操作。"))
+                            .font(Lumen.Typo.caption())
+                            .foregroundStyle(Lumen.Palette.textFaint)
+                            .multilineTextAlignment(.center)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, Lumen.Metrics.s6)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(filtered.prefix(visibleLimit)) { incident in
+                        ThreatIncidentRow(incident: incident, expanded: expanded == incident.id) {
+                            expanded = expanded == incident.id ? nil : incident.id
+                        }
+                        if incident.id != filtered.prefix(visibleLimit).last?.id {
+                            Divider().overlay(Lumen.Palette.hairlineSoft)
+                        }
+                    }
+                    if filtered.count > visibleLimit {
+                        Button(L10n.format("显示更多（还有 %{0} 条）", arguments: [String(filtered.count - visibleLimit)])) { visibleLimit += 20 }
+                            .lumenButton(.plain, compact: true)
+                            .padding(.top, Lumen.Metrics.s2)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var filterChips: some View {
+        HStack(spacing: 6) {
+            if let toolFilter {
+                chip(toolFilter) { self.toolFilter = nil }
+            }
+            if let categoryFilter {
+                chip(L10n.text(categoryFilter.title)) { self.categoryFilter = nil }
+            }
+        }
+    }
+
+    private func chip(_ title: String, clear: @escaping () -> Void) -> some View {
+        Button(action: clear) {
+            HStack(spacing: 4) {
+                Text(title).font(.system(size: 10.5 * Lumen.scale, weight: .medium))
+                Image(systemName: "xmark").font(.system(size: 8, weight: .bold))
+            }
+            .foregroundStyle(Lumen.Palette.activeInk)
+            .padding(.horizontal, 8)
+            .frame(height: 20)
+            .background(Lumen.Palette.activeWash, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(L10n.text("清除筛选"))
+    }
+}
+
+private struct ThreatIncidentRow: View {
+    let incident: AuditThreatIncident
+    let expanded: Bool
+    let onToggle: () -> Void
+
+    private var high: Bool { incident.threat.level == .high }
+    private var outcomeTone: PillTone {
+        switch incident.outcome {
+        case .blocked: return .active
+        case .allowed: return .caution
+        case .recorded: return .neutral
+        }
+    }
+    private var outcomeSymbol: String {
+        switch incident.outcome {
+        case .blocked: return "hand.raised.fill"
+        case .allowed: return "arrow.right"
+        case .recorded: return "doc.text"
+        }
+    }
+    private var time: String {
+        Calendar.current.isDateInToday(incident.date)
+            ? incident.date.formatted(date: .omitted, time: .shortened)
+            : incident.date.formatted(.dateTime.month().day().hour().minute().locale(appLocale))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: high ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(high ? Lumen.Palette.danger : Lumen.Palette.caution)
+                    .frame(width: 22)
+                    .help(L10n.text(incident.threat.level.title))
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(incident.tool)
+                            .font(.system(size: 12.5 * Lumen.scale, weight: .semibold))
+                            .foregroundStyle(Lumen.Palette.text)
+                        Text(L10n.text(incident.threat.title))
+                            .font(.system(size: 12.5 * Lumen.scale))
+                            .foregroundStyle(Lumen.Palette.text)
+                        if incident.count > 1 {
+                            Text("×\(incident.count)")
+                                .font(Lumen.Typo.mono(10.5))
+                                .foregroundStyle(Lumen.Palette.textFaint)
+                        }
+                    }
+                    .lineLimit(1)
+                    Text(L10n.text(incident.threat.risk))
+                        .font(Lumen.Typo.caption())
+                        .foregroundStyle(Lumen.Palette.textMuted)
+                        .lineLimit(expanded ? nil : 1)
+                }
+                Spacer(minLength: Lumen.Metrics.s2)
+                Pill(incident.records[0].outcomeTitle, tone: outcomeTone, symbol: outcomeSymbol)
+                Text(time)
+                    .font(Lumen.Typo.mono(10.5))
+                    .foregroundStyle(Lumen.Palette.textFaint)
+                    .frame(minWidth: 64, alignment: .trailing)
+                Button(L10n.text(expanded ? "收起" : "详情"), action: onToggle)
+                    .lumenButton(.secondary, icon: expanded ? "chevron.up" : "chevron.down", compact: true)
+            }
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onToggle)
+
+            if expanded {
+                VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
+                    if incident.count > 1, let first = incident.records.last {
+                        Text(L10n.format("这是 %{0} 次同类操作中最近的一次（从 %{1} 开始），其余记录可在「全部记录」中查看。",
+                                         arguments: [String(incident.count), first.date.formatted(date: .omitted, time: .shortened)]))
+                            .font(Lumen.Typo.caption())
+                            .foregroundStyle(Lumen.Palette.textMuted)
+                    }
+                    AuditEventDetail(record: incident.records[0])
+                }
+                .padding(14)
+                .background(Lumen.Palette.sunken, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .padding(.leading, 34)
+                .padding(.bottom, 12)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// MARK: - 全部记录（高级视图）
+//  原安全活动页的筛选语义、导出字段、核实标记、免责说明全部保持原样。
+// ============================================================================
+
+private struct AIActivityAdvancedView: View {
+    let onBack: () -> Void
     private enum Section: String, CaseIterable, Identifiable {
-        case overview = "概览", ai = "AI 调用", system = "安全时间线", apps = "应用与网络", files = "文件记录"
+        case files = "文件记录", ai = "AI 调用", system = "安全时间线", apps = "应用与网络"
         var id: String { rawValue }
     }
     @ObservedObject private var localizationState = LumenLanguageState.shared
     @ObservedObject private var audit = AuditExtensionClient.shared
     @ObservedObject private var extensions = SystemExtensionController.shared
-    @ObservedObject private var aiUsage = AIUsageTracker.shared
     @ObservedObject private var agentEvents = AgentHookStore.shared
     @ObservedObject private var timeline = SecurityTimeline.shared
     @ObservedObject private var telemetry = ProcessTelemetryClient.shared
     @StateObject private var activity = SecurityActivityMonitor()
     @State private var securityFilter = "全部"
-    @State private var section: Section = .overview
+    @State private var section: Section = .files
     private static let securityFilters: [(title: String, kinds: Set<String>)] = [
         ("全部", []),
         ("登录与会话", ["login", "session", "authentication", "ssh", "screenshare"]),
@@ -43,8 +638,6 @@ struct LumenFileActivityView: View {
     @State private var frozen: [FileAuditRecord] = []
     @State private var exportError = ""
     @State private var showingNotes = false
-    @State private var exceptionsDraft = ""
-    @State private var confirmEnforce = false
     private static let visibleRowLimit = 200
 
     private static let operations = ["全部操作", "打开 / 可能读取", "创建", "修改", "删除", "移动", "复制 / 克隆 / 链接", "进程行为", "拦截 / 演练"]
@@ -94,26 +687,13 @@ struct LumenFileActivityView: View {
         } message: {
             Text(L10n.text("删除本地事件和核实标记。采集会继续，已导出的文件不会删除。"))
         }
-        .alert(L10n.text("开启拦截？"), isPresented: $confirmEnforce) {
-            Button(L10n.text("取消"), role: .cancel) {}
-            Button(L10n.text("开启拦截")) {
-                var settings = audit.protection
-                settings.mode = .enforce
-                audit.updateProtection(settings)
-            }
-        } message: {
-            Text(L10n.text("AI 进程树中的程序（包括它启动的 ssh、git、docker 等命令）访问所选位置时会收到“不允许操作”错误。建议先用演练模式确认影响。"))
-        }
-        .onAppear { exceptionsDraft = audit.protection.exceptions.joined(separator: "\n") }
-        .onAppear { if !audit.active && !audit.busy { audit.start(root: URL(fileURLWithPath: "/")) } }
-        .onAppear { ModuleBadgeCenter.shared.report(.files, audit.events.count) }
         .onAppear { if section == .apps { activity.start() }; telemetry.acquire("security") }
         .onDisappear { activity.stop(); telemetry.release("security") }
         .onChange(of: section) { _, next in
             if next == .apps { activity.start() } else { activity.stop() }
         }
         .moduleActivity(module: .files,
-                        onResume: { ModuleBadgeCenter.shared.report(.files, audit.events.count); activity.start(); telemetry.acquire("security") },
+                        onResume: { if section == .apps { activity.start() }; telemetry.acquire("security") },
                         onSuspend: { activity.stop(); telemetry.release("security") })
     }
 
@@ -121,62 +701,33 @@ struct LumenFileActivityView: View {
         UnitFormat.joined([audit.status, audit.historyStatus])
     }
 
-    private var overviewRiskEvents: some View {
-        LumenPanel("需要留意", code: "RECENT RISKS") {
-            let events = audit.events.filter { $0.sensitiveReason != nil }.prefix(5)
-            if events.isEmpty {
-                Text(L10n.text("目前没有待关注的风险事件。"))
-                    .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textMuted)
-            } else {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(events) { event in
-                        Button { selected = event.id } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: event.isAI ? "sparkles" : "exclamationmark.triangle")
-                                    .foregroundStyle(Lumen.Palette.cautionInk)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("\(event.application) · \(L10n.text(event.operation))")
-                                        .font(Lumen.Typo.dense()).foregroundStyle(Lumen.Palette.text)
-                                    Text(event.sensitiveReason.map(L10n.text) ?? event.path)
-                                        .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textMuted)
-                                        .lineLimit(1).truncationMode(.middle)
-                                }
-                                Spacer()
-                                Text(event.date.formatted(date: .omitted, time: .shortened))
-                                    .font(Lumen.Typo.mono(10)).foregroundStyle(Lumen.Palette.textFaint)
-                            }
-                            .padding(.vertical, 6)
-                            .contentShape(Rectangle())
-                        }.buttonStyle(.plain)
-                    }
-                }
-            }
-        }
-    }
-
     @ViewBuilder
     private func headerActions(_ records: [FileAuditRecord]) -> some View {
-        Menu {
-            Button(L10n.text(paused ? "继续显示" : "暂停显示")) {
-                if !paused { frozen = audit.events }
-                paused.toggle()
-            }
-            Button(L10n.text("导出 JSON…")) { exportRecords(records) }.disabled(records.isEmpty && activity.events.isEmpty && agentEvents.events.isEmpty && timeline.events.isEmpty)
-            Button(L10n.text("清空历史…")) { confirmClear = true }.disabled(audit.events.isEmpty && activity.events.isEmpty && agentEvents.events.isEmpty && timeline.events.isEmpty)
-            Divider()
-            Button(L10n.text("查询审计扩展")) { extensions.queryAudit() }.disabled(extensions.busy)
-            Button(L10n.text("安装 / 更新审计扩展")) { extensions.activateAudit() }.disabled(extensions.busy)
-            Button(L10n.text("打开完全磁盘访问设置")) {
-                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-                    NSWorkspace.shared.open(url)
+        HStack(spacing: Lumen.Metrics.s2) {
+            Button(L10n.text("返回概览"), action: onBack)
+                .lumenButton(.secondary, icon: "chevron.left")
+            Menu {
+                Button(L10n.text(paused ? "继续显示" : "暂停显示")) {
+                    if !paused { frozen = audit.events }
+                    paused.toggle()
                 }
+                Button(L10n.text("导出 JSON…")) { exportRecords(records) }.disabled(records.isEmpty && activity.events.isEmpty && agentEvents.events.isEmpty && timeline.events.isEmpty)
+                Button(L10n.text("清空历史…")) { confirmClear = true }.disabled(audit.events.isEmpty && activity.events.isEmpty && agentEvents.events.isEmpty && timeline.events.isEmpty)
+                Divider()
+                Button(L10n.text("查询审计扩展")) { extensions.queryAudit() }.disabled(extensions.busy)
+                Button(L10n.text("安装 / 更新审计扩展")) { extensions.activateAudit() }.disabled(extensions.busy)
+                Button(L10n.text("打开完全磁盘访问设置")) {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+            } label: {
+                Text(L10n.text("更多操作"))
             }
-        } label: {
-            Text(L10n.text("更多操作"))
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .buttonStyle(LumenButtonStyle(kind: .secondary))
         }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        .buttonStyle(LumenButtonStyle(kind: .secondary))
     }
 
     // ---------------------------------------------------------------- 内容
@@ -197,15 +748,6 @@ struct LumenFileActivityView: View {
                 .id(localizationState.revision)
 
                 switch section {
-                case .overview:
-                    scopeSummary(records)
-                    if !audit.active { inactiveNotice }
-                    if !audit.gaps.isEmpty { gapsNotice }
-                    if audit.filtered > 0 {
-                        NoticeBar(level: .info, text: L10n.format("全机审计只保留敏感路径访问和 AI 进程树的文件活动；扩展已过滤 %{0} 条其他事件，这不是丢失。", arguments: [String(audit.filtered)]))
-                    }
-                    overviewRiskEvents
-                    if let record = audit.events.first(where: { $0.id == selected }) { detailPanel(record) }
                 case .ai:
                     aiBehaviorPanel
                     filterPanel
@@ -217,6 +759,11 @@ struct LumenFileActivityView: View {
                 case .apps:
                     activityPanel
                 case .files:
+                    if !audit.active { inactiveNotice }
+                    if !audit.gaps.isEmpty { gapsNotice }
+                    if audit.filtered > 0 {
+                        NoticeBar(level: .info, text: L10n.format("全机审计只保留敏感路径访问和 AI 进程树的文件活动；扩展已过滤 %{0} 条其他事件，这不是丢失。", arguments: [String(audit.filtered)]))
+                    }
                     filterPanel
                     eventTable(records)
                     if let record = selectedRecord { detailPanel(record) }
@@ -224,12 +771,19 @@ struct LumenFileActivityView: View {
                 if !exportError.isEmpty {
                     NoticeBar(level: .danger, text: exportError)
                 }
+                notesDisclosure
             }
             .padding(.horizontal, Lumen.Metrics.pageInset)
             .padding(.bottom, Lumen.Metrics.s5)
         }
         .scrollContentBackground(.hidden)
         .background(Lumen.Palette.canvas)
+    }
+
+    private func detailPanel(_ record: FileAuditRecord) -> some View {
+        LumenPanel("选中事件详情", code: "DETAIL") {
+            AuditEventDetail(record: record)
+        }
     }
 
     private var aiBehaviorPanel: some View {
@@ -427,40 +981,6 @@ struct LumenFileActivityView: View {
         }
     }
 
-    // ---------------------------------------------------------------- 概览
-
-    private func scopeSummary(_ records: [FileAuditRecord]) -> some View {
-        HStack(spacing: Lumen.Metrics.s3) {
-            tile("采集状态", audit.active ? "进行中" : "未采集",
-                 tone: audit.active ? Lumen.Palette.activeInk : Lumen.Palette.cautionInk,
-                 symbol: audit.active ? "record.circle" : "pause.circle")
-            tile("事件总数", "\(audit.events.count)", symbol: "doc.text")
-            tile("AI 敏感访问", "\(audit.summary.aiSensitive)", tone: audit.summary.aiSensitive > 0 ? Lumen.Palette.cautionInk : Lumen.Palette.text,
-                 symbol: "exclamationmark.triangle")
-            tile("待核实风险操作", "\(audit.summary.unreviewed)", tone: audit.summary.unreviewed > 0 ? Lumen.Palette.cautionInk : Lumen.Palette.text,
-                 symbol: "checkmark.circle")
-            tile("当前显示", "\(records.count) / \(audit.events.count)", symbol: "line.3.horizontal.decrease")
-        }
-    }
-
-    private func tile(_ label: String, _ value: String, tone: Color = Lumen.Palette.text, symbol: String = "") -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 5) {
-                if !symbol.isEmpty {
-                    Image(systemName: symbol)
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(Lumen.Palette.textFaint)
-                }
-                MicroText(label)
-            }
-            MonoText(text: value, size: 15, weight: .light, color: tone)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .lumenPanel()
-    }
-
     private var inactiveNotice: some View {
         NoticeBar(level: .caution,
                   text: "文件审计需要安装审计扩展、在系统设置中批准，并为扩展开启完全磁盘访问。当前未采集文件事件；下方历史记录不代表正在监测。")
@@ -468,87 +988,6 @@ struct LumenFileActivityView: View {
 
     private var gapsNotice: some View {
         NoticeBar(level: .caution, text: audit.gaps.map { L10n.text($0) }.joined(separator: " · "))
-    }
-
-    // ---------------------------------------------------------------- 保护
-
-    private var protectionPanel: some View {
-        LumenPanel("敏感目录保护", code: "PROTECTION") {
-            VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
-                Text(L10n.text("对归属到 AI 进程树的程序，按策略拒绝其打开、复制、移动、链接或改写所选凭据位置，连接密钥代理或容器 socket，以及执行所选受限命令；其他程序不受影响。仅在 AI Lock 运行且文件审计开启时生效。"))
-                    .font(Lumen.Typo.caption())
-                    .foregroundStyle(Lumen.Palette.textMuted)
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: Lumen.Metrics.s3) {
-                    MicroText("模式")
-                    Picker("", selection: Binding(get: { audit.protection.mode }, set: { mode in
-                        if mode == .enforce { confirmEnforce = true; return }
-                        var settings = audit.protection
-                        settings.mode = mode
-                        audit.updateProtection(settings)
-                    })) {
-                        ForEach(AuditProtectionMode.allCases, id: \.self) { Text(L10n.text($0.title)).tag($0) }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 320)
-                    .id(localizationState.revision)
-                    Spacer(minLength: 0)
-                }
-                ForEach(AuditProtectedCategory.Kind.allCases, id: \.self) { kind in
-                    VStack(alignment: .leading, spacing: 5) {
-                        MicroText(kind.title)
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 2), alignment: .leading, spacing: 6) {
-                            ForEach(AuditProtectedCategory.allCases.filter { $0.kind == kind }) { category in
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Toggle(L10n.text(category.title), isOn: Binding(get: { audit.protection.categories.contains(category) }, set: { enabled in
-                                        var settings = audit.protection
-                                        settings.categories.removeAll { $0 == category }
-                                        if enabled { settings.categories.append(category) }
-                                        audit.updateProtection(settings)
-                                    }))
-                                    .toggleStyle(.checkbox)
-                                    .font(Lumen.Typo.dense())
-                                    if let note = category.note {
-                                        Text(L10n.text(note))
-                                            .font(Lumen.Typo.caption())
-                                            .foregroundStyle(Lumen.Palette.textFaint)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                            .padding(.leading, 20)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                VStack(alignment: .leading, spacing: 5) {
-                    MicroText("例外程序（每行一个绝对路径）")
-                    TextEditor(text: $exceptionsDraft)
-                        .font(Lumen.Typo.mono(10))
-                        .scrollContentBackground(.hidden)
-                        .frame(height: 48)
-                        .padding(4)
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Lumen.Palette.hairlineSoft))
-                    HStack(alignment: .top, spacing: Lumen.Metrics.s3) {
-                        Button(L10n.text("保存例外")) {
-                            var settings = audit.protection
-                            settings.exceptions = exceptionsDraft.split(whereSeparator: \.isNewline)
-                                .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-                            audit.updateProtection(settings)
-                        }
-                        .lumenButton(.secondary, compact: true)
-                        Text(L10n.text("默认例外 /usr/bin/ssh：SSH 认证需要读取密钥目录，移除后 AI 发起的 git push 等 SSH 操作会失败。"))
-                            .font(Lumen.Typo.caption())
-                            .foregroundStyle(Lumen.Palette.textFaint)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                Text(L10n.text(audit.protectionStatus))
-                    .font(Lumen.Typo.caption())
-                    .foregroundStyle(audit.protection.mode == .off ? Lumen.Palette.textMuted : Lumen.Palette.text)
-                NoticeBar(level: .caution, text: "拦截会让 AI 调用的命令在访问所选位置、连接所选 socket 或执行所选命令时失败，建议先用演练模式观察。通过其他应用间接打开文件（例如让访达或文本编辑打开）不在归属范围内；拒绝也不能撤销此前已经发生的读取。")
-            }
-        }
     }
 
     // ---------------------------------------------------------------- 筛选
@@ -679,154 +1118,6 @@ struct LumenFileActivityView: View {
         .lumenPanel()
     }
 
-    // ---------------------------------------------------------------- 详情
-
-    private func detailPanel(_ record: FileAuditRecord) -> some View {
-        LumenPanel("选中事件详情", code: "DETAIL") {
-            VStack(alignment: .leading, spacing: Lumen.Metrics.s3) {
-                VStack(alignment: .leading, spacing: 3) {
-                    DetailPair(key: "程序", value: "\(record.application) · PID \(record.pid)")
-                    DetailPair(key: "可执行文件", value: record.executable, mono: true)
-                    DetailPair(key: "操作", value: L10n.text(record.operation))
-                    DetailPair(key: "时间", value: record.date.formatted())
-                    DetailPair(key: record.isBehavior ? "目标" : "文件路径", value: record.path, mono: true)
-                    if let destination = record.destination {
-                        DetailPair(key: record.kind == "mount" ? "挂载来源" : "目标路径", value: destination, mono: true)
-                    }
-                    if let detail = record.detail {
-                        DetailPair(key: "详情", value: detail, mono: true)
-                    }
-                    if let cwd = record.processMetadata["cwd"] {
-                        DetailPair(key: "工作目录", value: cwd, mono: true)
-                    }
-                    if let tty = record.processMetadata["tty"] {
-                        DetailPair(key: "终端", value: tty, mono: true)
-                    }
-                    if let reason = record.sensitiveReason {
-                        DetailPair(key: "敏感规则", value: L10n.text(reason))
-                    }
-                    if record.kind == "auth" {
-                        DetailPair(key: "保护策略", value: L10n.text(record.decision == "denied" ? "已拒绝" : "演练：本应拒绝，实际已放行"))
-                        if let action = record.actionTitle {
-                            DetailPair(key: "系统动作", value: L10n.text(action))
-                        }
-                    }
-                }
-
-                if !record.processMetadata.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        MicroText("进程元数据")
-                        MonoText(text: record.processMetadata.filter { $0.key != "cwd" && $0.key != "tty" }.sorted { $0.key < $1.key }
-                            .map { $0.key + "=" + $0.value }.joined(separator: "  ·  "),
-                                 size: 10, color: Lumen.Palette.textMuted)
-                            .textSelection(.enabled)
-                    }
-                }
-
-                NoticeBar(level: .info, text: record.explanation, symbol: "info.circle")
-
-                VStack(alignment: .leading, spacing: 5) {
-                    MicroText("AI 关联")
-                    let evidence = record.aiEvidenceParts
-                    Text(L10n.format(evidence.template, arguments: evidence.arguments))
-                        .font(Lumen.Typo.caption())
-                        .foregroundStyle(Lumen.Palette.textMuted)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let usage = aiUsage.likelyMatch(for: record) {
-                        Text(L10n.format("可能关联的模型会话：%{0} · %{1} · %{2} tokens",
-                                         arguments: [usage.tool, usage.model, usage.totalTokens.formatted()]))
-                            .font(Lumen.Typo.caption())
-                            .foregroundStyle(Lumen.Palette.text)
-                        if let directory = usage.workingDirectory {
-                            MonoText(text: directory, size: 10, color: Lumen.Palette.textFaint)
-                        }
-                        Text(L10n.text("关联依据是工作目录与时间接近；这不能证明该模型直接执行了此文件操作。"))
-                            .font(Lumen.Typo.caption())
-                            .foregroundStyle(Lumen.Palette.textFaint)
-                    } else if record.isAI {
-                        Text(L10n.text("未找到可关联的本机模型用量记录；AI 程序标签与会话归属均为推测。"))
-                            .font(Lumen.Typo.caption())
-                            .foregroundStyle(Lumen.Palette.textFaint)
-                    }
-                }
-
-                if record.attribution?.rootKey != nil { networkFollowUps(record) }
-
-                Divider().overlay(Lumen.Palette.hairlineSoft)
-
-                AdaptiveGrid(minimum: 132, spacing: 8) {
-                    Button(L10n.text("定位文件")) {
-                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: record.path)])
-                    }.lumenButton(.secondary, compact: true)
-
-                    Button(L10n.text("定位程序")) {
-                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: record.executable)])
-                    }.lumenButton(.secondary, compact: true)
-
-                    Button(L10n.text("复制事件详情")) { copyDetails(record) }
-                        .lumenButton(.secondary, compact: true)
-
-                    Button(L10n.text("查看网络活动")) { _ = DashboardWindow.open(.network) }
-                        .lumenButton(.secondary, compact: true)
-
-                    Button(L10n.text("管理运行进程")) { _ = DashboardWindow.open(.processes) }
-                        .lumenButton(.secondary, compact: true)
-
-                    Button(L10n.text("标记已核实")) { audit.markReviewed(record) }
-                        .lumenButton(.secondary, compact: true)
-                        .disabled(audit.reviewed.contains(record.id))
-                }
-
-                Text(L10n.text("若访问不符合预期，可在进程管理中退出对应应用，并检查网络活动。退出应用不能撤销已经发生的读取；已核实只是人工标记，不表示事件安全。"))
-                    .font(Lumen.Typo.caption())
-                    .foregroundStyle(Lumen.Palette.textFaint)
-                    .fixedSize(horizontal: false, vertical: true)
-                if audit.protection.mode == .off || audit.protection.mode == .observe {
-                    Text(L10n.text("当前未开启拦截；可在上方「敏感目录保护」中开启。"))
-                        .font(Lumen.Typo.caption())
-                        .foregroundStyle(Lumen.Palette.textFaint)
-                }
-            }
-        }
-    }
-
-    private func networkFollowUps(_ record: FileAuditRecord) -> some View {
-        let followUps = AuditCorrelation.networkAfter(record, in: audit.network)
-        return VStack(alignment: .leading, spacing: 5) {
-            MicroText("访问后联网")
-            if followUps.isEmpty {
-                Text(L10n.text("访问后 2 分钟内未观察到同一 AI 进程树的新连接。每 2 秒采样一次，极短连接和已有长连接上的后续传输不会出现在这里。"))
-                    .font(Lumen.Typo.caption())
-                    .foregroundStyle(Lumen.Palette.textFaint)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
-                ForEach(followUps.prefix(8)) { connection in
-                    HStack(spacing: 8) {
-                        MonoText(text: "+\(Int(connection.date.timeIntervalSince(record.date)))s", size: 10, color: Lumen.Palette.textFaint)
-                            .frame(width: 44, alignment: .leading)
-                        Text("\(connection.application) · PID \(connection.pid)")
-                            .font(Lumen.Typo.caption())
-                            .foregroundStyle(Lumen.Palette.text)
-                            .lineLimit(1)
-                        MonoText(text: connection.protocolName + " " + connection.remote, size: 10, color: Lumen.Palette.textMuted)
-                            .textSelection(.enabled)
-                        if connection.isLoopback { Pill("本机回环", tone: .neutral) }
-                        Spacer(minLength: 0)
-                    }
-                }
-                if followUps.count > 8 {
-                    Text(L10n.format("另有 %{0} 条连接，可导出 JSON 查看。", arguments: [String(followUps.count - 8)]))
-                        .font(Lumen.Typo.caption())
-                        .foregroundStyle(Lumen.Palette.textFaint)
-                }
-                Text(L10n.text("同一 AI 进程树在访问后 2 分钟内建立的新连接，只说明时间先后，不能证明文件内容被发送。回环地址通常是本机代理或本地服务，真实目标不可见。"))
-                    .font(Lumen.Typo.caption())
-                    .foregroundStyle(Lumen.Palette.textFaint)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
     // ---------------------------------------------------------------- 说明
 
     private var notesDisclosure: some View {
@@ -866,23 +1157,7 @@ struct LumenFileActivityView: View {
         )
     }
 
-    // ---------------------------------------------------------------- 操作
-
-    private func copyDetails(_ record: FileAuditRecord) {
-        let details = [
-            record.date.formatted(),
-            record.application + " · PID " + record.pid,
-            record.executable,
-            L10n.text(record.operation),
-            record.path,
-            record.destination ?? "",
-            L10n.text(record.aiEvidence),
-            record.sensitiveReason.map { L10n.text($0) } ?? "",
-            L10n.text(record.explanation)
-        ].filter { !$0.isEmpty }.joined(separator: "\n")
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(details, forType: .string)
-    }
+    // ---------------------------------------------------------------- 导出
 
     private func exportRecords(_ records: [FileAuditRecord]) {
         let panel = NSSavePanel()
@@ -996,6 +1271,180 @@ struct LumenFileActivityView: View {
         }
     }
 }
+
+// ============================================================================
+// MARK: - 事件详情（首页「详情」与高级视图共用）
+// ============================================================================
+
+private struct AuditEventDetail: View {
+    let record: FileAuditRecord
+    @ObservedObject private var audit = AuditExtensionClient.shared
+    @ObservedObject private var aiUsage = AIUsageTracker.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Lumen.Metrics.s3) {
+            VStack(alignment: .leading, spacing: 3) {
+                DetailPair(key: "程序", value: "\(record.application) · PID \(record.pid)")
+                DetailPair(key: "可执行文件", value: record.executable, mono: true)
+                DetailPair(key: "操作", value: L10n.text(record.operation))
+                DetailPair(key: "时间", value: record.date.formatted())
+                DetailPair(key: record.isBehavior ? "目标" : "文件路径", value: record.path, mono: true)
+                if let destination = record.destination {
+                    DetailPair(key: record.kind == "mount" ? "挂载来源" : "目标路径", value: destination, mono: true)
+                }
+                if let detail = record.detail {
+                    DetailPair(key: "详情", value: detail, mono: true)
+                }
+                if let cwd = record.processMetadata["cwd"] {
+                    DetailPair(key: "工作目录", value: cwd, mono: true)
+                }
+                if let tty = record.processMetadata["tty"] {
+                    DetailPair(key: "终端", value: tty, mono: true)
+                }
+                if let reason = record.sensitiveReason {
+                    DetailPair(key: "敏感规则", value: L10n.text(reason))
+                }
+                if record.kind == "auth" {
+                    DetailPair(key: "保护策略", value: L10n.text(record.outcomeTitle))
+                    if let action = record.actionTitle {
+                        DetailPair(key: "系统动作", value: L10n.text(action))
+                    }
+                }
+            }
+
+            if !record.processMetadata.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    MicroText("进程元数据")
+                    MonoText(text: record.processMetadata.filter { $0.key != "cwd" && $0.key != "tty" }.sorted { $0.key < $1.key }
+                        .map { $0.key + "=" + $0.value }.joined(separator: "  ·  "),
+                             size: 10, color: Lumen.Palette.textMuted)
+                        .textSelection(.enabled)
+                }
+            }
+
+            NoticeBar(level: .info, text: record.explanation, symbol: "info.circle")
+
+            VStack(alignment: .leading, spacing: 5) {
+                MicroText("AI 关联")
+                let evidence = record.aiEvidenceParts
+                Text(L10n.format(evidence.template, arguments: evidence.arguments))
+                    .font(Lumen.Typo.caption())
+                    .foregroundStyle(Lumen.Palette.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let usage = aiUsage.likelyMatch(for: record) {
+                    Text(L10n.format("可能关联的模型会话：%{0} · %{1} · %{2} tokens",
+                                     arguments: [usage.tool, usage.model, usage.totalTokens.formatted()]))
+                        .font(Lumen.Typo.caption())
+                        .foregroundStyle(Lumen.Palette.text)
+                    if let directory = usage.workingDirectory {
+                        MonoText(text: directory, size: 10, color: Lumen.Palette.textFaint)
+                    }
+                    Text(L10n.text("关联依据是工作目录与时间接近；这不能证明该模型直接执行了此文件操作。"))
+                        .font(Lumen.Typo.caption())
+                        .foregroundStyle(Lumen.Palette.textFaint)
+                } else if record.isAI {
+                    Text(L10n.text("未找到可关联的本机模型用量记录；AI 程序标签与会话归属均为推测。"))
+                        .font(Lumen.Typo.caption())
+                        .foregroundStyle(Lumen.Palette.textFaint)
+                }
+            }
+
+            if record.attribution?.rootKey != nil { networkFollowUps }
+
+            Divider().overlay(Lumen.Palette.hairlineSoft)
+
+            AdaptiveGrid(minimum: 132, spacing: 8) {
+                Button(L10n.text("定位文件")) {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: record.path)])
+                }.lumenButton(.secondary, compact: true)
+
+                Button(L10n.text("定位程序")) {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: record.executable)])
+                }.lumenButton(.secondary, compact: true)
+
+                Button(L10n.text("复制事件详情")) { copyDetails() }
+                    .lumenButton(.secondary, compact: true)
+
+                Button(L10n.text("查看网络活动")) { _ = DashboardWindow.open(.network) }
+                    .lumenButton(.secondary, compact: true)
+
+                Button(L10n.text("管理运行进程")) { _ = DashboardWindow.open(.processes) }
+                    .lumenButton(.secondary, compact: true)
+
+                Button(L10n.text("标记已核实")) { audit.markReviewed(record) }
+                    .lumenButton(.secondary, compact: true)
+                    .disabled(audit.reviewed.contains(record.id))
+            }
+
+            Text(L10n.text("若访问不符合预期，可在进程管理中退出对应应用，并检查网络活动。退出应用不能撤销已经发生的读取；已核实只是人工标记，不表示事件安全。"))
+                .font(Lumen.Typo.caption())
+                .foregroundStyle(Lumen.Palette.textFaint)
+                .fixedSize(horizontal: false, vertical: true)
+            if audit.protection.mode == .off || audit.protection.mode == .observe {
+                Text(L10n.text("当前未开启拦截；可在 AI 活动首页或设置 › AI 活动中更改防护方式。"))
+                    .font(Lumen.Typo.caption())
+                    .foregroundStyle(Lumen.Palette.textFaint)
+            }
+        }
+    }
+
+    private var networkFollowUps: some View {
+        let followUps = AuditCorrelation.networkAfter(record, in: audit.network)
+        return VStack(alignment: .leading, spacing: 5) {
+            MicroText("访问后联网")
+            if followUps.isEmpty {
+                Text(L10n.text("访问后 2 分钟内未观察到同一 AI 进程树的新连接。每 2 秒采样一次，极短连接和已有长连接上的后续传输不会出现在这里。"))
+                    .font(Lumen.Typo.caption())
+                    .foregroundStyle(Lumen.Palette.textFaint)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ForEach(followUps.prefix(8)) { connection in
+                    HStack(spacing: 8) {
+                        MonoText(text: "+\(Int(connection.date.timeIntervalSince(record.date)))s", size: 10, color: Lumen.Palette.textFaint)
+                            .frame(width: 44, alignment: .leading)
+                        Text("\(connection.application) · PID \(connection.pid)")
+                            .font(Lumen.Typo.caption())
+                            .foregroundStyle(Lumen.Palette.text)
+                            .lineLimit(1)
+                        MonoText(text: connection.protocolName + " " + connection.remote, size: 10, color: Lumen.Palette.textMuted)
+                            .textSelection(.enabled)
+                        if connection.isLoopback { Pill("本机回环", tone: .neutral) }
+                        Spacer(minLength: 0)
+                    }
+                }
+                if followUps.count > 8 {
+                    Text(L10n.format("另有 %{0} 条连接，可导出 JSON 查看。", arguments: [String(followUps.count - 8)]))
+                        .font(Lumen.Typo.caption())
+                        .foregroundStyle(Lumen.Palette.textFaint)
+                }
+                Text(L10n.text("同一 AI 进程树在访问后 2 分钟内建立的新连接，只说明时间先后，不能证明文件内容被发送。回环地址通常是本机代理或本地服务，真实目标不可见。"))
+                    .font(Lumen.Typo.caption())
+                    .foregroundStyle(Lumen.Palette.textFaint)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func copyDetails() {
+        let details = [
+            record.date.formatted(),
+            record.application + " · PID " + record.pid,
+            record.executable,
+            L10n.text(record.operation),
+            record.path,
+            record.destination ?? "",
+            L10n.text(record.aiEvidence),
+            record.sensitiveReason.map { L10n.text($0) } ?? "",
+            L10n.text(record.explanation)
+        ].filter { !$0.isEmpty }.joined(separator: "\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(details, forType: .string)
+    }
+}
+
+// ============================================================================
+// MARK: - 应用与网络活动采样
+// ============================================================================
 
 private struct SecurityActivityEvent: Identifiable {
     let id = UUID()
@@ -1185,7 +1634,7 @@ private struct FileEventRow: View {
                         Pill(label, tone: record.sensitiveReason == nil ? .neutral : .caution)
                     }
                     if record.kind == "auth" {
-                        Pill(record.decision == "denied" ? "已拦截" : "演练拦截", tone: record.decision == "denied" ? .danger : .caution)
+                        Pill(record.outcomeTitle, tone: record.threatOutcome == .blocked ? .danger : .caution)
                     }
                     if correlated { Pill("访问后联网", tone: .caution, symbol: "network") }
                     if let reason = record.sensitiveReason { Pill(reason, tone: .caution) }

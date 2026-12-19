@@ -214,6 +214,16 @@ final class ProcessTelemetryClient: ObservableObject {
     }
 }
 
+/// A standing "always allow" answer for one AI tool and one protection rule. It lives in the app, not in the policy:
+/// the extension still asks, and the app answers at once without showing the prompt.
+struct AuditAllowRule: Codable, Equatable, Identifiable {
+    let tool: String
+    let rule: String
+    /// The plain-language action shown in Settings ("访问你的 SSH 密钥").
+    let title: String
+    var id: String { tool + "\n" + rule }
+}
+
 /// Connects only after an explicit UI action. Both peers require the same Team ID.
 final class AuditExtensionClient: ObservableObject {
     static let shared = AuditExtensionClient()
@@ -233,17 +243,19 @@ final class AuditExtensionClient: ObservableObject {
     struct Summary: Equatable {
         var aiSensitive = 0
         var denied = 0
-        var unreviewed = 0
         var executables: [String] = []
-        var aiRiskByApplication: [String: Int] = [:]
     }
     @Published private(set) var summary = Summary()
+    /// AI risky actions merged into incidents, newest first; rebuilt with the summary, never per render.
+    @Published private(set) var incidents: [AuditThreatIncident] = []
     @Published private(set) var historyStatus = "本地历史加载中"
     @Published private(set) var protection: AuditProtectionSettings
     @Published private(set) var protectionStatus = "敏感目录保护未启用"
     /// "Ask" mode requests waiting for an answer, oldest first; the extension answers on its own at `respondBy`.
     @Published private(set) var prompts: [AuditPrompt] = []
+    @Published private(set) var alwaysAllowed: [AuditAllowRule] = []
     private static let protectionKey = "audit.protection.v1"
+    private static let alwaysAllowKey = "audit.alwaysAllow.v1"
     private let historyQueue = DispatchQueue(label: "com.laogu.ailock.audit-history")
     private let historyURL: URL
     private let defaults: UserDefaults
@@ -255,6 +267,7 @@ final class AuditExtensionClient: ObservableObject {
         self.historyURL = historyURL
         self.defaults = defaults
         protection = defaults.data(forKey: Self.protectionKey).flatMap { try? JSONDecoder().decode(AuditProtectionSettings.self, from: $0) } ?? AuditProtectionSettings()
+        alwaysAllowed = defaults.data(forKey: Self.alwaysAllowKey).flatMap { try? JSONDecoder().decode([AuditAllowRule].self, from: $0) } ?? []
         protectionStatus = protection.mode == .off ? "敏感目录保护未启用" : "文件审计未连接；保护未生效"
         do {
             if FileManager.default.fileExists(atPath: historyURL.path) {
@@ -289,14 +302,11 @@ final class AuditExtensionClient: ObservableObject {
         for record in events {
             if record.isAI && record.sensitiveReason != nil { next.aiSensitive += 1 }
             if record.decision == "denied" { next.denied += 1 }
-            if record.sensitiveReason != nil && !reviewed.contains(record.id) { next.unreviewed += 1 }
-            if record.isAI, record.sensitiveReason != nil {
-                next.aiRiskByApplication[record.application, default: 0] += 1
-            }
             executables.insert(record.executable)
         }
         next.executables = executables.sorted()
         if next != summary { summary = next }
+        incidents = AuditThreatDigest.incidents(events)
     }
     func clearHistory() { clearedAt = Date(); events = []; network = []; correlated = []; gaps = []; reviewed = []; filtered = 0; pendingFiltered = 0; summarize(); persist() }
     func markReviewed(_ record: FileAuditRecord) { reviewed.insert(record.id); summarize(); persist() }
@@ -348,6 +358,27 @@ final class AuditExtensionClient: ObservableObject {
         prompts.removeAll { $0.id == prompt.id }
         guard let connection, let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in }) as? AILockAuditIPC else { return }
         proxy.answerPrompt(prompt.id, allow: allow, remember: remember) { _, _ in }
+    }
+
+    /// Allows this request and every later one from the same AI tool under the same rule, across restarts. Queued
+    /// requests that the new rule covers are answered too.
+    func alwaysAllow(_ prompt: AuditPrompt) {
+        let rule = AuditAllowRule(tool: prompt.application, rule: prompt.rule, title: prompt.threat.title)
+        if !alwaysAllowed.contains(rule) { alwaysAllowed.append(rule); saveAlwaysAllowed() }
+        for queued in [prompt] + prompts.filter({ $0.id != prompt.id }) where allowsAlways(queued) { answer(queued, allow: true, remember: true) }
+    }
+
+    func removeAlwaysAllow(_ rule: AuditAllowRule) {
+        alwaysAllowed.removeAll { $0 == rule }
+        saveAlwaysAllowed()
+    }
+
+    private func allowsAlways(_ prompt: AuditPrompt) -> Bool {
+        alwaysAllowed.contains { $0.tool == prompt.application && $0.rule == prompt.rule }
+    }
+
+    private func saveAlwaysAllowed() {
+        if let data = try? JSONEncoder().encode(alwaysAllowed) { defaults.set(data, forKey: Self.alwaysAllowKey) }
     }
 
     // MARK: Connection
@@ -470,7 +501,9 @@ final class AuditExtensionClient: ObservableObject {
                 if let record = NetworkAuditRecord(event), accepted(record.date), knownNetwork.insert(record.id).inserted { newNetwork.append(record) }
                 newLines.append("network · PID \(event["pid"] ?? "?") · \(event["protocol"] ?? "") \(event["remote"] ?? "")")
             case "auth-prompt":
-                if let prompt = AuditPrompt(event), prompt.respondBy > Date(), !prompts.contains(where: { $0.id == prompt.id }) { prompts.append(prompt) }
+                if let prompt = AuditPrompt(event), prompt.respondBy > Date(), !prompts.contains(where: { $0.id == prompt.id }) {
+                    if allowsAlways(prompt) { answer(prompt, allow: true, remember: true) } else { prompts.append(prompt) }
+                }
             case "auth-prompt-closed":
                 if let id = event["promptID"] as? String, prompts.contains(where: { $0.id == id }) { prompts.removeAll { $0.id == id } }
             default:

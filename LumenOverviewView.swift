@@ -440,6 +440,8 @@ struct AuditSummaryCard: View {
     @ObservedObject private var audit = AuditExtensionClient.shared
 
     var body: some View {
+        let stats = AuditThreatStats(audit.incidents)
+        let protecting = audit.active && audit.protection.mode != .off
         Button {
             _ = DashboardWindow.open(.files)
         } label: {
@@ -448,24 +450,22 @@ struct AuditSummaryCard: View {
                     Label(L10n.text("AI 活动"), systemImage: "sparkles.rectangle.stack")
                         .font(.system(size: 13, weight: .semibold))
                     Spacer()
-                    StatusDot(tone: audit.active ? .active : .caution, size: 6)
-                    Text(L10n.text(audit.active ? "进行中" : "未采集"))
+                    StatusDot(tone: protecting ? .active : (audit.active ? .caution : .danger), size: 6)
+                    Text(L10n.text(protecting ? "防护中" : (audit.active ? "防护已关闭" : "未运行")))
                     Image(systemName: "chevron.right")
                 }
                 HStack(spacing: 4) {
-                    count("AI 敏感访问", audit.summary.aiSensitive, Lumen.Palette.cautionInk)
-                    count("已拦截", audit.summary.denied, Lumen.Palette.danger)
-                    count("待核实风险操作", audit.summary.unreviewed, Lumen.Palette.cautionInk)
-                    count("事件总数", audit.events.count, Lumen.Palette.text)
+                    count("今日危险操作", stats.today.total, Lumen.Palette.dangerInk)
+                    count("今日已拦截", stats.today.blocked, Lumen.Palette.activeInk)
+                    count("今日已放行", stats.today.allowed, Lumen.Palette.cautionInk)
+                    count("近 7 天", stats.week.total, Lumen.Palette.text)
                 }
-                if !audit.summary.aiRiskByApplication.isEmpty {
+                if !stats.tools.isEmpty {
                     HStack(spacing: 8) {
                         Text(L10n.text("AI 风险来源"))
                             .foregroundStyle(Lumen.Palette.textMuted)
-                        ForEach(audit.summary.aiRiskByApplication.sorted { lhs, rhs in
-                            lhs.value == rhs.value ? lhs.key < rhs.key : lhs.value > rhs.value
-                        }.prefix(3), id: \.key) { item in
-                            Text("\(item.key) · \(item.value)")
+                        ForEach(stats.tools.prefix(3), id: \.name) { tool in
+                            Text("\(tool.name) · \(tool.count)")
                                 .foregroundStyle(Lumen.Palette.cautionInk)
                                 .lineLimit(1)
                         }

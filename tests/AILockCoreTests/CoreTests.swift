@@ -252,7 +252,7 @@ final class CoreTests: XCTestCase {
 
     func testProtectionPolicyDecisionsAndValidation() throws {
         var settings = AuditProtectionSettings()
-        XCTAssertEqual(settings.mode, .off)
+        XCTAssertEqual(settings.mode, .ask, "New installs ask before protected access")
         settings.mode = .enforce
         let policy = try settings.policy(home: "/Users/test").validated()
         XCTAssertTrue(policy.protects("/Users/test/.ssh/id_ed25519"))
@@ -625,5 +625,56 @@ final class CoreTests: XCTestCase {
         let transaction = FilterConfigurationTransaction<Int>(read: { $0(.success(stored)) }, save: { _, done in stored = 99; saves += 1; done(nil) }, canRestore: { $0 != 99 })
         transaction.apply(change: { $0 + 1 }) { if case .failure(let error) = $0 { message = error.localizedDescription } }
         XCTAssertEqual(saves, 1); XCTAssertEqual(stored, 99); XCTAssertTrue(message.contains("其他来源改变"))
+    }
+
+    func testPlainLanguageThreatsIncidentsAndStats() {
+        let now = Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: Date())!
+        func event(_ kind: String, path: String, age: Double, pid: Int = 7, decision: String? = nil, authEvent: String? = nil) -> FileAuditRecord {
+            var payload: [String: Any] = ["eventID": UUID().uuidString, "kind": kind, "path": path, "executable": "/bin/cat",
+                                          "receivedAt": now.addingTimeInterval(-age).timeIntervalSince1970, "pid": pid, "attribution": "descendant",
+                                          "aiRootKey": "1@1", "aiRootExecutable": "/Users/test/.local/share/claude/versions/2.0.1", "lineage": ["2.0.1", "zsh", "cat"]]
+            if let decision { payload["decision"] = decision }
+            if let authEvent { payload["authEvent"] = authEvent }
+            return FileAuditRecord(payload)!
+        }
+        XCTAssertEqual(AuditAIRules.displayName(executable: "/Users/test/.local/share/claude/versions/2.0.1"), "Claude Code")
+        XCTAssertEqual(AuditAIRules.displayName(executable: "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper (Plugin).app/Contents/MacOS/Cursor Helper (Plugin)"), "Cursor")
+        XCTAssertEqual(AuditAIRules.displayName(executable: "/opt/homebrew/bin/node", lineage: ["node"]), "node", "Unknown tools keep their program name")
+
+        let ssh = event("open", path: "/Users/test/.ssh/id_rsa", age: 10)
+        XCTAssertEqual(ssh.threat?.title, "访问你的 SSH 密钥")
+        XCTAssertEqual(ssh.threat?.level, .high)
+        XCTAssertEqual(ssh.aiTool, "Claude Code")
+        XCTAssertEqual(ssh.threatOutcome, .recorded)
+        XCTAssertEqual(event("open", path: "/Users/test/project/.env", age: 10).threat?.level, .suspicious)
+        XCTAssertEqual(event("listing", path: "/Users/test/.ssh", age: 10).threat?.title, "查看密钥文件夹里有什么", "The behaviour wins over the folder it touched")
+        XCTAssertEqual(event("auth", path: "/Users/test/.gnupg/S.gpg-agent", age: 10, decision: "denied", authEvent: "uipc_connect").threat?.title, "借用你的密钥代理")
+        XCTAssertNil(event("open", path: "/Users/test/project/main.swift", age: 10).threat, "Ordinary files are not threats")
+        XCTAssertEqual(event("auth", path: "/Users/test/Library/LaunchAgents/x.plist", age: 10, decision: "denied", authEvent: "create").threat?.title, "改动开机自启动项",
+                       "Write-only folders carry no path reason of their own")
+        XCTAssertEqual(event("auth", path: "/Applications/AILock.app/Contents/MacOS/AILock", age: 10, decision: "denied", authEvent: "signal").threat?.category, .tampering)
+        XCTAssertEqual(event("auth", path: "/Users/test/.ssh/id_rsa", age: 10, decision: "user-denied", authEvent: "open").threatOutcome, .blocked)
+        XCTAssertEqual(event("auth", path: "/Users/test/.ssh/id_rsa", age: 10, decision: "timeout-allowed", authEvent: "open").threatOutcome, .allowed)
+        let human = FileAuditRecord(["eventID": UUID().uuidString, "kind": "open", "path": "/Users/test/.ssh/id_rsa", "executable": "/bin/cat",
+                                     "receivedAt": now.timeIntervalSince1970, "pid": 3, "attribution": "none", "lineage": ["cat"]])!
+        XCTAssertNil(human.threat, "Only AI process trees are counted")
+
+        // A burst merges into one incident; the open that follows an answered request is the same access, not a second one.
+        let allowed = event("auth", path: "/Users/test/.ssh/id_rsa", age: 30, pid: 9, decision: "user-allowed", authEvent: "open")
+        let followingOpen = event("open", path: "/Users/test/.ssh/id_rsa", age: 29, pid: 9)
+        let burst = (0..<5).map { event("open", path: "/Users/test/.ssh/key\($0)", age: Double(100 + $0)) }
+        let older = event("open", path: "/Users/test/.ssh/id_rsa", age: 3 * 86400)
+        let incidents = AuditThreatDigest.incidents(([followingOpen, allowed] + burst + [older]).sorted { $0.date > $1.date })
+        XCTAssertEqual(incidents.map(\.count), [1, 5, 1])
+        XCTAssertEqual(incidents.map(\.outcome), [.allowed, .recorded, .recorded])
+
+        let stats = AuditThreatStats(incidents, now: now)
+        XCTAssertEqual(stats.today, AuditThreatStats.Counts(blocked: 0, allowed: 1, recorded: 1))
+        XCTAssertEqual(stats.week.total, 3)
+        XCTAssertEqual(stats.days.count, 7)
+        XCTAssertEqual(stats.days.last?.counts.total, 2)
+        XCTAssertEqual(stats.tools, [AuditThreatStats.Tool(name: "Claude Code", count: 3, high: 3)])
+        XCTAssertEqual(stats.categories.map(\.category), [.credentials])
+        XCTAssertEqual(stats.unblockedHighToday, 2)
     }
 }

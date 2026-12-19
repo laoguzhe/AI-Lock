@@ -145,6 +145,18 @@ enum AuditAIRules {
     static let environmentMarkers: Set<String> = ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID",
         "CURSOR_TRACE_ID", "CURSOR_AGENT", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "GEMINI_CLI", "OPENCODE"]
     static func environmentMarker(name: String) -> Bool { environmentMarkers.contains(name) }
+    private static let toolNames: [(keyword: String, name: String)] = [("claude", "Claude Code"), ("codex", "Codex"), ("gemini", "Gemini CLI"), ("copilot", "Copilot"),
+        ("cursor", "Cursor"), ("windsurf", "Windsurf"), ("opencode", "OpenCode"), ("ollama", "Ollama"), ("chatgpt", "ChatGPT"), ("lm studio", "LM Studio"),
+        ("lmstudio", "LM Studio"), ("trae", "Trae")]
+    /// The AI tool as people know it: an app bundle keeps its own name, a command-line tool gets its product name.
+    static func displayName(executable: String, lineage: [String] = []) -> String {
+        if let app = executable.split(separator: "/").first(where: { $0.lowercased().hasSuffix(".app") && matches(String($0)) }) { return String(app.dropLast(4)) }
+        for candidate in [executable] + lineage {
+            let lowered = candidate.lowercased()
+            if let match = toolNames.first(where: { lowered.contains($0.keyword) }) { return match.name }
+        }
+        return FileAuditRecord.applicationName(for: executable)
+    }
     static func evidence(executable: String, signingID: String, script: String?, environment: String? = nil) -> String? {
         if matches(executable) { return "executable" }
         if matches(signingID) { return "signingID" }
@@ -474,6 +486,254 @@ struct FileAuditRecord: Identifiable, Codable {
     }
 }
 
+// MARK: - Plain-language threats
+
+enum AuditThreatCategory: String, CaseIterable {
+    case credentials, persistence, privilege, execution, tampering, other
+    var title: String {
+        switch self {
+        case .credentials: return "密钥与隐私"
+        case .persistence: return "开机自启与配置"
+        case .privilege: return "管理员权限"
+        case .execution: return "下载与运行"
+        case .tampering: return "干扰其他程序"
+        case .other: return "其他"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .credentials: return "key.fill"
+        case .persistence: return "power.circle.fill"
+        case .privilege: return "lock.open.fill"
+        case .execution: return "arrow.down.app.fill"
+        case .tampering: return "bolt.shield.fill"
+        case .other: return "ellipsis.circle.fill"
+        }
+    }
+}
+
+enum AuditThreatLevel: Int, Comparable {
+    case suspicious = 1, high = 2
+    static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
+    var title: String { self == .high ? "高危" : "可疑" }
+}
+
+enum AuditThreatOutcome: String, CaseIterable {
+    case blocked, allowed, recorded
+    var title: String {
+        switch self {
+        case .blocked: return "已拦截"
+        case .allowed: return "已放行"
+        case .recorded: return "仅记录"
+        }
+    }
+}
+
+/// What an AI event means for someone who does not read paths and process trees. Heuristic like the rules it
+/// is built on: it names the likely risk, it does not prove intent.
+struct AuditThreat: Equatable {
+    let category: AuditThreatCategory
+    let level: AuditThreatLevel
+    /// Verb phrase without a subject ("访问你的 SSH 密钥"); the UI puts the AI tool's name in front.
+    let title: String
+    /// One sentence on why it matters.
+    let risk: String
+    init(_ category: AuditThreatCategory, _ level: AuditThreatLevel, _ title: String, _ risk: String) {
+        self.category = category; self.level = level; self.title = title; self.risk = risk
+    }
+    static let protectedLocation = AuditThreat(.other, .high, "访问受保护的位置", "这个位置在你的保护名单里。")
+
+    static func assess(_ record: FileAuditRecord) -> AuditThreat? {
+        guard record.isAI, record.sensitiveReason != nil || record.kind == "auth" else { return nil }
+        let path = record.path.lowercased()
+        let name = URL(fileURLWithPath: path).lastPathComponent
+        // What the process did says more than where: listing ~/.ssh or connecting to gpg-agent is not reading a key.
+        let behaviorKind: String?
+        if record.kind == "auth" {
+            switch record.action {
+            case "exec"?: behaviorKind = "exec"
+            case "uipc_connect"?: behaviorKind = "socket"
+            case let action? where FileAuditRecord.tamperActions.contains(action): behaviorKind = "tamper"
+            default: behaviorKind = nil
+            }
+        } else {
+            behaviorKind = AuditPathRules.behaviorKinds.contains(record.kind) ? record.kind : nil
+        }
+        // Protected write-only folders and AI Lock's own files carry no path reason of their own.
+        let reason = behaviorKind.flatMap { AuditPathRules.behaviorReason(kind: $0, path: record.path) }
+            ?? record.sensitiveReason ?? AuditPathRules.persistenceReason(path: record.path)
+        switch reason {
+        case "密钥目录"?:
+            return path.contains("/.gnupg")
+                ? AuditThreat(.credentials, .high, "访问你的 GPG 密钥", "GPG 密钥用来签名和解密，被拿走后别人可以冒充你签名或读取加密内容。")
+                : AuditThreat(.credentials, .high, "访问你的 SSH 密钥", "SSH 密钥用来登录服务器和代码仓库，被拿走后别人可以冒充你登录。")
+        case "钥匙串目录"?: return AuditThreat(.credentials, .high, "访问钥匙串", "钥匙串里保存着网站、Wi-Fi 和应用的密码。")
+        case "云服务 / 容器凭据目录"?:
+            return path.contains("/.docker") || path.contains("/.kube")
+                ? AuditThreat(.credentials, .high, "访问容器与集群凭据", "这些凭据能直接操作你的镜像仓库和 Kubernetes 集群。")
+                : AuditThreat(.credentials, .high, "访问云服务账号凭据", "这些凭据能直接操作你的云服务器、存储和账单。")
+        case "可能含凭据"?:
+            return name == ".env" || name.hasPrefix(".env.")
+                ? AuditThreat(.credentials, .suspicious, "读取 .env 配置文件", "这类文件常含数据库密码和 API 密钥；编程时读取它也很常见。")
+                : AuditThreat(.credentials, .high, "访问凭据文件", "这个文件里可能直接保存着密码或访问令牌。")
+        case "浏览器登录 / 会话 / 历史数据"?: return AuditThreat(.credentials, .high, "访问浏览器的登录数据", "里面有网站的登录状态、保存的密码和浏览记录。")
+        case "证书 / 私钥文件"?: return AuditThreat(.credentials, .suspicious, "访问证书或私钥文件", "私钥被拿走后，别人可以冒充你的身份或解密数据。")
+        case "列出凭据目录"?: return AuditThreat(.credentials, .suspicious, "查看密钥文件夹里有什么", "只看了文件名，但这常是寻找密钥的第一步。")
+        case "凭据代理 / 容器 socket"?:
+            return path.contains("docker.sock")
+                ? AuditThreat(.privilege, .high, "连接 Docker", "能控制 Docker 就相当于拿到了这台电脑的管理员权限。")
+                : AuditThreat(.credentials, .high, "借用你的密钥代理", "不用读取密钥文件，也能借你的身份登录服务器。")
+        case "钥匙串 / 密钥代理命令"?: return AuditThreat(.credentials, .suspicious, "运行钥匙串命令", "security、ssh-add 可以读出钥匙串里的密码或借用 SSH 身份。")
+        case "启动项目录（开机自启）"?: return AuditThreat(.persistence, .high, "改动开机自启动项", "程序会在每次开机后自动运行，这是恶意软件常用的驻留方式。")
+        case "新增启动项（持久化）"?: return AuditThreat(.persistence, .high, "添加开机自启动项", "程序会在每次开机后自动运行，这是恶意软件常用的驻留方式。")
+        case "移除启动项"?: return AuditThreat(.persistence, .suspicious, "移除开机自启动项", "通常来自卸载，也可能是程序在清理自己的痕迹。")
+        case "Shell 启动脚本"?: return AuditThreat(.persistence, .suspicious, "修改终端启动脚本", "以后每次打开终端，都会自动执行里面的命令。")
+        case "Git 全局配置"?: return AuditThreat(.persistence, .suspicious, "修改 Git 全局配置", "会影响所有仓库的提交身份、凭据和自动执行的命令。")
+        case "Git 钩子（git 操作时自动执行）"?: return AuditThreat(.persistence, .suspicious, "修改 Git 钩子", "以后执行 git 操作时会自动运行这些脚本。")
+        case "系统配置 / 持久化命令"?: return AuditThreat(.persistence, .suspicious, "运行系统配置命令", "launchctl、crontab 等命令可以添加开机任务或更改系统安全设置。")
+        case "描述文件变更"?: return AuditThreat(.persistence, .high, "安装或移除描述文件", "描述文件能改变系统策略、证书信任和网络设置。")
+        case "提权"?, "提权 / 账户命令"?: return AuditThreat(.privilege, .high, "获取管理员权限", "拿到管理员权限后可以修改整个系统。")
+        case "请求管理员授权"?: return AuditThreat(.privilege, .suspicious, "请求管理员授权", "系统会为此弹出密码或指纹确认框。")
+        case "修改权限 / 属主"?: return AuditThreat(.privilege, .suspicious, "修改文件权限", "给文件加执行权限或改成管理员所有，常是运行可疑程序的前一步。")
+        case "隐私权限变更"?: return AuditThreat(.privilege, .high, "更改隐私权限", "可能因此获得摄像头、麦克风或完全磁盘访问等权限。")
+        case "账户 / 用户组变更"?: return AuditThreat(.privilege, .high, "更改用户账户", "可能新建管理员账户或修改密码。")
+        case "加载内核扩展"?: return AuditThreat(.privilege, .high, "加载内核扩展", "内核扩展拥有系统的最高权限。")
+        case "越过 Gatekeeper"?: return AuditThreat(.execution, .high, "绕过系统的安全检查", "被系统拦下的软件会因此被允许运行。")
+        case "执行刚下载的文件"?: return AuditThreat(.execution, .high, "运行刚从网上下载的程序", "下载后直接运行，是恶意脚本最典型的执行方式。")
+        case "移除隔离属性"?: return AuditThreat(.execution, .high, "解除下载文件的安全检查", "移除后系统不再检查这个文件是否可信。")
+        case "自动化 / 属性修改命令"?: return AuditThreat(.execution, .suspicious, "运行自动化脚本命令", "osascript、xattr 可以操控其他应用，或去掉文件的安全标记。")
+        case "XProtect 恶意软件事件"?: return AuditThreat(.execution, .high, "触发恶意软件检测", "系统自带的 XProtect 发现了恶意软件。")
+        case "试图关闭或篡改 AI Lock"?: return AuditThreat(.tampering, .high, "关闭或篡改 AI Lock", "AI 想让防护失效。")
+        case "干预其他进程"?: return AuditThreat(.tampering, .suspicious, "结束或暂停其他程序", "可能是正常操作，也可能在干扰安全软件。")
+        case "调试 / 注入其他进程"?: return AuditThreat(.tampering, .high, "读取或修改其他程序的内存", "可以窃取其他程序里的密码和数据。")
+        case "写入外部卷 / 网络共享"?: return AuditThreat(.other, .suspicious, "向外接磁盘或网络共享写入文件", "文件可能被拷到这台电脑以外的地方。")
+        case "挂载卷"?: return AuditThreat(.other, .suspicious, "挂载磁盘或磁盘映像", "磁盘映像常用来分发安装程序，也可能夹带恶意软件。")
+        case "远程屏幕共享"?, "SSH 远程登录"?: return AuditThreat(.other, .high, "建立远程连接", "有人可以远程看到或控制这台电脑。")
+        case let reason?: return AuditThreat(.other, .suspicious, reason, "需要结合当时在做的事判断是否正常。")
+        case nil:
+            if path.contains("ailock") { return AuditThreat(.tampering, .high, "关闭或篡改 AI Lock", "AI 想让防护失效。") }
+            return .protectedLocation
+        }
+    }
+}
+
+extension FileAuditRecord {
+    var threat: AuditThreat? { AuditThreat.assess(self) }
+    /// The AI tool behind the event rather than the command that did it (Claude Code, not cat).
+    var aiTool: String { AuditAIRules.displayName(executable: attribution?.rootExecutable ?? executable, lineage: attribution?.lineage ?? []) }
+    var threatOutcome: AuditThreatOutcome {
+        switch decision {
+        case "denied", "user-denied": return .blocked
+        case "user-allowed", "timeout-allowed": return .allowed
+        default: return .recorded
+        }
+    }
+    var outcomeTitle: String {
+        switch decision {
+        case "denied": return "已拦截"
+        case "user-denied": return "你已拦截"
+        case "user-allowed": return "你已放行"
+        case "timeout-allowed": return "超时放行"
+        case "would-deny": return "仅记录（未拦截）"
+        default: return "仅记录"
+        }
+    }
+}
+
+/// One row on the activity page: the same kind of risky action by the same AI tool with the same result, merged
+/// while the repeats are close together. A recursive copy of ~/.ssh is one incident, not forty.
+struct AuditThreatIncident: Identifiable {
+    let id: UUID
+    let tool: String
+    let threat: AuditThreat
+    let outcome: AuditThreatOutcome
+    /// Newest first.
+    var records: [FileAuditRecord]
+    var date: Date { records[0].date }
+    var count: Int { records.count }
+}
+
+enum AuditThreatDigest {
+    static let mergeWindow: TimeInterval = 120
+    /// Newest-first events in, newest-first incidents out. A request the user answered or the policy blocked is
+    /// followed by the plain event of the same access when it went ahead; that event is not counted again.
+    static func incidents(_ events: [FileAuditRecord], limit: Int = 2000) -> [AuditThreatIncident] {
+        var decided: [String: [Date]] = [:]
+        for record in events where record.kind == "auth" { decided[record.pid + "|" + record.path, default: []].append(record.date) }
+        var result: [AuditThreatIncident] = []
+        var open: [String: Int] = [:]
+        for record in events {
+            guard let threat = record.threat else { continue }
+            if record.kind != "auth", let dates = decided[record.pid + "|" + record.path],
+               dates.contains(where: { abs($0.timeIntervalSince(record.date)) <= 5 }) { continue }
+            let tool = record.aiTool, outcome = record.threatOutcome
+            let key = tool + "|" + threat.title + "|" + outcome.rawValue
+            if let index = open[key], let oldest = result[index].records.last, oldest.date.timeIntervalSince(record.date) <= mergeWindow {
+                result[index].records.append(record)
+                continue
+            }
+            guard result.count < limit else { break }
+            open[key] = result.count
+            result.append(AuditThreatIncident(id: record.id, tool: tool, threat: threat, outcome: outcome, records: [record]))
+        }
+        return result
+    }
+}
+
+struct AuditThreatStats {
+    struct Counts: Equatable {
+        var blocked = 0, allowed = 0, recorded = 0
+        var total: Int { blocked + allowed + recorded }
+        mutating func add(_ outcome: AuditThreatOutcome) {
+            switch outcome {
+            case .blocked: blocked += 1
+            case .allowed: allowed += 1
+            case .recorded: recorded += 1
+            }
+        }
+        func value(_ outcome: AuditThreatOutcome) -> Int {
+            switch outcome {
+            case .blocked: return blocked
+            case .allowed: return allowed
+            case .recorded: return recorded
+            }
+        }
+    }
+    struct Tool: Equatable { let name: String; var count: Int; var high: Int }
+    var today = Counts()
+    var week = Counts()
+    /// Seven calendar days, oldest first, ending today.
+    var days: [(day: Date, counts: Counts)] = []
+    var tools: [Tool] = []
+    var categories: [(category: AuditThreatCategory, count: Int)] = []
+    /// High-risk incidents today that went ahead (allowed or only recorded).
+    var unblockedHighToday = 0
+
+    init(_ incidents: [AuditThreatIncident], now: Date = Date(), calendar: Calendar = .current) {
+        let today = calendar.startOfDay(for: now)
+        let starts = (0..<7).reversed().compactMap { calendar.date(byAdding: .day, value: -$0, to: today) }
+        var perDay = Array(repeating: Counts(), count: starts.count)
+        var tools: [String: Tool] = [:]
+        var categories: [AuditThreatCategory: Int] = [:]
+        for incident in incidents {
+            guard let first = starts.first, incident.date >= first, let index = starts.lastIndex(where: { incident.date >= $0 }) else { continue }
+            perDay[index].add(incident.outcome)
+            week.add(incident.outcome)
+            if index == starts.count - 1 {
+                self.today.add(incident.outcome)
+                if incident.threat.level == .high && incident.outcome != .blocked { unblockedHighToday += 1 }
+            }
+            tools[incident.tool, default: Tool(name: incident.tool, count: 0, high: 0)].count += 1
+            if incident.threat.level == .high { tools[incident.tool]?.high += 1 }
+            categories[incident.threat.category, default: 0] += 1
+        }
+        days = Array(zip(starts, perDay)).map { (day: $0.0, counts: $0.1) }
+        self.tools = tools.values.sorted { $0.count == $1.count ? $0.name < $1.name : $0.count > $1.count }
+        self.categories = AuditThreatCategory.allCases.compactMap { category in categories[category].map { (category: category, count: $0) } }
+            .sorted { $0.count > $1.count }
+    }
+}
+
 /// One running process as described by the extension: libproc facts gathered as root plus whatever the
 /// Endpoint Security process tree learned at exec time. `start` (microseconds since 1970) pairs with `pid`
 /// to identify the instance; hosts must match both before trusting the row.
@@ -614,10 +874,18 @@ enum AuditProtectionMode: String, Codable, CaseIterable {
     case off, observe, ask, enforce
     var title: String {
         switch self {
-        case .off: return "不保护"
-        case .observe: return "演练（只记录）"
-        case .ask: return "询问"
-        case .enforce: return "拦截"
+        case .off: return "关闭防护"
+        case .observe: return "只记录"
+        case .ask: return "询问我"
+        case .enforce: return "自动拦截"
+        }
+    }
+    var detail: String {
+        switch self {
+        case .off: return "不询问也不拦截，危险操作只出现在记录里。"
+        case .observe: return "AI 访问受保护位置时只记录，不打扰你，也不拦截。"
+        case .ask: return "AI 访问受保护位置时先暂停，弹窗让你选择放行还是拦截。"
+        case .enforce: return "AI 访问受保护位置时直接拦截，不再询问。"
         }
     }
 }
@@ -740,7 +1008,8 @@ struct AuditProtectionTargets {
 
 /// Host-side settings; the extension only receives the expanded AuditProtectionPolicy.
 struct AuditProtectionSettings: Codable, Equatable {
-    var mode: AuditProtectionMode = .off
+    /// Asking is the default: a risky request reaches the user before it happens, and nobody has to find a setting first.
+    var mode: AuditProtectionMode = .ask
     var categories: [AuditProtectedCategory] = AuditProtectedCategory.allCases.filter(\.enabledByDefault)
     var exceptions: [String] = ["/usr/bin/ssh"]
     func policy(home: String, appBundle: String = "/Applications/AILock.app") -> AuditProtectionPolicy {
@@ -913,6 +1182,7 @@ struct AuditPrompt: Identifiable, Equatable {
     let id: String
     /// The extension answers on its own shortly after this; the panel counts down to it.
     let respondBy: Date
+    /// The AI tool as people know it (Claude Code), not the command that made the request.
     let application: String
     let executable: String
     let path: String
@@ -920,17 +1190,19 @@ struct AuditPrompt: Identifiable, Equatable {
     let action: String
     let rule: String
     let lineage: [String]
+    let threat: AuditThreat
     init?(_ payload: [String: Any]) {
         guard payload["kind"] as? String == "auth-prompt", let id = payload["promptID"] as? String, let respondBy = payload["respondBy"] as? Double,
               let record = FileAuditRecord(payload.merging(["kind": "auth"]) { $1 }) else { return nil }
         self.id = id
         self.respondBy = Date(timeIntervalSince1970: respondBy)
-        application = record.attribution?.rootExecutable.map(FileAuditRecord.applicationName) ?? record.application
+        application = record.aiTool
         executable = record.executable
         path = record.path
         destination = record.destination
         action = record.actionTitle ?? record.kind
         rule = payload["rule"] as? String ?? record.path
         lineage = record.attribution?.lineage ?? []
+        threat = record.threat ?? .protectedLocation
     }
 }
