@@ -26,7 +26,7 @@ enum ModuleCatalog {
             .screenRecorder, .dockLock, .menuBarOrganizer
         ]),
         ModuleGroup(id: "system", title: "系统", modules: [
-            .settings, .preferences
+            .preferences
         ])
     ]
 
@@ -44,7 +44,6 @@ enum ModuleCatalog {
         case .screenRecorder:     return "录屏"
         case .dockLock:           return "程序坞锁定"
         case .menuBarOrganizer:   return "菜单栏收纳"
-        case .settings:           return "监控预警"
         case .preferences:        return "设置"
         case .search, .launcher:  return "快捷搜索"
         }
@@ -61,7 +60,6 @@ enum ModuleCatalog {
         case .screenRecorder:     return "record.circle"
         case .dockLock:           return "dock.rectangle"
         case .menuBarOrganizer:   return "menubar.rectangle"
-        case .settings:           return "bell.badge"
         case .preferences:        return "slider.horizontal.3"
         case .search, .launcher:  return "magnifyingglass"
         }
@@ -79,7 +77,6 @@ enum ModuleCatalog {
         case .screenRecorder:     return "REC-10"
         case .dockLock:           return "DCK-12"
         case .menuBarOrganizer:   return "MBO-13"
-        case .settings:           return "ALT-16"
         case .preferences:        return "SET-14"
         case .search, .launcher:  return "QRY-15"
         }
@@ -101,7 +98,6 @@ enum ModuleCatalog {
         case .screenRecorder:     return "Screen Recorder"
         case .dockLock:           return "DockLock"
         case .menuBarOrganizer:   return "Menu Bar"
-        case .settings:           return "Alerts"
         case .preferences:        return "Preferences"
         case .search, .launcher:  return "Quick Search"
         }

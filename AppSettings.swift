@@ -53,7 +53,7 @@ final class AppSettings {
         var title: String { switch self { case .optionSpace: return "⌥ Space"; case .controlSpace: return "⌃ Space"; case .commandOptionSpace: return "⌘⌥ Space" } }
         init(title: String) { self = title == "⌃ Space" ? .controlSpace : title == "⌘⌥ Space" ? .commandOptionSpace : .optionSpace }
     }
-    static let moduleNames: [String: String] = ["files": "AI 活动", "processes": "进程管理", "network": "网络活动", "networkDiagnostics": "网络诊断", "clipboard": "剪贴板历史", "settings": "监控预警", "preferences": "设置", "dockLock": "DockLock", "menuBarOrganizer": "菜单栏收纳", "search": "快速文件搜索", "uninstaller": "应用卸载", "launcher": "快捷操作", "screenRecorder": "录屏工具"]
+    static let moduleNames: [String: String] = ["files": "AI 活动", "processes": "进程管理", "network": "网络活动", "networkDiagnostics": "网络诊断", "clipboard": "剪贴板历史", "preferences": "设置", "dockLock": "DockLock", "menuBarOrganizer": "菜单栏收纳", "search": "快速文件搜索", "uninstaller": "应用卸载", "launcher": "快捷操作", "screenRecorder": "录屏工具"]
     private let defaults: UserDefaults
     private let versionKey = "ailock.settings.schemaVersion"
     var supportsWrites: Bool { defaults.integer(forKey: versionKey) <= 2 }
@@ -125,7 +125,7 @@ final class AppSettings {
     }
     var appearance: Appearance { Appearance(rawValue: defaults.string(forKey: "appearance.mode") ?? "system") ?? .system }
     var moduleHotkeys: [String: Int] {
-        get { defaults.dictionary(forKey: "overview.hotkeys.v1") as? [String: Int] ?? ["files": 1, "processes": 2, "network": 3, "clipboard": 5, "settings": 6, "preferences": 8, "launcher": 9] }
+        get { defaults.dictionary(forKey: "overview.hotkeys.v1") as? [String: Int] ?? ["files": 1, "processes": 2, "network": 3, "clipboard": 5, "preferences": 8, "launcher": 9] }
         set {
             guard supportsWrites, newValue.keys.allSatisfy({ Self.moduleNames[$0] != nil }), newValue.values.allSatisfy({ (0...9).contains($0) }) else { return }
             defaults.set(newValue, forKey: "overview.hotkeys.v1")

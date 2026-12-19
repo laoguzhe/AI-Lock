@@ -118,8 +118,6 @@ Configure `⌘⌃1–9` to open modules. The quick action bar supports double-pr
 
 The screenshot illustrates the settings layout; specific options and values reflect each user's preferences.
 
-![Alerts page with resource thresholds and device activity reminders](screenshots/alerts.png)
-
 DockLock also supports preferences for edge margin and target display, for example:
 
 ```bash

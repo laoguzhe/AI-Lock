@@ -20,7 +20,7 @@ let help = DelayedHelpButton(title: "刷新", target: nil, action: nil)
 let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
 defer { try? FileManager.default.removeItem(at: root) }
 let history = ClipboardHistory(fileURL: root.appendingPathComponent("history.bin"), defaults: UserDefaults(suiteName: UUID().uuidString)!, pasteboard: .withUniqueName(), keyProvider: { SymmetricKey(size: .bits256) })
-let modules: [DashboardWindow.Module] = [.menuBarOrganizer, .files, .processes, .network, .networkDiagnostics, .clipboard, .settings, .preferences, .dockLock, .search, .uninstaller, .launcher, .screenRecorder]
+let modules: [DashboardWindow.Module] = [.menuBarOrganizer, .files, .processes, .network, .networkDiagnostics, .clipboard, .preferences, .dockLock, .search, .uninstaller, .launcher, .screenRecorder]
 let controllers = modules.map { DashboardWindow(module: $0, registerServices: false, clipboardHistory: history) }
 let originalViews = controllers.map { $0.window!.contentView! }
 func accessibleStrings(_ element: Any, depth: Int = 0) -> [String] {

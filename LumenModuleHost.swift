@@ -90,11 +90,6 @@ struct LumenModuleContent: View {
             LumenMenuBarOrganizerView()
         case .preferences:
             LumenPreferencesView()
-        case .settings:
-            // 「监控预警」模块：独立的阈值与提醒页。
-            ModulePage(module: .settings,
-                       subtitle: "调整资源预警阈值与提醒行为。",
-                       content: { LumenAlertsThresholdsView() })
         case .search, .launcher:
             LumenLauncherPage()
         case .networkDiagnostics:

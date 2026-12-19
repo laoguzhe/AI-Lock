@@ -45,7 +45,7 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
 
     enum Module: String {
         var displayTitle: String { self == .processes ? "AI 进程" : rawValue }
-        case menuBarOrganizer = "菜单栏收纳", files = "AI 活动", processes = "进程管理", network = "网络活动", networkDiagnostics = "网络诊断", clipboard = "剪贴板历史", settings = "监控预警", preferences = "设置", dockLock = "DockLock", search = "快速文件搜索", uninstaller = "应用卸载", launcher = "快捷操作", screenRecorder = "录屏工具"
+        case menuBarOrganizer = "菜单栏收纳", files = "AI 活动", processes = "进程管理", network = "网络活动", networkDiagnostics = "网络诊断", clipboard = "剪贴板历史", preferences = "设置", dockLock = "DockLock", search = "快速文件搜索", uninstaller = "应用卸载", launcher = "快捷操作", screenRecorder = "录屏工具"
     }
 
     static var dockLockEnabled: Bool { lockController?.enabled ?? (UserDefaults.standard.object(forKey: "dockLock.enabled") as? Bool ?? true) }
@@ -1185,7 +1185,6 @@ struct DashboardOverviewView: View {
             .networkDiagnostics: "测试网络速度、多节点、多线路、DNS、路由和本机网段配置。",
             .screenRecorder: "录制显示器画面和系统声音，并保存为 QuickTime 视频。",
             .clipboard: "查看本机剪贴板历史记录。",
-            .settings: "设置 CPU、磁盘和网络监控预警。",
             .preferences: "设置语言、字体大小和状态栏指标。",
             .search: "搜索并打开本机应用或文件。",
             .uninstaller: "卸载应用并预览可识别的用户级残留。"
