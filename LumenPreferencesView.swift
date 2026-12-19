@@ -631,7 +631,7 @@ struct LumenAlertsThresholdsView: View {
         ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 0) {
             AuditSummaryCard()
-            SettingRow("AI 文件风险提醒", detail: "文件审计运行时，敏感访问、模拟拦截和实际拦截会触发系统通知。开关即时生效。") {
+            SettingRow("AI 风险提醒", detail: "AI 的危险操作被发现或拦截、AI 退出后留下程序、AI 启动的程序长时间占满处理器时，发系统通知。开关即时生效。") {
                 LumenToggle(isOn: $auditAlerts)
             }
             .onChange(of: auditAlerts) { _, enabled in

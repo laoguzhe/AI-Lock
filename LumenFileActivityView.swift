@@ -12,11 +12,12 @@ import SwiftUI
 struct LumenFileActivityView: View {
     private let audit = AuditExtensionClient.shared
     @State private var advanced = false
+    @State private var section: AIActivitySection = .files
 
     var body: some View {
         Group {
             if advanced {
-                AIActivityAdvancedView(onBack: { advanced = false })
+                AIActivityAdvancedView(section: $section, onBack: { advanced = false })
             } else {
                 AIProtectionDashboard(onAdvanced: { advanced = true })
             }
@@ -24,6 +25,10 @@ struct LumenFileActivityView: View {
         .onAppear { if !audit.active && !audit.busy { audit.start(root: URL(fileURLWithPath: "/")) } }
         .onAppear { reportBadge(audit.incidents) }
         .onReceive(audit.$incidents) { reportBadge($0) }
+        .onReceive(NotificationCenter.default.publisher(for: .showAIProcesses)) { _ in
+            section = .processes
+            advanced = true
+        }
     }
 
     /// The sidebar badge counts today's risky AI actions, not raw events.
@@ -59,6 +64,7 @@ private struct AIProtectionDashboard: View {
                 VStack(alignment: .leading, spacing: Lumen.Metrics.s3) {
                     hero(stats)
                     tiles(stats)
+                    AIRunningPanel()
                     HStack(alignment: .top, spacing: Lumen.Metrics.s3) {
                         trendPanel(stats).frame(maxWidth: .infinity)
                         toolPanel(stats).frame(width: 300)
@@ -603,12 +609,14 @@ private struct ThreatIncidentRow: View {
 //  原安全活动页的筛选语义、导出字段、核实标记、免责说明全部保持原样。
 // ============================================================================
 
+enum AIActivitySection: String, CaseIterable, Identifiable {
+    case files = "文件记录", processes = "运行中的进程", ai = "AI 调用", system = "安全时间线", apps = "应用与网络"
+    var id: String { rawValue }
+}
+
 private struct AIActivityAdvancedView: View {
+    @Binding var section: AIActivitySection
     let onBack: () -> Void
-    private enum Section: String, CaseIterable, Identifiable {
-        case files = "文件记录", ai = "AI 调用", system = "安全时间线", apps = "应用与网络"
-        var id: String { rawValue }
-    }
     @ObservedObject private var localizationState = LumenLanguageState.shared
     @ObservedObject private var audit = AuditExtensionClient.shared
     @ObservedObject private var extensions = SystemExtensionController.shared
@@ -617,7 +625,6 @@ private struct AIActivityAdvancedView: View {
     @ObservedObject private var telemetry = ProcessTelemetryClient.shared
     @StateObject private var activity = SecurityActivityMonitor()
     @State private var securityFilter = "全部"
-    @State private var section: Section = .files
     private static let securityFilters: [(title: String, kinds: Set<String>)] = [
         ("全部", []),
         ("登录与会话", ["login", "session", "authentication", "ssh", "screenshare"]),
@@ -741,13 +748,15 @@ private struct AIActivityAdvancedView: View {
                               text: extensions.status, symbol: "puzzlepiece.extension")
                 }
                 Picker(L10n.text("AI 活动分区"), selection: $section) {
-                    ForEach(Section.allCases) { item in Text(L10n.text(item.rawValue)).tag(item) }
+                    ForEach(AIActivitySection.allCases) { item in Text(L10n.text(item.rawValue)).tag(item) }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .id(localizationState.revision)
 
                 switch section {
+                case .processes:
+                    AIProcessTable()
                 case .ai:
                     aiBehaviorPanel
                     filterPanel
@@ -1368,7 +1377,7 @@ private struct AuditEventDetail: View {
                 Button(L10n.text("查看网络活动")) { _ = DashboardWindow.open(.network) }
                     .lumenButton(.secondary, compact: true)
 
-                Button(L10n.text("管理运行进程")) { _ = DashboardWindow.open(.processes) }
+                Button(L10n.text("查看运行中的进程")) { AIActivityNavigation.showProcesses() }
                     .lumenButton(.secondary, compact: true)
 
                 Button(L10n.text("标记已核实")) { audit.markReviewed(record) }
@@ -1376,7 +1385,7 @@ private struct AuditEventDetail: View {
                     .disabled(audit.reviewed.contains(record.id))
             }
 
-            Text(L10n.text("若访问不符合预期，可在进程管理中退出对应应用，并检查网络活动。退出应用不能撤销已经发生的读取；已核实只是人工标记，不表示事件安全。"))
+            Text(L10n.text("若访问不符合预期，可在「运行中的进程」里结束对应程序，并检查网络活动。结束程序不能撤销已经发生的读取；已核实只是人工标记，不表示事件安全。"))
                 .font(Lumen.Typo.caption())
                 .foregroundStyle(Lumen.Palette.textFaint)
                 .fixedSize(horizontal: false, vertical: true)

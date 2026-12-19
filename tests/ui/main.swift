@@ -169,7 +169,7 @@ if CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "appearance" {
         else { defaults.removeObject(forKey: "appearance.mode") }
     }
     defaults.set("dark", forKey: "appearance.mode")
-    let modules: [DashboardWindow.Module] = [.files, .processes, .network, .preferences, .search, .launcher, .dockLock]
+    let modules: [DashboardWindow.Module] = [.files, .network, .preferences, .search, .launcher, .dockLock]
     let controllers = modules.map { DashboardWindow(module: $0, registerServices: false) }
     let originalViews = controllers.map { $0.window!.contentView! }
     for mode in ["light", "dark", "light", "system"] {
@@ -192,7 +192,7 @@ if CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "appearance" {
     print("PASS: \(modules.count) cached module windows follow repeated theme changes and system mode without replacing content")
     exit(0)
 }
-let requestedModule: DashboardWindow.Module = CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "network" ? .network : CommandLine.arguments.count > 2 && ["processes", "processes-close-confirmation"].contains(CommandLine.arguments[2]) ? .processes : .files
+let requestedModule: DashboardWindow.Module = CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "network" ? .network : .files
 let controller = DashboardWindow(module: requestedModule, registerServices: false)
 guard let window = controller.window else { fatalError("Missing window") }
 let dockMode = CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "dock"
@@ -230,38 +230,6 @@ func verifyControls(_ node: NSView) {
     node.subviews.forEach(verifyControls)
 }
 verifyControls(view)
-if CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "processes-close-confirmation" {
-    func findButton(_ node: NSView, title: String) -> NSButton? {
-        if let button = node as? NSButton, button.title == title { return button }
-        return node.subviews.compactMap { findButton($0, title: title) }.first
-    }
-    func findText(_ node: NSView) -> NSTextView? {
-        if let text = node as? NSTextView { return text }
-        return node.subviews.compactMap(findText).first
-    }
-    let fixture = Process()
-    fixture.executableURL = URL(fileURLWithPath: "/bin/sleep")
-    fixture.arguments = ["30"]
-    try fixture.run()
-    defer { if fixture.isRunning { fixture.terminate() }; fixture.waitUntilExit() }
-    guard let close = findButton(view, title: "关闭非系统进程") else { fatalError("Missing renamed button") }
-    close.performClick(nil)
-    let deadline = Date().addingTimeInterval(8)
-    while window.attachedSheet == nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
-    guard let sheet = window.attachedSheet, let sheetView = sheet.contentView,
-          let list = findText(sheetView), let cancel = findButton(sheetView, title: "取消") else { fatalError("Missing confirmation and process list") }
-    precondition(list.string.contains("PID \(fixture.processIdentifier)") && list.string.contains("/bin/sleep"), "Confirmation must list background commands by PID and path")
-    precondition(fixture.isRunning && !close.isEnabled, "No termination before confirmation; duplicate request disabled")
-    sheetView.layoutSubtreeIfNeeded()
-    guard let image = sheetView.bitmapImageRepForCachingDisplay(in: sheetView.bounds) else { fatalError("Cannot render confirmation") }
-    sheetView.cacheDisplay(in: sheetView.bounds, to: image)
-    let confirmationURL = URL(fileURLWithPath: CommandLine.arguments[1]).deletingPathExtension().appendingPathExtension("confirmation.png")
-    try image.representation(using: .png, properties: [:])!.write(to: confirmationURL)
-    cancel.performClick(nil)
-    RunLoop.main.run(until: Date().addingTimeInterval(0.3))
-    precondition(fixture.isRunning && close.isEnabled && window.attachedSheet == nil, "Cancel must leave processes running and restore the button")
-    print("PASS: background command listed; confirmation closes nothing; cancel leaves fixture running")
-}
 guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { fatalError("Cannot render window") }
 view.cacheDisplay(in: view.bounds, to: bitmap)
 let output = URL(fileURLWithPath: CommandLine.arguments[1])

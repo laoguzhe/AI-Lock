@@ -62,6 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             SystemExtensionController.shared.ensureAuditCurrent()
             AuditExtensionClient.shared.start(root: URL(fileURLWithPath: "/"))
             AuditPromptPanelController.shared.start()
+            AIProcessWatcher.shared.start()
         }
         if !attemptStart() {
             waitTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] timer in

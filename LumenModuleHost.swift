@@ -69,8 +69,6 @@ struct LumenModuleContent: View {
     @ViewBuilder
     private func page(for module: DashboardWindow.Module) -> some View {
         switch module {
-        case .processes:
-            LumenProcessesView()
         case .network:
             LumenNetworkView()
         case .files:

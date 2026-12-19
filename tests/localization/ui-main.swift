@@ -16,7 +16,7 @@ defaults.set(false, forKey: keys[0])
 let label = LocalizedLabel(labelWithString: "监控预警")
 let button = LocalizedButton(checkboxWithTitle: "暂停采集", target: nil, action: nil)
 let help = DelayedHelpButton(title: "刷新", target: nil, action: nil)
-let modules: [DashboardWindow.Module] = [.menuBarOrganizer, .files, .processes, .network, .networkDiagnostics, .preferences, .dockLock, .search, .launcher]
+let modules: [DashboardWindow.Module] = [.menuBarOrganizer, .files, .network, .networkDiagnostics, .preferences, .dockLock, .search, .launcher]
 let controllers = modules.map { DashboardWindow(module: $0, registerServices: false) }
 let originalViews = controllers.map { $0.window!.contentView! }
 func accessibleStrings(_ element: Any, depth: Int = 0) -> [String] {
@@ -78,7 +78,7 @@ for english in [true, false, true] {
             if !chinese.isEmpty { try save(window, name: "debug-" + modules[index].rawValue) }
             precondition(chinese.isEmpty, "Chinese UI in \(modules[index]): \(chinese)")
         }
-        if english && [.files, .processes, .network].contains(modules[index]) { try save(window, name: modules[index].rawValue) }
+        if english && [.files, .network].contains(modules[index]) { try save(window, name: modules[index].rawValue) }
         window.orderOut(nil)
     }
 }

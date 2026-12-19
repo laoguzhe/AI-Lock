@@ -65,6 +65,7 @@ final class ProcessTelemetryClient: ObservableObject {
     private var owners = Set<String>()
     private var timer: Timer?
     private var fetching = false
+    private var lastSnapshotFetch: TimeInterval = -.infinity
     private var fetchingEvents = false
     private var fetchingConnections = false
     private var cursor = "0"
@@ -188,7 +189,10 @@ final class ProcessTelemetryClient: ObservableObject {
     }
 
     private func fetch() {
-        guard connected, !fetching, let connection else { return }
+        // The AI process watcher holds this for the app's lifetime; the extension rebuilds the whole table per call.
+        let now = ProcessInfo.processInfo.systemUptime
+        guard connected, !fetching, now - lastSnapshotFetch >= 3.5, let connection else { return }
+        lastSnapshotFetch = now
         let current = generation; fetching = true
         guard let proxy = connection.remoteObjectProxyWithErrorHandler({ [weak self] error in DispatchQueue.main.async {
             guard let self, self.generation == current else { return }

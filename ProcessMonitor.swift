@@ -52,7 +52,8 @@ final class ProcessMonitor: @unchecked Sendable {
     private var previousSampleTime = ProcessInfo.processInfo.systemUptime
     private var previousStartTimes: [pid_t: Date] = [:]
 
-    func sample() -> [MonitoredProcess] {
+    /// `only` limits the sample to those PIDs; CPU rates stay correct as long as each call passes the same set.
+    func sample(only: Set<pid_t>? = nil) -> [MonitoredProcess] {
         let count = proc_listallpids(nil, 0)
         guard count > 0 else { return [] }
         var pids = [pid_t](repeating: 0, count: Int(count) + 64)
@@ -66,7 +67,7 @@ final class ProcessMonitor: @unchecked Sendable {
         var currentTicks: [pid_t: UInt64] = [:]
         var result: [MonitoredProcess] = []
 
-        for pid in pids.prefix(Int(bytes)) where pid > 0 {
+        for pid in pids.prefix(Int(bytes)) where pid > 0 && only?.contains(pid) != false {
             var info = proc_taskallinfo()
             let size = Int32(MemoryLayout<proc_taskallinfo>.size)
             guard proc_pidinfo(pid, PROC_PIDTASKALLINFO, 0, &info, size) == size else { continue }

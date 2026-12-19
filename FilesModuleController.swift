@@ -143,10 +143,10 @@ private struct FileAuditPage: View {
                             Button(L10n.text("定位程序")) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: record.executable)]) }
                             Button(L10n.text("复制事件详情")) { copyDetails(record) }
                             Button(L10n.text("查看网络活动")) { _ = DashboardWindow.open(.network) }
-                            Button(L10n.text("管理运行进程")) { _ = DashboardWindow.open(.processes) }
+                            Button(L10n.text("查看运行中的进程")) { AIActivityNavigation.showProcesses() }
                             Button(L10n.text("标记已核实")) { audit.markReviewed(record) }.disabled(audit.reviewed.contains(record.id))
                         }
-                        Text(L10n.text("若访问不符合预期，可在进程管理中退出对应应用，并检查网络活动。退出应用不能撤销已经发生的读取；已核实只是人工标记，不表示事件安全。"))
+                        Text(L10n.text("若访问不符合预期，可在「运行中的进程」里结束对应程序，并检查网络活动。结束程序不能撤销已经发生的读取；已核实只是人工标记，不表示事件安全。"))
                             .foregroundStyle(.secondary)
                     }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                 }.frame(maxHeight: 240)

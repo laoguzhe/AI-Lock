@@ -17,7 +17,7 @@ enum ModuleCatalog {
     /// 侧栏顺序。这里同时是"模块在界面上的自然顺序"的唯一定义。
     static let groups: [ModuleGroup] = [
         ModuleGroup(id: "security", title: "AI 安全", modules: [
-            .files, .processes, .network
+            .files, .network
         ]),
         ModuleGroup(id: "desktop", title: "桌面", modules: [
             .dockLock, .menuBarOrganizer
@@ -32,7 +32,6 @@ enum ModuleCatalog {
     /// 模块的短标题（侧栏用）
     static func shortTitle(_ module: DashboardWindow.Module) -> String {
         switch module {
-        case .processes:          return "AI 进程"
         case .network:            return "网络活动"
         case .networkDiagnostics: return "网络诊断"
         case .files:              return "AI 活动"
@@ -45,7 +44,6 @@ enum ModuleCatalog {
 
     static func symbol(_ module: DashboardWindow.Module) -> String {
         switch module {
-        case .processes:          return "cpu"
         case .network:            return "network"
         case .networkDiagnostics: return "dot.radiowaves.left.and.right"
         case .files:              return "sparkles.rectangle.stack"
@@ -59,7 +57,6 @@ enum ModuleCatalog {
     /// 模块编号，用于页头 "MODULE 02 / PROCESSES" 这类标识
     static func code(_ module: DashboardWindow.Module) -> String {
         switch module {
-        case .processes:          return "PRO-02"
         case .network:            return "NET-03"
         case .networkDiagnostics: return "NET-04"
         case .files:              return "FILE-05"
@@ -77,7 +74,6 @@ enum ModuleCatalog {
 
     static func englishName(_ module: DashboardWindow.Module) -> String {
         switch module {
-        case .processes:          return "AI Processes"
         case .network:            return "Network Activity"
         case .networkDiagnostics: return "Net Diagnostics"
         case .files:              return "AI Activity"

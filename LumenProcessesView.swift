@@ -1,424 +1,499 @@
 import AppKit
 import Darwin
 import SwiftUI
+import UserNotifications
 
 // ============================================================================
 //  AI 进程
-//  通用的资源占用交给系统的活动监视器；这里默认只列 AI 进程树和未正式签名的程序，
-//  身份信息全部来自审计扩展，扩展未连接时不展示进程表。
+//  后台常驻：按审计扩展给出的 AI 归属，每 5 秒采样 AI 进程树和未正式签名的程序。
+//  结果显示在「AI 活动」首页和「全部记录 › 运行中的进程」；AI 退出后留下程序、
+//  或 AI 启动的程序长时间占满处理器时发通知。一般进程交给系统的活动监视器。
 // ============================================================================
 
+extension Notification.Name {
+    static let showAIProcesses = Notification.Name("ailock.ai-activity.show-processes")
+}
+
+enum AIActivityNavigation {
+    static func showProcesses() {
+        _ = DashboardWindow.open(.files)
+        NotificationCenter.default.post(name: .showAIProcesses, object: nil)
+    }
+}
+
+/// One AI tool's processes: still running, or left behind after the tool exited.
+struct AIProcessGroup: Identifiable {
+    let tool: String
+    let exited: Bool
+    var icon: NSImage?
+    var processes: [MonitoredProcess] = []
+    var id: String { tool + (exited ? "|exited" : "") }
+    var cpu: Double { processes.reduce(0) { $0 + $1.cpuPercent } }
+    var memory: UInt64 { processes.reduce(0) { $0 + $1.memoryBytes } }
+}
+
 @MainActor
-final class ProcessesModel: ObservableObject {
+final class AIProcessWatcher: ObservableObject {
+    static let shared = AIProcessWatcher()
+    /// AI process trees plus programs without a real signing identity, current user only.
     @Published private(set) var entries: [MonitoredProcess] = []
-    @Published private(set) var status: String = "正在读取进程…"
-    @Published var search = ""
-    @Published var scope: Scope = .attention
-    @Published var sortKey: ProcessSort = .cpu
-    @Published var ascending = false
-    @Published var selection: pid_t?
-    @Published var busyClosing = false
+    /// Instance keys of programs still running after the AI tool that started them exited.
+    @Published private(set) var leftovers: Set<String> = []
+    /// Instance keys of AI-started programs that kept a core busy for `busyDuration`.
+    @Published private(set) var busy: Set<String> = []
+    @Published private(set) var available = false
 
-    enum Scope: String, CaseIterable {
-        case attention, all
-        var title: String { self == .attention ? "需关注" : "全部" }
-    }
+    static let leftoverMuteTitle = "留下后台程序"
+    static let busyMuteTitle = "长时间占满处理器"
+    private static let interval: TimeInterval = 5
+    private static let busyPercent: Double = 80
+    private static let busyDuration: TimeInterval = 120
+    /// Children usually exit within seconds of their parent; only what outlives this is reported.
+    private static let leftoverGrace: TimeInterval = 60
+    private static let busyRepeatInterval: TimeInterval = 600
 
-    enum ProcessSort: String, CaseIterable {
-        case cpu, memory, network
-        var title: String {
-            switch self {
-            case .cpu: return "处理器"
-            case .memory: return "内存"
-            case .network: return "网络"
-            }
-        }
-    }
-
-    private let monitor = ProcessMonitor()
-    private let netMonitor = ProcessNetworkMonitor()
-    private var timer: Timer?
-    private var generation = 0
-    private var sampling = false
-    private let queue = DispatchQueue(label: "com.laogu.ailock.process-page", qos: .utility)
     private let telemetry = ProcessTelemetryClient.shared
-    var telemetryStatus: String { telemetry.status }
-    var telemetryConnected: Bool { telemetry.connected && telemetry.snapshot != nil }
-    var aiAttributedCount: Int { entries.filter { $0.identity?.isAttributedToAI == true }.count }
-    var attentionCount: Int { entries.filter(\.needsAttention).count }
+    private let monitor = ProcessMonitor()
+    private let queue = DispatchQueue(label: "com.laogu.ailock.ai-processes", qos: .utility)
+    private var timer: Timer?
+    private var sampling = false
+    private var busySince: [String: Date] = [:]
+    private var rootGoneSince: [Int32: Date] = [:]
+    private var alertedRoots = Set<Int32>()
+    private var alertedBusy = Set<String>()
+    private var lastBusyAlert: [String: Date] = [:]
+    private static var icons: [String: NSImage] = [:]
 
-    // ---------------------------------------------------------------- 生命周期
+    static func key(_ process: MonitoredProcess) -> String {
+        "\(process.pid)@\(process.startTime?.timeIntervalSinceReferenceDate ?? 0)"
+    }
+
+    static func tool(_ identity: AuditProcessDescriptor) -> String {
+        AuditAIRules.displayName(executable: identity.aiRootExecutable ?? identity.executable, lineage: identity.lineage ?? [])
+    }
+
+    static func icon(_ rootExecutable: String?) -> NSImage? {
+        guard let root = rootExecutable, let range = root.range(of: ".app/") else { return nil }
+        let bundle = String(root[..<range.lowerBound]) + ".app"
+        if let cached = icons[bundle] { return cached }
+        let image = NSWorkspace.shared.icon(forFile: bundle)
+        icons[bundle] = image
+        return image
+    }
+
+    private static func isWatched(_ identity: AuditProcessDescriptor) -> Bool {
+        identity.isAttributedToAI || (identity.platformBinary != true && (identity.isUnsigned || identity.isAdHoc))
+    }
 
     func start() {
-        stop()
-        netMonitor.start()
+        guard timer == nil else { return }
         telemetry.acquire("processes")
-        refresh()
-        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: Self.interval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
         self.timer = timer
         RunLoop.main.add(timer, forMode: .common)
+        refresh()
     }
-
-    func stop() {
-        generation += 1
-        timer?.invalidate()
-        timer = nil
-        netMonitor.stop()
-        telemetry.release("processes")
-        sampling = false
-    }
-
-    // ---------------------------------------------------------------- 采样
 
     func refresh() {
-        guard telemetryConnected else {
-            ModuleBadgeCenter.shared.report(.processes, nil)
+        guard telemetry.connected, let snapshot = telemetry.snapshot else {
+            // What was already reported is kept, so a reconnect does not announce the same leftovers again.
+            if available { available = false; entries = []; leftovers = []; busy = [] }
             return
         }
+        available = true
         guard !sampling else { return }
         sampling = true
-        let request = generation
-        let processMonitor = monitor
-        let processNetworkMonitor = netMonitor
-        // The extension snapshot is read on the main actor and merged off it; rows match by PID and start time.
-        let descriptors = telemetry.snapshot?.processes ?? []
-        let portsFromExtension = telemetry.snapshot?.portsScannedAt != nil
-        queue.async { [weak self, processMonitor, processNetworkMonitor] in
-            var result = processMonitor.sample()
-            var portFailure: String?
-            var ports: [pid_t: [Int]] = [:]
-            if !portsFromExtension {
-                do {
-                    ports = try NetworkObservationService.shared.observation(maxAge: 15).listeningPorts(for: result)
-                } catch {
-                    portFailure = error.localizedDescription
-                }
-            }
-            let byPID = Dictionary(descriptors.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
-            let rates = processNetworkMonitor.currentRates()
-            for index in result.indices {
-                let pid = result[index].pid
-                if let descriptor = byPID[pid], let start = result[index].startTime,
-                   abs(descriptor.start - Int64((start.timeIntervalSince1970 * 1_000_000).rounded())) <= 1_000 {
-                    result[index].identity = descriptor
-                    if portsFromExtension { result[index].ports = descriptor.listeningPorts ?? [] }
-                    if result[index].executablePath.isEmpty, !descriptor.executable.isEmpty {
-                        result[index] = MonitoredProcess(pid: pid, name: result[index].name, executablePath: descriptor.executable,
-                                                         cpuPercent: result[index].cpuPercent, memoryBytes: result[index].memoryBytes,
-                                                         startTime: result[index].startTime, isProtected: result[index].isProtected,
-                                                         userID: result[index].userID, ports: result[index].ports, identity: descriptor)
-                    }
-                }
-                if !portsFromExtension { result[index].ports = ports[pid] ?? [] }
-                if let rate = rates[pid] {
-                    result[index].networkDown = rate.down
-                    result[index].networkUp = rate.up
-                }
-            }
-            let updated = result
-            let failure = portFailure
-            DispatchQueue.main.async { [weak self] in
-                guard let self, request == self.generation else { return }
-                self.sampling = false
-                self.entries = updated
-                self.reportBadge()
-                if !self.busyClosing {
-                    self.status = UnitFormat.joined([
-                        L10n.format("%{0} 个可见进程", arguments: [String(describing: updated.count)]),
-                        failure.map { L10n.format("端口采样失败：%{0}", arguments: [String(describing: $0)]) } ?? ""
-                    ])
-                }
-            }
-        }
-    }
-
-    private func reportBadge() {
-        ModuleBadgeCenter.shared.report(.processes, attentionCount)
-    }
-
-    // ---------------------------------------------------------------- 过滤排序
-
-    var visible: [MonitoredProcess] {
-        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        let scoped = scope == .all ? entries : entries.filter(\.needsAttention)
-        let filtered = query.isEmpty ? scoped : scoped.filter {
-            $0.name.localizedCaseInsensitiveContains(query)
-                || $0.executablePath.localizedCaseInsensitiveContains(query)
-                || $0.ports.contains { String($0).contains(query) }
-                || ($0.identity.map { [$0.signingID ?? "", $0.teamID ?? "", ($0.lineage ?? []).joined(separator: " ")].joined(separator: " ") }?
-                    .localizedCaseInsensitiveContains(query) ?? false)
-        }
-        switch sortKey {
-        case .cpu:
-            return filtered.sorted { ascending ? $0.cpuPercent < $1.cpuPercent : $0.cpuPercent > $1.cpuPercent }
-        case .memory:
-            return filtered.sorted { ascending ? $0.memoryBytes < $1.memoryBytes : $0.memoryBytes > $1.memoryBytes }
-        case .network:
-            return filtered.sorted {
-                let left = $0.networkDown + $0.networkUp
-                let right = $1.networkDown + $1.networkUp
-                return ascending ? left < right : left > right
-            }
-        }
-    }
-
-    var selected: MonitoredProcess? {
-        guard let selection else { return nil }
-        return entries.first { $0.pid == selection }
-    }
-
-    var cpuTotal: Double { entries.reduce(0) { $0 + $1.cpuPercent } }
-    var memoryTotal: UInt64 { entries.reduce(0) { $0 + $1.memoryBytes } }
-
-    // ---------------------------------------------------------------- 操作
-
-    func terminateSelected() {
-        guard let process = selected, ProcessMonitor.canSignal(process) else {
-            status = "进程身份已改变、已结束或受到保护，请刷新后重试。"
-            return
-        }
-        guard let app = NSRunningApplication(processIdentifier: process.pid) else {
-            status = "无法向该进程发送正常退出请求；可能是后台进程或进程已结束。"
-            return
-        }
-        if app.terminate() {
-            status = "已向 \(process.name) 发送正常退出请求。"
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.refresh() }
-        } else {
-            status = "正常退出请求未被接受。若确需结束，请单独确认强制结束。"
-        }
-    }
-
-    /// 强制结束前必须再次核对进程身份，避免 PID 复用导致误杀。
-    func confirmForceTerminate() {
-        guard let process = selected, ProcessMonitor.canSignal(process) else {
-            status = "进程身份已改变、已结束或受到保护，请刷新后重试。"
-            return
-        }
-        let alert = NSAlert()
-        alert.alertStyle = .critical
-        alert.messageText = L10n.format("强制结束 %{0}？", arguments: [String(describing: process.name)])
-        alert.informativeText = L10n.format(
-            "PID %{0} 将被立即终止。未保存的数据可能丢失；系统服务或其他用户进程也可能无法由当前用户结束。",
-            arguments: [String(describing: process.pid)])
-        alert.addButton(withTitle: L10n.text("取消"))
-        alert.addButton(withTitle: L10n.text("强制结束"))
-        guard let window = NSApp.keyWindow ?? NSApp.windows.first(where: { $0.isVisible }) else { return }
-        alert.beginSheetModal(for: window) { [weak self] response in
-            guard response == .alertSecondButtonReturn else { return }
-            guard ProcessMonitor.canSignal(process) else {
-                self?.status = "进程身份已改变、已结束或受到保护，未发送信号。"
-                return
-            }
-            guard kill(process.pid, SIGKILL) == 0 else {
-                self?.status = "强制结束失败：\(String(cString: strerror(errno)))"
-                return
-            }
-            self?.status = "已向 \(process.name)（PID \(process.pid)）发送强制终止信号。"
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self?.refresh() }
-        }
-    }
-
-    /// 批量结束：先列出清单让用户确认，再请求终止、3 秒后强制结束残留。
-    func requestCloseUserProcesses() {
-        guard !busyClosing else { return }
-        busyClosing = true
-        status = "正在读取将关闭的进程…"
+        let user = getuid()
+        let watched = snapshot.processes.filter { $0.uid == user && Self.isWatched($0) }
+        let byPID = Dictionary(watched.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
+        // exec keeps the PID inside the same tree, so a root is alive while its PID still names itself as root.
+        let liveRoots = Set(snapshot.processes.compactMap { $0.aiRootPID == $0.pid ? $0.pid : nil })
+        let monitor = monitor
         queue.async { [weak self] in
-            let targets = ProcessBulkCloser.targets(in: ProcessMonitor().sample())
-            DispatchQueue.main.async { [weak self] in
-                self?.confirmClose(targets)
-            }
-        }
-    }
-
-    private func confirmClose(_ targets: [MonitoredProcess]) {
-        guard !targets.isEmpty else {
-            busyClosing = false
-            status = "没有可关闭的非系统进程。"
-            return
-        }
-        let alert = NSAlert()
-        alert.alertStyle = .critical
-        alert.messageText = L10n.format("关闭这 %{0} 个非系统进程？", arguments: [String(describing: targets.count)])
-        alert.informativeText = L10n.text("将关闭下列当前账户的应用、后台进程、辅助进程及命令行任务。请先保存工作，未保存的数据可能丢失。先请求终止，3 秒后强制结束仍在运行的进程。系统进程、其他账户进程及 AI Lock 自身会保留；部分服务可能自动重启。只关闭本次清单中的进程。")
-        alert.accessoryView = Self.listView(targets.map(describe).joined(separator: "\n\n"))
-        alert.addButton(withTitle: L10n.text("取消"))
-        alert.addButton(withTitle: L10n.text("确认关闭"))
-        alert.buttons.last?.hasDestructiveAction = true
-        guard let window = NSApp.keyWindow ?? NSApp.windows.first(where: { $0.isVisible }) else {
-            busyClosing = false
-            return
-        }
-        alert.beginSheetModal(for: window) { [weak self] response in
-            guard let self else { return }
-            guard response == .alertSecondButtonReturn else {
-                self.busyClosing = false
-                self.status = "已取消，未关闭任何进程。"
-                return
-            }
-            self.closeUserProcesses(targets)
-        }
-    }
-
-    private func closeUserProcesses(_ targets: [MonitoredProcess]) {
-        status = "正在关闭 \(targets.count) 个非系统进程…"
-        netMonitor.stop()
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let results = ProcessBulkCloser.close(targets)
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.busyClosing = false
-                if self.timer != nil { self.netMonitor.start() }
-                self.refresh()
-                let closed = results.filter { $0.exited }.count
-                let summary = "已结束 \(closed) 个，未关闭或无法核实 \(results.count - closed) 个。"
-                self.status = summary
-                let alert = NSAlert()
-                alert.messageText = L10n.text("进程关闭结果")
-                alert.informativeText = L10n.text(summary + L10n.text(" 系统可能重新启动部分后台服务。"))
-                alert.accessoryView = Self.listView(results.map {
-                    "\($0.message) · \(self.describe($0.process))"
-                }.joined(separator: "\n\n"))
-                alert.addButton(withTitle: L10n.text("完成"))
-                if let window = NSApp.keyWindow ?? NSApp.windows.first(where: { $0.isVisible }) {
-                    alert.beginSheetModal(for: window)
+            let sampled: [MonitoredProcess] = monitor.sample(only: Set(byPID.keys)).compactMap { process in
+                guard let descriptor = byPID[process.pid], let start = process.startTime,
+                      abs(descriptor.start - Int64((start.timeIntervalSince1970 * 1_000_000).rounded())) <= 1_000 else { return nil }
+                var matched = process
+                if process.executablePath.isEmpty, !descriptor.executable.isEmpty {
+                    matched = MonitoredProcess(pid: process.pid, name: process.name, executablePath: descriptor.executable,
+                                               cpuPercent: process.cpuPercent, memoryBytes: process.memoryBytes, startTime: process.startTime,
+                                               isProtected: process.isProtected, userID: process.userID)
                 }
+                matched.identity = descriptor
+                matched.ports = descriptor.listeningPorts ?? []
+                return matched
+            }
+            DispatchQueue.main.async { self?.update(sampled, liveRoots: liveRoots) }
+        }
+    }
+
+    private func update(_ sampled: [MonitoredProcess], liveRoots: Set<Int32>) {
+        sampling = false
+        let now = Date()
+        var leftovers = Set<String>(), busy = Set<String>(), goneRoots = Set<Int32>()
+        for process in sampled {
+            guard let identity = process.identity, let root = identity.aiRootPID else { continue }
+            let key = Self.key(process)
+            // Only forked descendants count: an app the AI opened through Launch Services is meant to stay open.
+            if identity.attribution == "descendant" || identity.attribution == "baseline", !liveRoots.contains(root) {
+                goneRoots.insert(root)
+                let since = rootGoneSince[root] ?? now
+                rootGoneSince[root] = since
+                if now.timeIntervalSince(since) >= Self.leftoverGrace { leftovers.insert(key) }
+            }
+            // The AI tool's own processes, such as a local model answering, may stay busy.
+            if identity.attribution != "self", process.cpuPercent >= Self.busyPercent {
+                let since = busySince[key] ?? now
+                busySince[key] = since
+                if now.timeIntervalSince(since) >= Self.busyDuration { busy.insert(key) }
+            } else {
+                busySince.removeValue(forKey: key)
+            }
+        }
+        let keys = Set(sampled.map(Self.key))
+        busySince = busySince.filter { keys.contains($0.key) }
+        rootGoneSince = rootGoneSince.filter { goneRoots.contains($0.key) }
+        entries = sampled
+        self.leftovers = leftovers
+        self.busy = busy
+        alert(sampled, keys: keys)
+    }
+
+    var groups: [AIProcessGroup] {
+        var result: [String: AIProcessGroup] = [:]
+        for process in entries {
+            guard let identity = process.identity, identity.isAttributedToAI else { continue }
+            let tool = Self.tool(identity)
+            let exited = leftovers.contains(Self.key(process))
+            let id = tool + (exited ? "|exited" : "")
+            if result[id] == nil { result[id] = AIProcessGroup(tool: tool, exited: exited, icon: Self.icon(identity.aiRootExecutable)) }
+            result[id]?.processes.append(process)
+        }
+        let busy = busy
+        func urgent(_ group: AIProcessGroup) -> Bool { group.exited || group.processes.contains { busy.contains(Self.key($0)) } }
+        return result.values.sorted {
+            urgent($0) != urgent($1) ? urgent($0) : $0.cpu > $1.cpu
+        }
+    }
+
+    func needsAction(_ process: MonitoredProcess) -> Bool {
+        let key = Self.key(process)
+        return leftovers.contains(key) || busy.contains(key)
+    }
+
+    // ---------------------------------------------------------------- 通知
+
+    private func alert(_ sampled: [MonitoredProcess], keys: Set<String>) {
+        let byKey = Dictionary(sampled.map { (Self.key($0), $0) }, uniquingKeysWith: { first, _ in first })
+        var byRoot: [Int32: [MonitoredProcess]] = [:]
+        for key in leftovers {
+            if let process = byKey[key], let root = process.identity?.aiRootPID { byRoot[root, default: []].append(process) }
+        }
+        alertedRoots.formIntersection(byRoot.keys)
+        for (root, processes) in byRoot where alertedRoots.insert(root).inserted {
+            let tool = processes[0].identity.map(Self.tool) ?? processes[0].name
+            post(title: L10n.text("AI 退出后留下了程序"),
+                 subtitle: L10n.format("%{0} · %{1} 个程序仍在运行", arguments: [tool, String(processes.count)]),
+                 body: L10n.format("%{0} 在 %{1} 退出后还在后台运行，可能是没关掉的开发服务器或后台任务。不需要的话可以直接结束。",
+                                   arguments: [Self.names(processes), tool]),
+                 tool: tool, muteTitle: Self.leftoverMuteTitle, targets: processes)
+        }
+
+        alertedBusy.formIntersection(keys)
+        let fresh = busy.subtracting(alertedBusy).compactMap { byKey[$0] }
+        alertedBusy.formUnion(busy)
+        let now = Date()
+        for (tool, processes) in Dictionary(grouping: fresh, by: { $0.identity.map(Self.tool) ?? $0.name }) {
+            if let last = lastBusyAlert[tool], now.timeIntervalSince(last) < Self.busyRepeatInterval { continue }
+            lastBusyAlert[tool] = now
+            let ranked = processes.sorted { $0.cpuPercent > $1.cpuPercent }
+            post(title: L10n.text("AI 启动的程序长时间占满处理器"),
+                 subtitle: tool + " · " + Self.names(ranked),
+                 body: L10n.text("已连续 2 分钟以上占用大量处理器，可能卡在死循环，也可能在编译或做大量计算。不需要的话可以直接结束。"),
+                 tool: tool, muteTitle: Self.busyMuteTitle, targets: ranked)
+        }
+    }
+
+    private static func names(_ processes: [MonitoredProcess]) -> String {
+        var seen = Set<String>()
+        let unique = processes.map(\.name).filter { seen.insert($0).inserted }
+        let shown = unique.prefix(3).joined(separator: L10n.isEnglish ? ", " : "、")
+        return unique.count > 3 ? L10n.format("%{0} 等", arguments: [shown]) : shown
+    }
+
+    private func post(title: String, subtitle: String, body: String, tool: String, muteTitle: String, targets: [MonitoredProcess]) {
+        guard NotificationManager.shared.auditEnabled,
+              !AuditExtensionClient.shared.notificationsMuted(tool: tool, title: muteTitle) else { return }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.subtitle = subtitle
+        content.body = body
+        content.sound = .default
+        content.categoryIdentifier = NotificationManager.processCategory
+        content.userInfo = ["tool": tool, "threat": muteTitle, "targets": targets.map(Self.encode)]
+        UNUserNotificationCenter.current().add(UNNotificationRequest(
+            identifier: "ailock.process.\(UUID().uuidString)", content: content, trigger: nil
+        )) { error in
+            if let error { log("AI 进程通知失败：\(error.localizedDescription)") }
+        }
+    }
+
+    /// The reference-date interval round-trips exactly, so the identity check before ending still matches.
+    private static func encode(_ process: MonitoredProcess) -> [String: Any] {
+        ["pid": Int(process.pid), "start": process.startTime?.timeIntervalSinceReferenceDate ?? 0,
+         "path": process.executablePath, "name": process.name]
+    }
+
+    private static func targets(from userInfo: [AnyHashable: Any]) -> [MonitoredProcess] {
+        (userInfo["targets"] as? [[String: Any]] ?? []).compactMap { item in
+            guard let pid = item["pid"] as? Int, let start = item["start"] as? Double, start != 0,
+                  let path = item["path"] as? String else { return nil }
+            return MonitoredProcess(pid: pid_t(pid), name: item["name"] as? String ?? "", executablePath: path,
+                                    cpuPercent: 0, memoryBytes: 0, startTime: Date(timeIntervalSinceReferenceDate: start),
+                                    isProtected: false, userID: getuid())
+        }
+    }
+
+    // ---------------------------------------------------------------- 结束进程
+
+    /// Asks each program to quit and force-ends whatever is still running three seconds later. Every signal is sent only
+    /// after the PID, start time and path still match, so a reused PID is never hit.
+    func end(_ targets: [MonitoredProcess], completion: @escaping (_ failed: Int, _ summary: String) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let failed = ProcessBulkCloser.close(targets).filter { !$0.exited }.count
+            DispatchQueue.main.async { [weak self] in
+                self?.refresh()
+                completion(failed, failed == 0
+                    ? L10n.format("已结束 %{0} 个程序。", arguments: [String(targets.count)])
+                    : L10n.format("有 %{0} 个程序没能结束：可能受系统保护，或已经换成了别的程序。", arguments: [String(failed)]))
             }
         }
     }
 
-    private func describe(_ process: MonitoredProcess) -> String {
-        let appName = NSRunningApplication(processIdentifier: process.pid)?.localizedName
-        let name = appName.map { $0 == process.name ? $0 : "\($0) · \(process.name)" } ?? process.name
-        return "\(name)  ·  PID \(process.pid)\n\(process.executablePath)"
-    }
-
-    static func listView(_ content: String) -> NSScrollView {
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 600, height: 300))
-        scroll.hasVerticalScroller = true
-        scroll.borderType = .bezelBorder
-        let text = NSTextView(frame: scroll.bounds)
-        text.isEditable = false
-        text.isSelectable = true
-        text.font = .systemFont(ofSize: 12)
-        text.textContainerInset = NSSize(width: 8, height: 8)
-        text.isVerticallyResizable = true
-        text.isHorizontallyResizable = false
-        text.autoresizingMask = [.width]
-        text.textContainer?.widthTracksTextView = true
-        text.textContainer?.containerSize = NSSize(width: scroll.bounds.width, height: .greatestFiniteMagnitude)
-        text.string = content
-        scroll.documentView = text
-        return scroll
-    }
-
-    func revealInFinder() {
-        guard let process = selected, !process.executablePath.isEmpty else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: process.executablePath)])
+    func endFromNotification(_ userInfo: [AnyHashable: Any]) {
+        end(Self.targets(from: userInfo)) { failed, summary in
+            guard failed > 0 else { return }
+            let content = UNMutableNotificationContent()
+            content.title = L10n.text("没能结束程序")
+            content.body = summary
+            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "ailock.process-result.\(UUID().uuidString)", content: content, trigger: nil))
+        }
     }
 }
 
 // ============================================================================
-// MARK: - 视图
+// MARK: - AI 活动首页：正在运行的 AI
 // ============================================================================
 
-struct LumenProcessesView: View {
-    @ObservedObject private var localizationState = LumenLanguageState.shared
-    @ObservedObject private var telemetry = ProcessTelemetryClient.shared
-    @ObservedObject private var extensions = SystemExtensionController.shared
-    @StateObject private var model = ProcessesModel()
+struct AIRunningPanel: View {
+    @ObservedObject private var watcher = AIProcessWatcher.shared
+    @State private var expanded: String?
+    @State private var pending: [MonitoredProcess] = []
+    @State private var confirming = false
+    @State private var message: String?
+    private static let shownPerGroup = 8
+
+    var body: some View {
+        let groups = watcher.groups
+        LumenPanel("正在运行的 AI", code: "RUNNING", trailing: AnyView(
+            Button(L10n.text("全部进程")) { AIActivityNavigation.showProcesses() }
+                .lumenButton(.plain, compact: true)
+                .disabled(!watcher.available)
+        )) {
+            VStack(alignment: .leading, spacing: 2) {
+                if !watcher.available {
+                    note(L10n.text("连接审计扩展后，这里会显示正在运行的 AI，以及它们启动的程序。"))
+                } else if groups.isEmpty {
+                    note(L10n.text("现在没有 AI 在运行。"))
+                } else {
+                    ForEach(groups) { group in
+                        row(group)
+                        if expanded == group.id { details(group) }
+                    }
+                }
+                if let message { note(message).padding(.top, 4) }
+            }
+        }
+        .alert(confirmTitle, isPresented: $confirming) {
+            Button(L10n.text("取消"), role: .cancel) {}
+            Button(L10n.text("结束"), role: .destructive) { end(pending) }
+        } message: {
+            Text(L10n.text("会先请求正常退出，3 秒后仍在运行的会被强制结束。未保存的内容可能丢失。"))
+        }
+    }
+
+    private var confirmTitle: String {
+        pending.count == 1
+            ? L10n.format("结束 %{0}？", arguments: [pending[0].name])
+            : L10n.format("结束这 %{0} 个程序？", arguments: [String(pending.count)])
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text)
+            .font(Lumen.Typo.caption())
+            .foregroundStyle(Lumen.Palette.textFaint)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.vertical, 4)
+    }
+
+    private func row(_ group: AIProcessGroup) -> some View {
+        let open = expanded == group.id
+        let busyCount = group.processes.filter { watcher.busy.contains(AIProcessWatcher.key($0)) }.count
+        return Button { expanded = open ? nil : group.id } label: {
+            HStack(spacing: 10) {
+                AppGlyph(name: group.tool, image: group.icon, size: 24)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(group.tool)
+                        .font(Lumen.Typo.dense())
+                        .fontWeight(.semibold)
+                        .foregroundStyle(Lumen.Palette.text)
+                        .lineLimit(1)
+                    Text(group.exited
+                         ? L10n.format("已退出，留下 %{0} 个程序还在运行", arguments: [String(group.processes.count)])
+                         : L10n.format("运行中 · %{0} 个程序", arguments: [String(group.processes.count)]))
+                        .font(Lumen.Typo.caption())
+                        .foregroundStyle(group.exited ? Lumen.Palette.cautionInk : Lumen.Palette.textMuted)
+                }
+                Spacer(minLength: 8)
+                if busyCount > 0 { Pill("占用过高", tone: .caution) }
+                Text(L10n.format("处理器 %{0}", arguments: [String(format: "%.0f%%", group.cpu)]))
+                    .font(Lumen.Typo.caption()).monospacedDigit()
+                    .foregroundStyle(Lumen.Palette.textMuted)
+                Text(L10n.format("内存 %{0}", arguments: [UnitFormat.bytes(group.memory)]))
+                    .font(Lumen.Typo.caption()).monospacedDigit()
+                    .foregroundStyle(Lumen.Palette.textMuted)
+                    .frame(minWidth: 84, alignment: .trailing)
+                Image(systemName: open ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Lumen.Palette.textFaint)
+            }
+            .padding(.vertical, 7)
+            .padding(.horizontal, 6)
+            .background(open ? Lumen.Palette.rowSelected : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func details(_ group: AIProcessGroup) -> some View {
+        let ranked = group.processes.sorted {
+            let left = watcher.needsAction($0), right = watcher.needsAction($1)
+            return left != right ? left : $0.cpuPercent > $1.cpuPercent
+        }
+        let shown = Array(ranked.prefix(Self.shownPerGroup))
+        return VStack(alignment: .leading, spacing: 0) {
+            ForEach(shown) { process in
+                HStack(spacing: 8) {
+                    Text(process.name)
+                        .font(Lumen.Typo.dense())
+                        .foregroundStyle(Lumen.Palette.text)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if watcher.leftovers.contains(AIProcessWatcher.key(process)) { Pill("AI 已退出", tone: .caution) }
+                    if watcher.busy.contains(AIProcessWatcher.key(process)) { Pill("占用过高", tone: .caution) }
+                    Spacer(minLength: 8)
+                    MonoText(text: String(format: "%.1f%%", process.cpuPercent), size: 10.5, color: Lumen.Palette.textMuted)
+                    MonoText(text: UnitFormat.bytes(process.memoryBytes), size: 10.5, color: Lumen.Palette.textMuted)
+                        .frame(minWidth: 70, alignment: .trailing)
+                    if watcher.needsAction(process) {
+                        Button(L10n.text("结束")) { ask([process]) }
+                            .lumenButton(.secondary, compact: true)
+                            .disabled(process.isProtected)
+                    }
+                }
+                .padding(.vertical, 4)
+                .help(process.executablePath)
+            }
+            HStack(spacing: 8) {
+                if group.processes.count > shown.count {
+                    Text(L10n.format("另有 %{0} 个程序，可在「全部进程」中查看", arguments: [String(group.processes.count - shown.count)]))
+                        .font(Lumen.Typo.caption())
+                        .foregroundStyle(Lumen.Palette.textFaint)
+                }
+                Spacer(minLength: 0)
+                if group.exited {
+                    Button(L10n.text("全部结束")) { ask(group.processes) }
+                        .lumenButton(.secondary, compact: true)
+                }
+            }
+            .padding(.top, 4)
+        }
+        .padding(.leading, 40)
+        .padding(.trailing, 6)
+        .padding(.bottom, 8)
+    }
+
+    private func ask(_ targets: [MonitoredProcess]) {
+        pending = targets.filter { !$0.isProtected }
+        confirming = !pending.isEmpty
+    }
+
+    private func end(_ targets: [MonitoredProcess]) {
+        message = L10n.text("正在结束…")
+        AIProcessWatcher.shared.end(targets) { _, summary in message = summary }
+    }
+}
+
+// ============================================================================
+// MARK: - 全部记录：运行中的进程
+// ============================================================================
+
+struct AIProcessTable: View {
+    @ObservedObject private var watcher = AIProcessWatcher.shared
+    @State private var search = ""
+    @State private var sortKey: SortKey = .cpu
+    @State private var ascending = false
+    @State private var selection: String?
+    @State private var pending: MonitoredProcess?
+    @State private var confirming = false
+    @State private var message: String?
+
+    enum SortKey: String, CaseIterable {
+        case cpu, memory
+        var title: String { self == .cpu ? "处理器" : "内存" }
+    }
 
     private static let columns: [ColumnSpec] = [
         .flex("进程", min: 150, ideal: 190),
         .fixed("PID", 66, alignment: .trailing, numeric: true),
         .fixed("处理器", 78, alignment: .trailing, numeric: true),
         .fixed("内存", 92, alignment: .trailing, numeric: true),
-        .fixed("网络", 128, alignment: .trailing, numeric: true),
-        .flex("端口", min: 100, ideal: 130),
+        .flex("端口", min: 90, ideal: 110),
         .flex("身份", min: 130, ideal: 170),
         .flex("可执行文件", min: 160, ideal: 300),
-        .fixed("状态", 76)
+        .fixed("状态", 92)
     ]
 
     var body: some View {
-        let _ = localizationState.revision
-        ModulePage(
-            module: .processes,
-            subtitle: subtitle,
-            trailing: { headerActions },
-            footer: { footer },
-            content: {
-                if model.telemetryConnected { table } else { unavailable }
-            }
-        )
-        .onAppear { model.start() }
-        .onDisappear { model.stop() }
-        .onChange(of: model.telemetryConnected) { _, connected in
-            if connected { model.refresh() } else { ModuleBadgeCenter.shared.report(.processes, nil) }
-        }
-        .moduleActivity(module: .processes,
-                        onResume: { model.start() },
-                        onSuspend: { model.stop() })
-    }
-
-    private var subtitle: String {
-        guard model.telemetryConnected else { return L10n.text("需要审计扩展才能识别 AI 进程") }
-        return UnitFormat.joined([
-            L10n.text(model.status),
-            L10n.text(telemetry.status),
-            L10n.format("已按%{0} · %{1}排序", arguments: [
-                L10n.text(model.sortKey.title),
-                L10n.text(model.ascending ? "升序" : "降序")
-            ])
-        ])
-    }
-
-    @ViewBuilder
-    private var headerActions: some View {
-        Button(L10n.text("结束所选")) { model.terminateSelected() }
-            .lumenButton(.secondary, icon: "xmark.octagon")
-            .disabled(model.selected == nil || model.selected?.isProtected == true)
-        Button(L10n.text("关闭非系统进程")) { model.requestCloseUserProcesses() }
-            .lumenButton(.secondary, icon: "power")
-            .disabled(model.busyClosing)
-    }
-
-    @ViewBuilder
-    private var unavailable: some View {
-        if telemetry.connecting || telemetry.connected {
-            EmptyState(symbol: "hourglass", title: "正在连接审计扩展…", detail: telemetry.connected ? telemetry.status : nil)
-        } else {
-            VStack(spacing: Lumen.Metrics.s3) {
-                Image(systemName: "cpu")
-                    .font(.system(size: 26, weight: .light))
-                    .foregroundStyle(Lumen.Palette.textGhost)
-                Text(L10n.text("需要审计扩展"))
-                    .font(Lumen.Typo.heading())
-                    .foregroundStyle(Lumen.Palette.textMuted)
-                Text(L10n.text("这一页列出 AI 启动的进程和未正式签名的程序，以及它们的签名身份与派生链，这些信息都来自审计扩展。查看一般进程的处理器、内存和能耗，请用系统自带的活动监视器。"))
+        LumenPanel("运行中的进程", code: "PROCESSES", trailing: AnyView(
+            Button(L10n.text("打开活动监视器")) { Self.openActivityMonitor() }
+                .lumenButton(.plain, compact: true)
+        )) {
+            VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
+                Text(L10n.text("只列出 AI 启动的程序，以及没有正式签名的程序；签名身份和派生链来自审计扩展。其他进程请用系统自带的活动监视器查看。"))
                     .font(Lumen.Typo.caption())
-                    .foregroundStyle(Lumen.Palette.textFaint)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 380)
-                HStack(spacing: Lumen.Metrics.s2) {
-                    Button(L10n.text("安装 / 更新审计扩展")) { extensions.activateAudit() }
-                        .lumenButton(.primary, compact: true)
-                        .disabled(extensions.busy)
-                    Button(L10n.text("打开活动监视器")) { Self.openActivityMonitor() }
-                        .lumenButton(.secondary, compact: true)
+                    .foregroundStyle(Lumen.Palette.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                if watcher.available { table } else {
+                    EmptyState(symbol: "cpu", title: "需要审计扩展", detail: "安装并在系统设置中批准审计扩展后，这里会列出 AI 启动的程序。")
+                        .frame(height: 180)
                 }
-                .padding(.top, 2)
-                if extensions.status != "尚未查询系统扩展" {
-                    Text(L10n.text(extensions.status))
-                        .font(Lumen.Typo.caption())
-                        .foregroundStyle(Lumen.Palette.textFaint)
+                if let message {
+                    Text(message).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textMuted)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(Lumen.Metrics.s8)
+        }
+        .alert(L10n.format("结束 %{0}？", arguments: [pending?.name ?? ""]), isPresented: $confirming) {
+            Button(L10n.text("取消"), role: .cancel) {}
+            Button(L10n.text("结束"), role: .destructive) {
+                guard let pending else { return }
+                message = L10n.text("正在结束…")
+                watcher.end([pending]) { _, summary in message = summary }
+            }
+        } message: {
+            Text(L10n.text("会先请求正常退出，3 秒后仍在运行的会被强制结束。未保存的内容可能丢失。"))
         }
     }
 
@@ -427,85 +502,91 @@ struct LumenProcessesView: View {
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
     }
 
-    private var toolbar: some View {
-        ModuleToolbar {
-            SearchBox(placeholder: "进程 / 路径 / 端口", text: $model.search, width: 220)
-            SegmentedBar(options: ProcessesModel.Scope.allCases.map { ($0.title, $0) }, selection: $model.scope)
-                .help(L10n.text("「需关注」只列出 AI 进程树中的进程，以及未签名或 ad-hoc 签名的程序。"))
-            SegmentedBar(
-                options: ProcessesModel.ProcessSort.allCases.map { ($0.title, $0) },
-                selection: Binding(
-                    get: { model.sortKey },
-                    set: { newValue in
-                        if model.sortKey == newValue { model.ascending.toggle() } else { model.sortKey = newValue; model.ascending = false }
-                    }
-                )
-            )
-            Spacer(minLength: 8)
-            if let selected = model.selected {
-                Text(L10n.format("已选 %{0}", arguments: [selected.name]))
-                    .font(Lumen.Typo.caption())
-                    .foregroundStyle(Lumen.Palette.textFaint)
-            }
-            IconAction(symbol: "arrow.clockwise", help: "立即刷新") { model.refresh() }
+    private var visible: [MonitoredProcess] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtered = query.isEmpty ? watcher.entries : watcher.entries.filter {
+            $0.name.localizedCaseInsensitiveContains(query)
+                || $0.executablePath.localizedCaseInsensitiveContains(query)
+                || $0.ports.contains { String($0).contains(query) }
+                || ($0.identity.map { [$0.signingID ?? "", $0.teamID ?? "", ($0.lineage ?? []).joined(separator: " ")].joined(separator: " ") }?
+                    .localizedCaseInsensitiveContains(query) ?? false)
         }
+        return filtered.sorted {
+            switch sortKey {
+            case .cpu: return ascending ? $0.cpuPercent < $1.cpuPercent : $0.cpuPercent > $1.cpuPercent
+            case .memory: return ascending ? $0.memoryBytes < $1.memoryBytes : $0.memoryBytes > $1.memoryBytes
+            }
+        }
+    }
+
+    private var selected: MonitoredProcess? {
+        guard let selection else { return nil }
+        return watcher.entries.first { AIProcessWatcher.key($0) == selection }
     }
 
     private var table: some View {
-        VStack(spacing: 0) {
-            toolbar
-            ScrollView(.vertical, showsIndicators: true) {
-                LazyVStack(spacing: 0) {
-                    GridHeaderRow(columns: Self.columns)
-                    ForEach(model.visible) { process in
-                        ProcessRow(
-                            process: process,
-                            columns: Self.columns,
-                            selected: model.selection == process.pid,
-                            onSelect: { model.selection = process.pid },
-                            onOpen: { model.revealInFinder() },
-                            onTerminate: { model.selection = process.pid; model.terminateSelected() },
-                            onForce: { model.selection = process.pid; model.confirmForceTerminate() }
-                        )
-                    }
-                    if model.visible.isEmpty {
-                        Group {
-                            if model.entries.isEmpty {
-                                EmptyState(symbol: "cpu", title: "正在读取进程…")
-                            } else if model.scope == .attention {
-                                EmptyState(symbol: "checkmark.shield",
-                                           title: model.search.isEmpty ? "没有需关注的进程" : "没有匹配的进程",
-                                           detail: "「需关注」只列出 AI 进程树中的进程，以及未签名或 ad-hoc 签名的程序。",
-                                           action: (label: "显示全部进程", run: { model.scope = .all }))
-                            } else {
-                                EmptyState(symbol: "cpu", title: "没有匹配的进程", detail: "换个关键词，或清空搜索条件。")
-                            }
+        let rows = visible
+        return VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
+            HStack(spacing: Lumen.Metrics.s2) {
+                SearchBox(placeholder: "进程 / 路径 / 端口", text: $search, width: 220)
+                SegmentedBar(
+                    options: SortKey.allCases.map { ($0.title, $0) },
+                    selection: Binding(
+                        get: { sortKey },
+                        set: { newValue in
+                            if sortKey == newValue { ascending.toggle() } else { sortKey = newValue; ascending = false }
                         }
-                        .frame(height: 220)
-                    }
+                    )
+                )
+                Spacer(minLength: 8)
+                Text(UnitFormat.joined([
+                    L10n.format("%{0} 个进程", arguments: [String(watcher.entries.count)]),
+                    L10n.format("AI 进程树 %{0} 个", arguments: [String(watcher.entries.filter { $0.identity?.isAttributedToAI == true }.count)])
+                ]))
+                .font(Lumen.Typo.caption())
+                .foregroundStyle(Lumen.Palette.textFaint)
+                IconAction(symbol: "arrow.clockwise", help: "立即刷新") { watcher.refresh() }
+            }
+            VStack(spacing: 0) {
+                GridHeaderRow(columns: Self.columns)
+                ForEach(rows) { process in
+                    let key = AIProcessWatcher.key(process)
+                    ProcessRow(
+                        process: process,
+                        columns: Self.columns,
+                        status: status(process),
+                        selected: selection == key,
+                        onSelect: { selection = key },
+                        onOpen: { reveal(process) },
+                        onEnd: { pending = process; confirming = true }
+                    )
+                }
+                if rows.isEmpty {
+                    EmptyState(symbol: "checkmark.shield",
+                               title: search.isEmpty ? "没有 AI 启动的程序在运行" : "没有匹配的进程",
+                               detail: search.isEmpty ? "也没有未正式签名的程序在运行。" : "换个关键词，或清空搜索条件。")
+                        .frame(height: 160)
                 }
             }
-            .scrollContentBackground(.hidden)
-            .background(Lumen.Palette.canvas)
-            if let selected = model.selected {
-                ProcessDetailPanel(process: selected)
-                    .padding(.horizontal, Lumen.Metrics.pageInset)
-                    .padding(.vertical, Lumen.Metrics.s3)
+            if let selected {
+                ProcessDetail(process: selected)
+                    .padding(12)
+                    .background(Lumen.Palette.sunken, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
         }
     }
 
-    private var footer: some View {
-        PageFooter(
-            leading: model.telemetryConnected ? model.status : L10n.text("未连接审计扩展"),
-            tone: model.telemetryConnected ? .active : .caution,
-            trailing: model.telemetryConnected ? [
-                "\(model.entries.count) 个进程",
-                L10n.format("AI 进程树 %{0} 个", arguments: [String(model.aiAttributedCount)]),
-                "合计处理器 \(String(format: "%.1f", model.cpuTotal))%",
-                "合计内存 \(UnitFormat.bytes(model.memoryTotal))"
-            ] : []
-        )
+    private func status(_ process: MonitoredProcess) -> (text: String, tone: PillTone) {
+        let key = AIProcessWatcher.key(process)
+        if watcher.leftovers.contains(key) { return ("AI 已退出", .caution) }
+        if watcher.busy.contains(key) { return ("占用过高", .caution) }
+        if process.isProtected { return ("受保护", .neutral) }
+        return ("运行中", .active)
+    }
+
+    private func reveal(_ process: MonitoredProcess) {
+        guard !process.executablePath.isEmpty else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: process.executablePath)])
     }
 }
 
@@ -514,55 +595,43 @@ struct LumenProcessesView: View {
 // ============================================================================
 
 /// Identity and lineage from the extension; local sampling only knows PID, path and user.
-private struct ProcessDetailPanel: View {
+private struct ProcessDetail: View {
     let process: MonitoredProcess
 
     var body: some View {
-        LumenPanel("进程身份", code: "IDENTITY") {
-            VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
-                HStack(spacing: 8) {
-                    Text("\(process.name) · PID \(process.pid)").font(.system(size: 12, weight: .semibold))
-                    ForEach(ProcessIdentityBadge.badges(for: process), id: \.text) { badge in Pill(badge.text, tone: badge.tone) }
-                    Spacer()
+        VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
+            HStack(spacing: 8) {
+                Text("\(process.name) · PID \(process.pid)").font(.system(size: 12, weight: .semibold))
+                ForEach(ProcessIdentityBadge.badges(for: process), id: \.text) { badge in Pill(badge.text, tone: badge.tone) }
+                Spacer()
+            }
+            DetailPair(key: "可执行文件", value: process.executablePath.isEmpty ? "—" : process.executablePath, mono: true)
+            DetailPair(key: "用户", value: "uid \(process.userID)" + (process.startTime.map { " · " + L10n.text("启动于") + " " + $0.formatted(date: .abbreviated, time: .standard) } ?? ""))
+            if let identity = process.identity {
+                DetailPair(key: "签名 ID", value: (identity.signingID ?? "").isEmpty ? L10n.text("无（未签名或未知）") : identity.signingID!, mono: true)
+                DetailPair(key: "Team ID", value: (identity.teamID ?? "").isEmpty ? "—" : identity.teamID!, mono: true)
+                if let flags = identity.codeSigningFlags {
+                    DetailPair(key: "签名标志", value: String(format: "0x%08x", flags) + (identity.platformBinary == true ? " · " + L10n.text("平台二进制") : "") + (identity.isAdHoc ? " · ad-hoc" : ""), mono: true)
                 }
-                DetailPair(key: "可执行文件", value: process.executablePath.isEmpty ? "—" : process.executablePath, mono: true)
-                DetailPair(key: "用户", value: "uid \(process.userID)" + (process.startTime.map { " · " + L10n.text("启动于") + " " + $0.formatted(date: .abbreviated, time: .standard) } ?? ""))
-                if let identity = process.identity {
-                    DetailPair(key: "签名 ID", value: (identity.signingID ?? "").isEmpty ? L10n.text("无（未签名或未知）") : identity.signingID!, mono: true)
-                    DetailPair(key: "Team ID", value: (identity.teamID ?? "").isEmpty ? "—" : identity.teamID!, mono: true)
-                    if let flags = identity.codeSigningFlags {
-                        DetailPair(key: "签名标志", value: String(format: "0x%08x", flags) + (identity.platformBinary == true ? " · " + L10n.text("平台二进制") : "") + (identity.isAdHoc ? " · ad-hoc" : ""), mono: true)
-                    }
-                    DetailPair(key: "父进程", value: "PID \(identity.parentPID)", mono: true)
-                    if let lineage = identity.lineage, lineage.count > 1 {
-                        DetailPair(key: "派生链", value: lineage.joined(separator: " → "), mono: true)
-                    }
-                    if let root = identity.aiRootExecutable, let pid = identity.aiRootPID {
-                        DetailPair(key: "AI 归属", value: L10n.format("%{0}（PID %{1}）· %{2}", arguments: [FileAuditRecord.applicationName(for: root), String(pid), L10n.text(ProcessIdentityBadge.attributionTitle(identity.attribution))]))
-                    }
-                    if let cwd = identity.cwd, !cwd.isEmpty { DetailPair(key: "工作目录", value: cwd, mono: true) }
-                    if let tty = identity.tty, !tty.isEmpty { DetailPair(key: "终端", value: tty, mono: true) }
-                    if let arguments = identity.arguments, arguments.count > 1 {
-                        DetailPair(key: "命令行", value: arguments.joined(separator: " "), mono: true)
-                    }
-                    if let source = identity.identitySource {
-                        Text(L10n.text(source == "es" ? "签名信息来自 Endpoint Security 在进程启动时的记录。" : "进程早于审计客户端启动，签名信息按运行中的代码读取；父子派生链来自启动时的快照。"))
-                            .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
-                    }
-                } else {
-                    Text(L10n.text("扩展尚未描述此进程（可能刚启动或已退出）。"))
+                DetailPair(key: "父进程", value: "PID \(identity.parentPID)", mono: true)
+                if let lineage = identity.lineage, lineage.count > 1 {
+                    DetailPair(key: "派生链", value: lineage.joined(separator: " → "), mono: true)
+                }
+                if let root = identity.aiRootExecutable, let pid = identity.aiRootPID {
+                    DetailPair(key: "AI 归属", value: L10n.format("%{0}（PID %{1}）· %{2}", arguments: [FileAuditRecord.applicationName(for: root), String(pid), L10n.text(ProcessIdentityBadge.attributionTitle(identity.attribution))]))
+                }
+                if let cwd = identity.cwd, !cwd.isEmpty { DetailPair(key: "工作目录", value: cwd, mono: true) }
+                if let tty = identity.tty, !tty.isEmpty { DetailPair(key: "终端", value: tty, mono: true) }
+                if let arguments = identity.arguments, arguments.count > 1 {
+                    DetailPair(key: "命令行", value: arguments.joined(separator: " "), mono: true)
+                }
+                if let source = identity.identitySource {
+                    Text(L10n.text(source == "es" ? "签名信息来自 Endpoint Security 在进程启动时的记录。" : "进程早于审计客户端启动，签名信息按运行中的代码读取；父子派生链来自启动时的快照。"))
                         .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
                 }
             }
         }
-    }
-}
-
-private extension MonitoredProcess {
-    /// AI process trees plus programs without a real signing identity; platform binaries never qualify.
-    var needsAttention: Bool {
-        guard let identity else { return false }
-        return identity.isAttributedToAI || (identity.platformBinary != true && (identity.isUnsigned || identity.isAdHoc))
+        .textSelection(.enabled)
     }
 }
 
@@ -607,7 +676,6 @@ private struct GridHeaderRow: View {
         }
         .frame(height: 26)
         .hairlineBottom()
-        .background(Lumen.Palette.canvas)
     }
 }
 
@@ -619,23 +687,19 @@ private extension ColumnSpec {
 private struct ProcessRow: View {
     let process: MonitoredProcess
     let columns: [ColumnSpec]
+    let status: (text: String, tone: PillTone)
     let selected: Bool
     let onSelect: () -> Void
     let onOpen: () -> Void
-    let onTerminate: () -> Void
-    let onForce: () -> Void
-
-    private var canAct: Bool { !process.isProtected }
-    private var networkTotal: Double { process.networkDown + process.networkUp }
+    let onEnd: () -> Void
 
     var body: some View {
         // Selection is drawn below with a stronger tint than the shared GridRow highlight,
         // so the shared highlight stays off here to avoid stacking two backgrounds.
         GridRow(selected: false, onTap: onSelect, onDoubleTap: onOpen, fixedHeight: 42) {
             HStack(spacing: 0) {
-                // 进程名 + 图标
                 HStack(spacing: 9) {
-                    AppGlyph(name: process.name, image: icon, size: 30)
+                    AppGlyph(name: process.name, image: ApplicationArtwork.process(pid: process.pid, path: process.executablePath), size: 30)
                     Text(process.name)
                         .font(Lumen.Typo.dense())
                         .foregroundStyle(Lumen.Palette.text)
@@ -651,24 +715,6 @@ private struct ProcessRow: View {
                             tone: process.cpuPercent >= 50 ? Lumen.Palette.cautionInk : Lumen.Palette.text)
                 numericCell(UnitFormat.bytes(process.memoryBytes), width: 92)
 
-                // 网络列：上下行分别给数值与单位
-                HStack(spacing: 0) {
-                    if networkTotal > 0 {
-                        HStack(spacing: 3) {
-                            Text("↓").font(.system(size: 9, weight: .bold)).foregroundStyle(Lumen.Palette.downlink)
-                            MonoText(text: UnitFormat.rateParts(process.networkDown).value, size: 10.5)
-                            Text("↑").font(.system(size: 9, weight: .bold)).foregroundStyle(Lumen.Palette.activeInk)
-                            MonoText(text: UnitFormat.rateParts(process.networkUp).value, size: 10.5)
-                        }
-                    } else {
-                        Text("—").font(Lumen.Typo.dense()).foregroundStyle(Lumen.Palette.textGhost)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 10)
-                .frame(width: 128, alignment: .leading)
-
-                // 端口
                 HStack(spacing: 4) {
                     if process.ports.isEmpty {
                         Text("—").font(Lumen.Typo.dense()).foregroundStyle(Lumen.Palette.textGhost)
@@ -689,7 +735,6 @@ private struct ProcessRow: View {
                 .padding(.horizontal, 10)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                // 身份：AI 归属 + 签名摘要（来自扩展）
                 HStack(spacing: 4) {
                     let badges = ProcessIdentityBadge.badges(for: process)
                     if badges.isEmpty {
@@ -704,7 +749,6 @@ private struct ProcessRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .help(process.identity.map { [$0.signingID ?? "", $0.teamID ?? ""].filter { !$0.isEmpty }.joined(separator: " · ") } ?? "")
 
-                // 路径
                 Text(process.executablePath.isEmpty ? "—" : process.executablePath)
                     .font(Lumen.Typo.mono(10))
                     .foregroundStyle(process.executablePath.isEmpty ? Lumen.Palette.textGhost : Lumen.Palette.textFaint)
@@ -713,16 +757,9 @@ private struct ProcessRow: View {
                     .padding(.horizontal, 10)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                // 状态
-                Group {
-                    if process.isProtected {
-                        Pill("受保护", tone: .caution)
-                    } else {
-                        Pill("运行中", tone: .active)
-                    }
-                }
-                .frame(width: 76, alignment: .leading)
-                .padding(.horizontal, 10)
+                Pill(status.text, tone: status.tone)
+                    .frame(width: 92, alignment: .leading)
+                    .padding(.horizontal, 10)
             }
         }
         .background(selected ? Lumen.Palette.active.opacity(0.16) : Color.clear)
@@ -733,8 +770,7 @@ private struct ProcessRow: View {
             Button(L10n.text("在 Finder 中显示")) { onOpen() }
                 .disabled(process.executablePath.isEmpty)
             Divider()
-            Button(L10n.text("正常退出")) { onTerminate() }.disabled(!canAct)
-            Button(L10n.text("强制结束…")) { onForce() }.disabled(!canAct)
+            Button(L10n.text("结束…")) { onEnd() }.disabled(process.isProtected)
         }
     }
 
@@ -745,9 +781,5 @@ private struct ProcessRow: View {
         }
         .padding(.horizontal, 10)
         .frame(width: width)
-    }
-
-    private var icon: NSImage? {
-        ApplicationArtwork.process(pid: process.pid, path: process.executablePath)
     }
 }

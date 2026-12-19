@@ -31,8 +31,8 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
     }
 
     enum Module: String {
-        var displayTitle: String { self == .processes ? "AI 进程" : rawValue }
-        case menuBarOrganizer = "菜单栏收纳", files = "AI 活动", processes = "进程管理", network = "网络活动", networkDiagnostics = "网络诊断", preferences = "设置", dockLock = "DockLock", search = "快速文件搜索", launcher = "快捷操作"
+        var displayTitle: String { rawValue }
+        case menuBarOrganizer = "菜单栏收纳", files = "AI 活动", network = "网络活动", networkDiagnostics = "网络诊断", preferences = "设置", dockLock = "DockLock", search = "快速文件搜索", launcher = "快捷操作"
     }
 
     static var dockLockEnabled: Bool { lockController?.enabled ?? (UserDefaults.standard.object(forKey: "dockLock.enabled") as? Bool ?? true) }
@@ -978,7 +978,7 @@ final class QuickActionWindowController: NSWindowController, NSTextFieldDelegate
     private let separator = NSBox()
     private let actions: [(String, String, DashboardWindow.Module)] = [
         ("搜索应用与文件", "search apps files", .search),
-        ("AI 活动", "AI security files audit", .files), ("AI 进程", "AI process 进程管理", .processes),
+        ("AI 活动", "AI security files audit process 进程", .files),
         ("网络活动", "network", .network), ("网络诊断", "speed dns ping route 网络测速", .networkDiagnostics),
         ("设置", "settings preferences", .preferences)
     ]

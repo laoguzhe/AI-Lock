@@ -19,6 +19,8 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
 
     private static let auditCategory = "ailock.audit"
     private static let muteAction = "ailock.audit.mute"
+    static let processCategory = "ailock.process"
+    private static let endProcessAction = "ailock.process.end"
 
     func start() {
         let center = UNUserNotificationCenter.current()
@@ -27,6 +29,12 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         center.setNotificationCategories([UNNotificationCategory(
             identifier: Self.auditCategory,
             actions: [UNNotificationAction(identifier: Self.muteAction, title: L10n.text("不再提醒"), options: [])],
+            intentIdentifiers: [], options: []
+        ), UNNotificationCategory(
+            // A leftover or runaway program is still running, so here the user can still act on it.
+            identifier: Self.processCategory,
+            actions: [UNNotificationAction(identifier: Self.endProcessAction, title: L10n.text("结束程序"), options: [.destructive]),
+                      UNNotificationAction(identifier: Self.muteAction, title: L10n.text("不再提醒"), options: [])],
             intentIdentifiers: [], options: []
         )])
         center.getNotificationSettings { settings in
@@ -126,8 +134,11 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
                                 didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
         let request = response.notification.request
-        guard request.identifier.hasPrefix("ailock.audit.") else { completionHandler(); return }
+        guard request.identifier.hasPrefix("ailock.audit.") || request.identifier.hasPrefix("ailock.process.") else { completionHandler(); return }
         switch response.actionIdentifier {
+        case Self.endProcessAction:
+            let userInfo = request.content.userInfo
+            DispatchQueue.main.async { AIProcessWatcher.shared.endFromNotification(userInfo) }
         case Self.muteAction:
             guard let tool = request.content.userInfo["tool"] as? String, let title = request.content.userInfo["threat"] as? String else { break }
             DispatchQueue.main.async { AuditExtensionClient.shared.muteNotifications(tool: tool, title: title) }
