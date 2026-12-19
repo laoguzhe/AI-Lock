@@ -162,7 +162,11 @@ final class UpdateService {
         _ manifest: UpdateManifest,
         progress: @escaping @Sendable (UpdateStage, Double?, Int64, Int64) -> Void
     ) async throws {
-        var request = URLRequest(url: manifest.downloadURL)
+        let source = manifest.downloadURL.standardized
+        guard source.scheme == "https", source.host == "github.com", source.path.hasPrefix("/laoguzhe/AI-Lock/releases/") else {
+            throw UpdateError.downloadFailed
+        }
+        var request = URLRequest(url: source)
         request.timeoutInterval = 300
         progress(.downloading, nil, 0, 0)
         let downloader = UpdateDownloadDelegate { received, total in
@@ -217,21 +221,10 @@ final class UpdateService {
         progress(.validating, nil, 0, 0)
         let verify = Process()
         verify.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        verify.arguments = ["--verify", "--deep", "--strict", staged.path]
+        verify.arguments = ["--verify", "--deep", "--strict", "-R", "=" + releaseRequirement, staged.path]
         try verify.run()
         verify.waitUntilExit()
         guard verify.terminationStatus == 0 else { throw UpdateError.signatureInvalid }
-        let inspect = Process()
-        let signatureOutput = Pipe()
-        inspect.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        inspect.arguments = ["-dv", "--verbose=4", staged.path]
-        inspect.standardError = signatureOutput
-        try inspect.run()
-        let signature = String(data: signatureOutput.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        inspect.waitUntilExit()
-        guard inspect.terminationStatus == 0, signature.contains("TeamIdentifier=TQ74Z4L53F") else {
-            throw UpdateError.signatureInvalid
-        }
 
         // The staged copy is independent of the mounted image. Detach before handing off.
         let detach = Process()
@@ -343,6 +336,10 @@ final class UpdateService {
     nonisolated private static func formatBytes(_ count: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
     }
+
+    // Matching "TeamIdentifier=" in codesign's text output is forgeable through the signing identifier;
+    // the requirement pins the Developer ID Application leaf issued to this team.
+    nonisolated private static let releaseRequirement = #"anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "TQ74Z4L53F" and identifier "com.laogu.ailock""#
 
     nonisolated private static let handoffScript = #"""
 # Wait for the app to exit, then replace it with the signed release bundle.

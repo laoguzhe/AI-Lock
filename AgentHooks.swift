@@ -502,12 +502,12 @@ enum AgentHookRuntime {
         return nil
     }
 
-    private static func redact(_ value: String) -> String {
+    static func redact(_ value: String) -> String {
         var result = String(value.prefix(2000))
         let patterns = [
-            #"(?i)(sk-[A-Za-z0-9_-]{12,})"#,
-            #"(?i)(gh[pousr]_[A-Za-z0-9_]{12,})"#,
-            #"(?i)(AKIA[0-9A-Z]{16})"#,
+            #"(?i)\b(sk-)[A-Za-z0-9_-]{12,}"#,
+            #"(?i)\b(gh[pousr]_)[A-Za-z0-9_]{12,}"#,
+            #"(?i)\b(AKIA)[0-9A-Z]{16}"#,
             #"(?i)(authorization\s*[:=]\s*(?:bearer\s+)?)[^\s,;]+"#,
             #"(?i)(bearer\s+)[A-Za-z0-9._~+/-]{8,}"#,
             #"(?i)(password|token|secret|api[_-]?key)\s*[:=]\s*[^\s;]+"#
