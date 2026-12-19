@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import Darwin
+import Security
 
 /// Resolve application artwork before asking Finder for a generic executable icon.
 enum ApplicationArtwork {
@@ -64,34 +65,53 @@ enum ApplicationLocations {
             + manager.urls(for: .applicationDirectory, in: .systemDomainMask))
     }
 
-    static var removableRoots: [URL] {
-        let manager = FileManager.default
-        return unique(manager.urls(for: .applicationDirectory, in: .userDomainMask)
-            + manager.urls(for: .applicationDirectory, in: .localDomainMask))
-    }
-
-    static func contains(_ url: URL, in root: URL) -> Bool {
-        let path = canonicalURL(url).path
-        let base = canonicalURL(root).path
-        return path.hasPrefix(base + "/")
-    }
-
-    static func canonicalURL(_ url: URL) -> URL {
-        // Foundation does not resolve parent symlinks when the final leaf is missing.
-        var existing = url.standardizedFileURL
-        var missing: [String] = []
-        while !FileManager.default.fileExists(atPath: existing.path), existing.path != "/" {
-            missing.append(existing.lastPathComponent)
-            existing.deleteLastPathComponent()
-        }
-        var result = existing.resolvingSymlinksInPath().standardizedFileURL
-        for component in missing.reversed() { result.appendPathComponent(component) }
-        return result.standardizedFileURL
-    }
-
     private static func unique(_ urls: [URL]) -> [URL] {
         var seen = Set<String>()
         return urls.filter { seen.insert($0.standardizedFileURL.path).inserted }
+    }
+}
+
+/// 剪贴板历史功能已删除：旧版本留在本机的加密历史与钥匙串密钥已无法查看，启动时清理一次。
+enum RetiredClipboardHistory {
+    static let cleanedKey = "cleanup.retiredClipboardHistory.v1"
+    static let fileNames = ["clipboard.sqlite", "clipboard.sqlite-journal", "clipboard.sqlite-wal", "clipboard.sqlite-shm", "clipboard-history.json"]
+
+    static func cleanUpOnce(defaults: UserDefaults = .standard) {
+        guard !defaults.bool(forKey: cleanedKey) else { return }
+        DispatchQueue.global(qos: .utility).async {
+            let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("AILock", isDirectory: true)
+            let filesRemoved = removeFiles(in: directory)
+            let keyRemoved = removeKey()
+            if filesRemoved && keyRemoved {
+                defaults.set(true, forKey: cleanedKey)
+                log("已清理旧版剪贴板历史与钥匙串密钥")
+            }
+        }
+    }
+
+    static func removeFiles(in directory: URL) -> Bool {
+        var removed = true
+        for name in fileNames {
+            let url = directory.appendingPathComponent(name)
+            guard FileManager.default.fileExists(atPath: url.path) else { continue }
+            do { try FileManager.default.removeItem(at: url) } catch {
+                log("清理旧版剪贴板历史失败：\(name) \(error.localizedDescription)")
+                removed = false
+            }
+        }
+        return removed
+    }
+
+    private static func removeKey() -> Bool {
+        let status = SecItemDelete([kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrService as String: "com.laogu.ailock.clipboard",
+                                    kSecAttrAccount as String: "history-key"] as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            log("清理旧版剪贴板密钥失败：\(status)")
+            return false
+        }
+        return true
     }
 }
 

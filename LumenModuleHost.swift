@@ -50,15 +50,12 @@ extension View {
 struct LumenModuleContent: View {
     @ObservedObject private var language = LumenLanguageState.shared
     let module: DashboardWindow.Module
-    let clipboardHistory: ClipboardHistory
     /// 侧栏切换时回调，由 DashboardWindow 决定开窗还是复用。
     let onSelect: (DashboardWindow.Module) -> Void
 
     init(module: DashboardWindow.Module,
-         clipboardHistory: ClipboardHistory = .shared,
          onSelect: @escaping (DashboardWindow.Module) -> Void) {
         self.module = module
-        self.clipboardHistory = clipboardHistory
         self.onSelect = onSelect
     }
 
@@ -78,12 +75,6 @@ struct LumenModuleContent: View {
             LumenNetworkView()
         case .files:
             LumenFileActivityView()
-        case .clipboard:
-            LumenClipboardView(history: clipboardHistory)
-        case .uninstaller:
-            LumenUninstallerView()
-        case .screenRecorder:
-            LumenScreenRecorderView()
         case .dockLock:
             LumenDockLockView()
         case .menuBarOrganizer:

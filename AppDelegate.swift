@@ -25,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
     private var alertPreviewUntil = Date.distantPast
 
     func applicationDidFinishLaunching(_ note: Notification) {
+        RetiredClipboardHistory.cleanUpOnce()
         Task { await NetworkDiagnosticNode.refreshFromGitHub() }
         DashboardWindow.setDockLockController(lock)
         DashboardWindow.onWillShowFunctionalWindow = { [weak self] in
@@ -276,7 +277,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         monitoring.stop()
         MediaAccessMonitor.shared.stop()
         NetworkHistory.shared.flush()
-        ClipboardHistory.stopSharedIfInitialized()
     }
 
     private func metricAttachment(_ symbol: String, description: String) -> NSAttributedString {

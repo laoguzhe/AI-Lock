@@ -19,11 +19,8 @@ struct LumenPreferencesView: View {
     @AppStorage("overview.fontScale.v1") private var fontScale = 1.0
     @AppStorage("overview.statusMetrics") private var statusMetricsRaw = ""
 
-    @State private var clipboardRetention = AppSettings.shared.clipboardRetentionDays
-
     @State private var hotkeyMessage: String?
     @State private var capturingQuickAction = false
-    @State private var capturingRecorderShortcut = false
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var loginMessage: String?
 
@@ -33,7 +30,7 @@ struct LumenPreferencesView: View {
     private static let groups: [(String, [String])] = [
         ("常规", ["通用", "快捷键", "首页图标"]),
         ("监控", ["预警阈值", "AI 活动", "系统扩展"]),
-        ("屏幕", ["程序坞锁定", "菜单栏收纳"]),
+        ("桌面", ["程序坞锁定", "菜单栏收纳"]),
         ("系统", ["关于"])
     ]
 
@@ -214,22 +211,6 @@ struct LumenPreferencesView: View {
                         .labelsHidden()
                         .frame(width: 150)
                     }
-
-                    SettingRow("剪贴板历史保留", detail: "到期后自动清除本机加密记录") {
-                        Picker("", selection: Binding(
-                            get: { clipboardRetention },
-                            set: { days in
-                                clipboardRetention = days
-                                ClipboardHistory.shared.retentionDays = days
-                            }
-                        )) {
-                            ForEach([1, 3, 7, 14, 30], id: \.self) { days in
-                                Text(L10n.format("保留 %{0} 天", arguments: [String(days)])).tag(days)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 150)
-                    }
                 }
             }
 
@@ -345,7 +326,7 @@ struct LumenPreferencesView: View {
 
     private var hotkeySection: some View {
         VStack(alignment: .leading, spacing: 0) {
-            sectionTitle("快捷键", "配置快捷操作条与录屏的全局快捷键。若组合被其他程序占用，设置后会提示注册失败。")
+            sectionTitle("快捷键", "配置快捷操作条的全局快捷键。若组合被其他程序占用，设置后会提示注册失败。")
 
             LumenPanel("全局快捷键", code: "HOTKEY") {
                 VStack(spacing: 0) {
@@ -367,28 +348,6 @@ struct LumenPreferencesView: View {
                             Button(L10n.text("重置")) { DashboardWindow.resetQuickActionShortcut() }
                                 .lumenButton(.secondary, compact: true)
                                 .disabled(!DashboardWindow.hasCustomQuickActionShortcut)
-                        }
-                    }
-                    SettingRow("录屏开始 / 停止", detail: capturingRecorderShortcut ? "请按下快捷键组合，Esc 取消" : DashboardWindow.screenRecorderShortcutTitle) {
-                        HStack(spacing: Lumen.Metrics.s2) {
-                            QuickActionShortcutRecorder(
-                                title: capturingRecorderShortcut ? L10n.text("正在录制…") : L10n.text("录制快捷键"),
-                                isCapturing: capturingRecorderShortcut,
-                                recordingChanged: { capturingRecorderShortcut = $0 },
-                                onCapture: { keyCode, modifiers in
-                                    DashboardWindow.saveScreenRecorderShortcut(keyCode: keyCode, modifiers: modifiers)
-                                    capturingRecorderShortcut = false
-                                    hotkeyMessage = DashboardWindow.refreshGlobalHotkeys().joined(separator: "\n")
-                                },
-                                onCancel: { capturingRecorderShortcut = false }
-                            )
-                            .frame(width: 128, height: 27)
-
-                            Button(L10n.text("重置")) {
-                                DashboardWindow.resetScreenRecorderShortcut()
-                                hotkeyMessage = L10n.text("已恢复默认快捷键。")
-                            }
-                            .lumenButton(.secondary, compact: true)
                         }
                     }
                 }
@@ -470,14 +429,13 @@ struct LumenPreferencesView: View {
             LumenPanel("数据位置", code: "STORAGE") {
                 VStack(alignment: .leading, spacing: 3) {
                     DetailPair(key: "应用日志", value: "~/Library/Logs/AILock.log", mono: true)
-                    DetailPair(key: "剪贴板历史", value: "~/Library/Application Support/AILock/", mono: true)
                     DetailPair(key: "Agent Hooks", value: "agent-hook-history.sqlite3", mono: true)
                 }
             }
             .padding(.top, Lumen.Metrics.s3)
 
             NoticeBar(level: .info,
-                      text: "剪贴板历史、文件活动与 Agent Hooks 数据均保存在本机。删除可在对应模块中操作。")
+                      text: "文件活动与 Agent Hooks 数据均保存在本机。删除可在对应模块中操作。")
                 .padding(.top, Lumen.Metrics.s3)
 
             HStack(spacing: Lumen.Metrics.s3) {

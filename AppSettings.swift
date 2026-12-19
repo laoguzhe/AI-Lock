@@ -53,7 +53,7 @@ final class AppSettings {
         var title: String { switch self { case .optionSpace: return "⌥ Space"; case .controlSpace: return "⌃ Space"; case .commandOptionSpace: return "⌘⌥ Space" } }
         init(title: String) { self = title == "⌃ Space" ? .controlSpace : title == "⌘⌥ Space" ? .commandOptionSpace : .optionSpace }
     }
-    static let moduleNames: [String: String] = ["files": "AI 活动", "processes": "进程管理", "network": "网络活动", "networkDiagnostics": "网络诊断", "clipboard": "剪贴板历史", "preferences": "设置", "dockLock": "DockLock", "menuBarOrganizer": "菜单栏收纳", "search": "快速文件搜索", "uninstaller": "应用卸载", "launcher": "快捷操作", "screenRecorder": "录屏工具"]
+    static let moduleNames: [String: String] = ["files": "AI 活动", "processes": "进程管理", "network": "网络活动", "networkDiagnostics": "网络诊断", "preferences": "设置", "dockLock": "DockLock", "menuBarOrganizer": "菜单栏收纳", "search": "快速文件搜索", "launcher": "快捷操作"]
     private let defaults: UserDefaults
     private let versionKey = "ailock.settings.schemaVersion"
     var supportsWrites: Bool { defaults.integer(forKey: versionKey) <= 2 }
@@ -125,7 +125,7 @@ final class AppSettings {
     }
     var appearance: Appearance { Appearance(rawValue: defaults.string(forKey: "appearance.mode") ?? "system") ?? .system }
     var moduleHotkeys: [String: Int] {
-        get { defaults.dictionary(forKey: "overview.hotkeys.v1") as? [String: Int] ?? ["files": 1, "processes": 2, "network": 3, "clipboard": 5, "preferences": 8, "launcher": 9] }
+        get { defaults.dictionary(forKey: "overview.hotkeys.v1") as? [String: Int] ?? ["files": 1, "processes": 2, "network": 3, "preferences": 8, "launcher": 9] }
         set {
             guard supportsWrites, newValue.keys.allSatisfy({ Self.moduleNames[$0] != nil }), newValue.values.allSatisfy({ (0...9).contains($0) }) else { return }
             defaults.set(newValue, forKey: "overview.hotkeys.v1")
@@ -135,22 +135,6 @@ final class AppSettings {
     var searchHotkey: SearchHotkey {
         get { SearchHotkey(rawValue: defaults.string(forKey: "search.hotkey.v1") ?? "") ?? SearchHotkey(title: defaults.string(forKey: "search.hotkey") ?? "⌥ Space") }
         set { guard supportsWrites else { return }; defaults.set(newValue.rawValue, forKey: "search.hotkey.v1"); defaults.set(newValue.title, forKey: "search.hotkey") }
-    }
-    var clipboardRetentionDays: Int {
-        get { min(30, max(1, defaults.object(forKey: "clipboard.retentionDays") as? Int ?? 3)) }
-        set { guard supportsWrites else { return }; defaults.set(min(30, max(1, newValue)), forKey: "clipboard.retentionDays") }
-    }
-    var clipboardPaused: Bool {
-        get { defaults.bool(forKey: "clipboard.paused") }
-        set { guard supportsWrites else { return }; defaults.set(newValue, forKey: "clipboard.paused") }
-    }
-    var clipboardExcludedBundleIDs: [String] {
-        get { Array(Set(defaults.stringArray(forKey: "clipboard.excludedBundleIDs") ?? [])).sorted() }
-        set { guard supportsWrites else { return }; defaults.set(Array(Set(newValue.filter { !$0.isEmpty })).sorted(), forKey: "clipboard.excludedBundleIDs") }
-    }
-    var clipboardSkipSensitiveContent: Bool {
-        get { defaults.object(forKey: "clipboard.skipSensitiveContent") as? Bool ?? true }
-        set { guard supportsWrites else { return }; defaults.set(newValue, forKey: "clipboard.skipSensitiveContent") }
     }
     var edgeMargin: Double {
         get { SettingValue.read("edgeMargin", fallback: 6, defaults: defaults) }

@@ -16,14 +16,11 @@ struct ModuleGroup: Identifiable {
 enum ModuleCatalog {
     /// 侧栏顺序。这里同时是"模块在界面上的自然顺序"的唯一定义。
     static let groups: [ModuleGroup] = [
-        ModuleGroup(id: "monitor", title: "监控", modules: [
-            .processes, .network
+        ModuleGroup(id: "security", title: "AI 安全", modules: [
+            .files, .processes, .network
         ]),
-        ModuleGroup(id: "tools", title: "工具", modules: [
-            .files, .clipboard, .uninstaller
-        ]),
-        ModuleGroup(id: "screen", title: "屏幕", modules: [
-            .screenRecorder, .dockLock, .menuBarOrganizer
+        ModuleGroup(id: "desktop", title: "桌面", modules: [
+            .dockLock, .menuBarOrganizer
         ]),
         ModuleGroup(id: "system", title: "系统", modules: [
             .preferences
@@ -39,9 +36,6 @@ enum ModuleCatalog {
         case .network:            return "网络活动"
         case .networkDiagnostics: return "网络诊断"
         case .files:              return "AI 活动"
-        case .clipboard:          return "剪贴板"
-        case .uninstaller:        return "卸载与清理"
-        case .screenRecorder:     return "录屏"
         case .dockLock:           return "程序坞锁定"
         case .menuBarOrganizer:   return "菜单栏收纳"
         case .preferences:        return "设置"
@@ -55,9 +49,6 @@ enum ModuleCatalog {
         case .network:            return "network"
         case .networkDiagnostics: return "dot.radiowaves.left.and.right"
         case .files:              return "sparkles.rectangle.stack"
-        case .clipboard:          return "doc.on.clipboard"
-        case .uninstaller:        return "shippingbox"
-        case .screenRecorder:     return "record.circle"
         case .dockLock:           return "dock.rectangle"
         case .menuBarOrganizer:   return "menubar.rectangle"
         case .preferences:        return "slider.horizontal.3"
@@ -72,9 +63,6 @@ enum ModuleCatalog {
         case .network:            return "NET-03"
         case .networkDiagnostics: return "NET-04"
         case .files:              return "FILE-05"
-        case .clipboard:          return "CLP-06"
-        case .uninstaller:        return "UNI-07"
-        case .screenRecorder:     return "REC-10"
         case .dockLock:           return "DCK-12"
         case .menuBarOrganizer:   return "MBO-13"
         case .preferences:        return "SET-14"
@@ -93,9 +81,6 @@ enum ModuleCatalog {
         case .network:            return "Network Activity"
         case .networkDiagnostics: return "Net Diagnostics"
         case .files:              return "AI Activity"
-        case .clipboard:          return "Clipboard"
-        case .uninstaller:        return "Uninstaller"
-        case .screenRecorder:     return "Screen Recorder"
         case .dockLock:           return "DockLock"
         case .menuBarOrganizer:   return "Menu Bar"
         case .preferences:        return "Preferences"

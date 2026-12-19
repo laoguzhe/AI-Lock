@@ -4,9 +4,9 @@
 
 # AI Lock
 
-AI Lock is a free, native Swift/AppKit utility for macOS. It is primarily designed to monitor AI tools and ensure they don't misbehave. (Apple has approved the Endpoint Security capability; system-wide file auditing and sensitive-location blocking require the audit extension embedded in a signed build.) It also integrates system monitoring, network diagnostics, clipboard management, quick launch, Dock locking during multi-display collaboration, menu bar icon crowding solutions, screen recording, and multi-display assistance features. It requires macOS 14 or later. Only Apple Silicon Macs (M-series chips, arm64) are supported.
+AI Lock is a free, native Swift/AppKit utility for macOS. It is primarily designed to monitor AI tools and ensure they don't misbehave. (Apple has approved the Endpoint Security capability; system-wide file auditing and sensitive-location blocking require the audit extension embedded in a signed build.) It also integrates system monitoring, network diagnostics, quick launch, Dock locking during multi-display collaboration, menu bar icon crowding solutions, and multi-display assistance features. It requires macOS 14 or later. Only Apple Silicon Macs (M-series chips, arm64) are supported.
 
-Local files, app settings, and clipboard history stay on your Mac. At launch, the app attempts to refresh the public speed-test node catalog from GitHub; other diagnostics and online lookups connect to external services when used.
+Local files and app settings stay on your Mac. At launch, the app attempts to refresh the public speed-test node catalog from GitHub; other diagnostics and online lookups connect to external services when used.
 
 # If you're interested in cross-model permanent memory, check out my other project [DAOSHI](https://daoshi.me)
 
@@ -15,7 +15,7 @@ Local files, app settings, and clipboard history stay on your Mac. At launch, th
 - [Download the latest DMG from GitHub Releases](https://github.com/laoguzhe/AI-Lock/releases/latest)
 - [Download AI Lock DMG directly](https://github.com/laoguzhe/AI-Lock/releases/latest/download/AILock.dmg)
 
-AI Lock is free and has no subscription or in-app purchases. Open the downloaded DMG, drag `AI Lock.app` to Applications, then launch it from Launchpad or Finder. macOS may ask for permissions when you first use screen recording, file search, or DockLock.
+AI Lock is free and has no subscription or in-app purchases. Open the downloaded DMG, drag `AI Lock.app` to Applications, then launch it from Launchpad or Finder. macOS may ask for permissions when you first use file search or DockLock.
 
 > The repository must be Public for these links and in-app updates to work without GitHub credentials.
 
@@ -29,11 +29,8 @@ The overview brings CPU, memory, disk, and network status together with the modu
 
 - **Resource overview and alerts:** Samples CPU, memory, disk, network, swap, battery, and thermal status. Configure thresholds and notifications. Alerts can continue in the background while the overview window is closed, with a cooldown for repeated alerts of the same type.
 - **AI processes:** By default lists only processes in AI process trees and programs that are unsigned or ad-hoc signed, with a switch to show every process. Each process shows its signing ID, Team ID, parent chain, command line, working directory and AI attribution, plus processor, memory, network rate and listening ports; search, sort, quit or force-quit. AI Lock rechecks process identity before acting. "Close non-system processes" lists its targets for confirmation first and only closes the current user's apps, background processes and command-line tasks. Identity comes from the audit extension; until the extension is installed and approved the page only shows setup guidance. For resource use of ordinary processes, use the built-in Activity Monitor.
-- **App uninstaller:** Review third-party apps installed for the user or on the Mac and their identifiable related items. Select items individually to move them to Trash. System apps are excluded.
 
-| AI processes | App uninstaller |
-| --- | --- |
-| ![AI processes module](screenshots/processes.png) | ![App uninstaller module](screenshots/uninstaller.png) |
+![AI processes module](screenshots/processes.png)
 
 ### Network activity and diagnostics
 
@@ -50,7 +47,7 @@ Connection rows are cropped from the screenshot to protect privacy.
 
 This screenshot shows the idle dashboard before diagnostics have run; it contains no local addresses or test results.
 
-Network diagnostics connect to the selected test endpoints. The launch-time GitHub request updates only public speed-test catalog metadata. Each fallback node downloads at most a 4 MiB sample; nodes that support upload testing receive a 2 MiB test payload. These tests do not upload user files or clipboard contents. The transport protocol depends on the selected node; some backup nodes use unencrypted HTTP and can observe connection metadata and test payloads. CDN or VPN routing can affect the apparent location of a node, and an unresponsive probe does not always indicate a network failure.
+Network diagnostics connect to the selected test endpoints. The launch-time GitHub request updates only public speed-test catalog metadata. Each fallback node downloads at most a 4 MiB sample; nodes that support upload testing receive a 2 MiB test payload. These tests do not upload user files. The transport protocol depends on the selected node; some backup nodes use unencrypted HTTP and can observe connection metadata and test payloads. CDN or VPN routing can affect the apparent location of a node, and an unresponsive probe does not always indicate a network failure.
 
 ### Files and AI tool activity
 
@@ -72,21 +69,7 @@ The screenshot shows File Activity before Endpoint Security is connected and Age
 
 File activity requires the relevant permissions. See the [extension notes](extensions/README.md) for extension status and limitations.
 
-### Clipboard
-
-If no content appears, click Check Clipboard Access to retry and allow access when macOS asks.
-
-- **Clipboard history:** Collection starts the first time the module is opened. Pause or resume collection, exclude selected apps, restore multiple copied items, add notes, search, and export or restore an encrypted backup.
-- History is stored in a local SQLite database with per-record AES-GCM encryption and a key managed by Keychain. Retention is configurable from 1 to 30 days, with a maximum of 500 items or 64 MiB. A single copied item is limited to 8 MiB. Clipboard history is not uploaded by default.
-- The app filters some common confidential/transient flags, but cannot identify every password or sensitive item and may not always identify the source app correctly. Set a retention period, exclude apps, or pause collection in Settings.
-
-### Screen, displays, and menu bar
-
-- **Screen recording:** A flashing border identifies the selected display. Choose a resolution and save folder to record screen video and system audio to a MOV file. View the elapsed time and stop a recording. macOS Screen & System Audio Recording permission is required. The shortcut is configurable in Settings.
-
-![Screen recorder settings for display, resolution, output folder, shortcut, and system audio](screenshots/screen-recorder.png)
-
-For privacy, the screenshot crops out recording history and hides the local output path. Recording requires Screen & System Audio Recording permission.
+### Dock, menu bar, and displays
 
 - **DockLock:** On multi-display setups, restrict the pointer from crossing an edge away from the target display and return the pointer to the Dock on that display when idle. Real mouse movement cancels a return in progress. Accessibility permission is required.
 - **Menu bar organizer:** Fold less-used menu bar icons to the left of an arrow and expand them on demand. Configure automatic collapse after expansion.
@@ -98,23 +81,22 @@ For privacy, the screenshot crops out recording history and hides the local outp
 
 ## Permissions and privacy
 
-Most AI Lock data stays on the Mac. Clipboard history and Agent Hooks events are not uploaded by default. Network diagnostics connect to the test servers selected or configured by the user. Some features need explicit authorization:
+Most AI Lock data stays on the Mac. Agent Hooks events are not uploaded by default. Network diagnostics connect to the test servers selected or configured by the user. Some features need explicit authorization:
 
 - **Accessibility:** Required for DockLock and some global shortcut actions.
 - **Input Monitoring:** Required for some global shortcut listeners. Open the authorization page from the shortcut settings in the app.
 - **Full Disk Access:** Extends file search. App and action search remain available without it.
-- **Screen & System Audio Recording:** Required for screen recording.
 - **Endpoint Security / Network Extension:** Needed only for system-wide auditing, blocking or filtering. Extensions must be signed with a provisioning profile that carries the capability, embedded, and approved by the system; ordinary privacy permissions alone cannot enable them.
 
-AI Lock does not represent an unauthorized feature as successfully collecting data. Clipboard history, file activity history, and Agent Hooks data can be deleted from their respective modules. Review each feature's description and choose an appropriate collection scope and retention period.
+AI Lock does not represent an unauthorized feature as successfully collecting data. File activity history and Agent Hooks data can be deleted from their respective modules. Review each feature's description and choose an appropriate collection scope and retention period.
 
 Save Thresholds is gray until a setting changes, disabled while saving, and disabled again after saving. Switching modules reuses the same window and preserves its position and size.
 
 ## Shortcuts and settings
 
-Configure `⌘⌃1–9` to open modules. The quick action bar supports double-pressing Command or `⌘⌃⌥Space`. Unified floating search defaults to `⌥Space`. Settings include module visibility and order, alert thresholds, clipboard retention, startup behavior, and shortcuts.
+Configure `⌘⌃1–9` to open modules. The quick action bar supports double-pressing Command or `⌘⌃⌥Space`. Unified floating search defaults to `⌥Space`. Settings include module visibility and order, alert thresholds, startup behavior, and shortcuts.
 
-![Settings page with appearance, text size, language, clipboard retention, and login options](screenshots/settings.png)
+![Settings page with appearance, text size, language, and login options](screenshots/settings.png)
 
 The screenshot illustrates the settings layout; specific options and values reflect each user's preferences.
 

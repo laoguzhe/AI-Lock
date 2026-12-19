@@ -1,7 +1,5 @@
-import SQLite3
 import AppKit
 import Carbon
-import CryptoKit
 import CoreServices
 import UserNotifications
 
@@ -71,21 +69,19 @@ expect((1...9).compactMap(HotkeyConfiguration.numberKeyCode) == expectedCodes, "
 expect(HotkeyConfiguration.numberKeyCode(0) == nil && HotkeyConfiguration.numberKeyCode(10) == nil, "invalid hotkey assignment")
 expect(HotkeyConfiguration.quickActionID != HotkeyConfiguration.searchID, "Space actions have distinct identifiers")
 expect(ApplicationLocations.searchableRoots.contains { $0.path == "/Applications" }, "search includes third-party applications")
-expect(ApplicationLocations.removableRoots.contains { $0.path == "/Applications" }, "uninstall includes third-party applications")
-expect(!ApplicationLocations.removableRoots.contains { $0.path.hasPrefix("/System") }, "system application roots cannot be uninstalled")
 let file = root.appendingPathComponent("prefs.plist")
 try Data(repeating: 65, count: 8192).write(to: file)
-expect(ApplicationUninstaller.diskSize(file) > 0, "ordinary preference file has allocated size")
 let outside = root.appendingPathComponent("outside")
-let inside = root.appendingPathComponent("inside")
 try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
-try FileManager.default.createDirectory(at: inside, withIntermediateDirectories: true)
-let link = inside.appendingPathComponent("link")
-try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
-expect(!ApplicationLocations.contains(link.appendingPathComponent("file"), in: inside), "parent symlink cannot escape a root")
-let malicious = InstalledApplication(url: root.appendingPathComponent("bad.app"), name: "Fixture", bundleID: "../../Documents", size: 0)
-expect(ApplicationUninstaller.relatedItems(for: malicious).isEmpty, "malformed bundle ID cannot create residual paths")
-expect(!ApplicationUninstaller.uninstall(malicious, relatedItems: []), "uninstall refuses an out-of-root application")
+
+let retiredClipboardRoot = root.appendingPathComponent("retired-clipboard")
+try FileManager.default.createDirectory(at: retiredClipboardRoot, withIntermediateDirectories: true)
+for name in ["clipboard.sqlite", "clipboard.sqlite-journal", "clipboard-history.json", "agent-hook-history.sqlite3"] {
+    try Data("fixture".utf8).write(to: retiredClipboardRoot.appendingPathComponent(name))
+}
+expect(RetiredClipboardHistory.removeFiles(in: retiredClipboardRoot), "retired clipboard history files are removed")
+expect((try? FileManager.default.contentsOfDirectory(atPath: retiredClipboardRoot.path)) == ["agent-hook-history.sqlite3"], "retired clipboard cleanup leaves other application data in place")
+expect(RetiredClipboardHistory.removeFiles(in: retiredClipboardRoot), "retired clipboard cleanup succeeds when nothing is left")
 
 expect(SettingValue.saveThresholds([("alert.cpu", 75), ("alert.memory", 85), ("alert.diskGB", 0.5), ("alert.networkMB", 0.5)], defaults: defaults), "valid thresholds save as one update")
 expect(!SettingValue.saveThresholds([("alert.cpu", 60), ("alert.memory", 101)], defaults: defaults) && defaults.double(forKey: "alert.cpu") == 75, "invalid threshold leaves all settings unchanged")
@@ -110,126 +106,6 @@ parser = NetTopParser()
 expect(parser.rates.isEmpty, "nettop reset discards old rates and baseline")
 parser.ingest("time\n01:00:01 Name.123 bad 1 200\ntime\n", timestamp: 15)
 expect(parser.rates.isEmpty, "malformed nettop numbers do not shift columns")
-
-let key = SymmetricKey(data: Data(repeating: 23, count: 32))
-let historyURL = root.appendingPathComponent("history.bin")
-let pasteboard = NSPasteboard.withUniqueName()
-defer { pasteboard.releaseGlobally() }
-let history = ClipboardHistory(fileURL: historyURL, defaults: defaults, pasteboard: pasteboard, keyProvider: { key })
-let initialPasteboard = NSPasteboard.withUniqueName()
-initialPasteboard.setString("copied before opening", forType: .string)
-let initialHistory = ClipboardHistory(fileURL: root.appendingPathComponent("initial-clipboard.bin"), defaults: defaults, pasteboard: initialPasteboard, keyProvider: { key })
-expect(initialHistory.readCurrentClipboard(), "clipboard reads content copied before opening")
-expect(initialHistory.records.first?.plainText == "copied before opening", "initial clipboard content is captured")
-initialHistory.setPaused(true)
-initialPasteboard.clearContents(); initialPasteboard.setString("must remain paused", forType: .string)
-expect(!initialHistory.readCurrentClipboard(), "permission retry respects paused collection")
-expect(initialHistory.records.count == 1, "retry does not capture while paused")
-initialHistory.setPaused(false)
-initialHistory.stop(); initialPasteboard.releaseGlobally()
-let first = NSPasteboardItem(); first.setString("file:///tmp/first.txt", forType: .fileURL)
-let second = NSPasteboardItem(); second.setString("file:///tmp/second.txt", forType: .fileURL)
-history.capture([first, second], sourceBundleID: "test.fixture")
-expect(history.records.count == 1 && history.records[0].items.count == 2, "clipboard captures all objects from one copy")
-history.copyBack(history.records[0])
-expect(pasteboard.pasteboardItems?.count == 2 && pasteboard.pasteboardItems?[1].string(forType: .fileURL) == "file:///tmp/second.txt", "clipboard restores multiple file references in order")
-history.stop()
-let encrypted = try Data(contentsOf: historyURL)
-expect((try? AES.GCM.open(AES.GCM.SealedBox(combined: encrypted), using: key)) != nil, "history persists with authenticated encryption")
-let text = NSPasteboardItem(); text.setString("secret", forType: .string); text.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
-history.capture([text], sourceBundleID: "test.fixture")
-expect(history.records.count == 1, "confidential pasteboard entries are not captured")
-history.setPaused(true)
-history.capture([first], sourceBundleID: "other.fixture")
-expect(history.records.count == 1, "paused history does not capture changes")
-history.setPaused(false)
-history.exclude(bundleID: "excluded.fixture")
-history.capture([second], sourceBundleID: "excluded.fixture")
-expect(history.records.count == 1, "excluded source is not captured")
-history.exclude(bundleID: "excluded.fixture")
-expect(history.excludedBundleIDs == ["excluded.fixture"], "application exclusions are persisted without duplicates")
-let exclusionReader = ClipboardHistory(fileURL: root.appendingPathComponent("unused.bin"), defaults: defaults, pasteboard: pasteboard, keyProvider: { key })
-expect(exclusionReader.excludedBundleIDs == ["excluded.fixture"], "application exclusion survives history instance recreation")
-history.include(bundleID: "excluded.fixture")
-expect(history.excludedBundleIDs.isEmpty, "application can be removed from clipboard exclusions")
-exclusionReader.capture([second], sourceBundleID: "excluded.fixture")
-expect(exclusionReader.records.count == 1, "restored application can contribute new clipboard records")
-history.exclude(bundleID: "excluded.fixture")
-
-let huge = NSPasteboardItem(); huge.setData(Data(repeating: 1, count: ClipboardHistory.maximumRecordBytes + 1), forType: .png)
-history.capture([huge], sourceBundleID: "test.fixture")
-expect(history.records.count == 1, "oversized copy is rejected in its entirety")
-expect(history.oversizedContentSkipped, "oversized copy exposes a visible size-limit warning")
-history.capture([second], sourceBundleID: "test.fixture")
-expect(!history.oversizedContentSkipped, "next supported copy clears the size-limit warning")
-
-struct LegacyRecord: Codable {
-    let id: UUID; let capturedAt: Date; let sourceBundleID: String; let types: [String]; let values: [String: Data]
-}
-let oldRecord = LegacyRecord(id: UUID(), capturedAt: Date().addingTimeInterval(-2 * 86400), sourceBundleID: "test.fixture", types: ["public.utf8-plain-text"], values: ["public.utf8-plain-text": Data("legacy".utf8)])
-let legacyURL = root.appendingPathComponent("legacy.bin")
-let sealed = try AES.GCM.seal(JSONEncoder().encode([oldRecord]), using: key).combined!
-try sealed.write(to: legacyURL)
-defaults.set(3, forKey: "clipboard.retentionDays")
-let legacy = ClipboardHistory(fileURL: legacyURL, defaults: defaults, pasteboard: pasteboard, keyProvider: { key })
-expect(legacy.records.first?.preview == "legacy", "existing encrypted history schema remains readable")
-expect((try? Data(contentsOf: legacyURL)) == sealed, "constructing a history reader never rewrites the file")
-legacy.retentionDays = 1
-legacy.stop()
-expect(legacy.records.isEmpty, "shortening retention prunes shared state immediately")
-legacy.retentionDays = 3
-legacy.capture([first], sourceBundleID: "test.fixture")
-legacy.stop()
-expect(!legacy.records.contains { $0.id == oldRecord.id }, "extending retention never resurrects removed entries")
-legacy.prune(now: Date().addingTimeInterval(4 * 86400)); legacy.stop()
-expect(legacy.records.isEmpty, "expiration works without a new clipboard change")
-legacy.clear(); legacy.stop()
-let reloaded = ClipboardHistory(fileURL: legacyURL, defaults: defaults, pasteboard: pasteboard, keyProvider: { key })
-expect(reloaded.records.isEmpty, "cleared history remains empty on reload")
-let damagedURL = root.appendingPathComponent("damaged.bin")
-let damaged = Data("invalid ciphertext".utf8); try damaged.write(to: damagedURL)
-let damagedHistory = ClipboardHistory(fileURL: damagedURL, defaults: defaults, pasteboard: pasteboard, keyProvider: { key })
-damagedHistory.capture([first], sourceBundleID: "test.fixture"); damagedHistory.stop()
-expect((try? Data(contentsOf: damagedURL)) == damaged, "failed decryption preserves the original file")
-
-damagedHistory.clear(); damagedHistory.stop()
-expect(!FileManager.default.fileExists(atPath: damagedURL.path), "explicit clear removes an unreadable history without a key")
-
-// Transient Keychain failures must recover without clearing or overwriting history.
-let retryURL = root.appendingPathComponent("retry-history.bin")
-try sealed.write(to: retryURL)
-var retryKeyAvailable = false
-let retryHistory = ClipboardHistory(fileURL: retryURL, defaults: defaults, pasteboard: pasteboard,
-                                    keyProvider: { retryKeyAvailable ? key : nil })
-expect(retryHistory.storageError?.contains("加密密钥") == true, "missing key reports an actionable error")
-expect((try? Data(contentsOf: retryURL)) == sealed, "key failure preserves encrypted history")
-retryKeyAvailable = true
-let retryDeadline = Date().addingTimeInterval(5)
-while retryHistory.storageError != nil && Date() < retryDeadline {
-    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-}
-expect(!retryHistory.isLoadingHistory && retryHistory.storageError == nil && retryHistory.records.first?.preview == "legacy",
-       "automatic retry recovers history after transient key access failure")
-retryHistory.capture([first], sourceBundleID: "test.fixture"); retryHistory.stop()
-let retryReader = ClipboardHistory(fileURL: retryURL, defaults: defaults, pasteboard: pasteboard, keyProvider: { key })
-expect(retryReader.records.count == 2, "successful retry re-enables persistence")
-
-let cancelledRetryURL = root.appendingPathComponent("cancelled-retry.bin")
-try sealed.write(to: cancelledRetryURL)
-var cancelledRetryCalls = 0
-let cancelledRetryHistory = ClipboardHistory(fileURL: cancelledRetryURL, defaults: defaults, pasteboard: pasteboard,
-                                             keyProvider: { cancelledRetryCalls += 1; return nil })
-cancelledRetryHistory.stop()
-RunLoop.main.run(until: Date().addingTimeInterval(1.1))
-expect(cancelledRetryCalls == 1, "stopping history cancels automatic read retries")
-
-let boundedURL = root.appendingPathComponent("bounded.bin")
-let many = (0...ClipboardHistory.maximumRecords).map { index in
-    ClipboardRecord(capturedAt: Date(), sourceBundleID: "test.fixture", items: [["public.utf8-plain-text": Data("record \(index)".utf8)]])
-}
-try AES.GCM.seal(JSONEncoder().encode(many), using: key).combined!.write(to: boundedURL)
-let bounded = ClipboardHistory(fileURL: boundedURL, defaults: defaults, pasteboard: pasteboard, keyProvider: { key })
-expect(bounded.records.count == ClipboardHistory.maximumRecords, "history loading enforces its record-count limit")
 
 let alerts = ResourceAlerts(defaults: defaults)
 var value = SystemSnapshot.empty
@@ -380,54 +256,6 @@ expect(catalog.count == 1 && catalog[0].bundleID == "test.catalog", "shared appl
 let fields = SearchFields("测试应用")
 expect(fields.score("测试应用") == 0 && fields.score("ceshi") != nil && fields.score("csyy") != nil, "precomputed application fields support Chinese, pinyin and initials")
 
-let operationRoot = root.appendingPathComponent("operation")
-try FileManager.default.createDirectory(at: operationRoot, withIntermediateDirectories: true)
-let firstAction = operationRoot.appendingPathComponent("first")
-let secondAction = operationRoot.appendingPathComponent("second")
-try Data("first".utf8).write(to: firstAction); try Data("second".utf8).write(to: secondAction)
-let operation = FileOperationPlan.prepare(urls: [firstAction, secondAction], roots: [operationRoot])
-var moved: [URL] = []
-let partialResults = operation.execute { url in
-    if url == secondAction { throw NSError(domain: "fixture", code: 1) }
-    moved.append(url); return root.appendingPathComponent("trash/first")
-}
-expect(partialResults.count == 2 && partialResults[0].succeeded && !partialResults[1].succeeded, "file operation reports individual partial failures")
-expect(partialResults[0].destination != nil && moved == [firstAction], "successful operation retains recovery destination")
-let changedPlan = FileOperationPlan.prepare(urls: [firstAction], roots: [operationRoot])
-try FileManager.default.moveItem(at: firstAction, to: operationRoot.appendingPathComponent("old"))
-try Data("replacement".utf8).write(to: firstAction)
-expect(!changedPlan.execute { _ in expect(false, "changed file must not be moved"); return nil }[0].succeeded, "file identity replacement after review is rejected")
-expect(FileOperationPlan.prepare(urls: [file], roots: [operationRoot]).items.isEmpty, "operation planning refuses out-of-root paths")
-
-let repositoryURL = root.appendingPathComponent("clipboard.sqlite")
-let repository = ClipboardRepository(url: repositoryURL)
-let newRepository = try repository.load(key: key)
-expect(newRepository == nil, "new clipboard database has no migration marker")
-let storedRecords = [ClipboardRecord(sourceBundleID: "test.repository", items: [["public.utf8-plain-text": Data("private-content-fixture".utf8)]])]
-try repository.replace(with: storedRecords, key: key)
-let loadedRecords = try ClipboardRepository(url: repositoryURL).load(key: key)!
-expect(loadedRecords.count == 1 && loadedRecords[0].items == storedRecords[0].items, "encrypted SQLite records round-trip with identity authentication")
-let dbBytes = try Data(contentsOf: repositoryURL)
-expect(dbBytes.range(of: Data("private-content-fixture".utf8)) == nil, "clipboard plaintext is absent from SQLite storage")
-let extra = ClipboardRecord(sourceBundleID: "test.extra", items: [["public.utf8-plain-text": Data("extra".utf8)]])
-try repository.replace(with: storedRecords + [extra], key: key)
-try repository.replace(with: [extra], key: key)
-let prunedRepository = try repository.load(key: key)
-expect(prunedRepository?.map(\.id) == [extra.id], "repository inserts and prunes records transactionally")
-do { _ = try ClipboardRepository(url: repositoryURL).load(key: SymmetricKey(size: .bits256)); expect(false, "wrong database key") }
-catch { expect(true, "wrong database key cannot decrypt history") }
-let migrationURL = root.appendingPathComponent("migration.bin")
-try sealed.write(to: migrationURL)
-let migrated = ClipboardHistory(fileURL: migrationURL, defaults: defaults, pasteboard: pasteboard, keyProvider: { key }, repositoryURL: root.appendingPathComponent("migration.sqlite"))
-expect(FileManager.default.fileExists(atPath: migrationURL.path), "opening legacy history does not delete its migration source")
-migrated.start(); migrated.stop()
-expect(!FileManager.default.fileExists(atPath: migrationURL.path), "legacy history is removed only after committed migration verification")
-let migratedReader = ClipboardHistory(fileURL: migrationURL, defaults: defaults, pasteboard: pasteboard, keyProvider: { key }, repositoryURL: root.appendingPathComponent("migration.sqlite"))
-expect(migratedReader.records.count == migrated.records.count && migratedReader.records.first?.items == migrated.records.first?.items, "migrated history survives restart")
-migrated.clear(); migrated.stop()
-let clearedRepository = try ClipboardRepository(url: root.appendingPathComponent("migration.sqlite")).load(key: key)
-expect(clearedRepository == nil, "explicit clear removes database history without requiring decryption")
-
 
 var observationCalls = 0
 var observationTime: TimeInterval = 10
@@ -510,21 +338,6 @@ RunLoop.main.run(until: Date().addingTimeInterval(0.1))
 if case .cancelled = latestScanService.state { expect(true, "cancelled scan cannot publish a late result") }
 else { expect(false, "cancelled scan state") }
 
-let expiredURL = root.appendingPathComponent("expired.sqlite")
-let expiredRepository = ClipboardRepository(url: expiredURL)
-let expiredRecord = ClipboardRecord(capturedAt: Date().addingTimeInterval(-40 * 86400), sourceBundleID: "expired", items: [["public.utf8-plain-text": Data("old".utf8)]])
-try expiredRepository.replace(with: [expiredRecord], key: key)
-let expiring = ClipboardHistory(fileURL: root.appendingPathComponent("absent-legacy.bin"), defaults: defaults, pasteboard: pasteboard, keyProvider: { key }, repositoryURL: expiredURL)
-expiring.start(); expiring.stop()
-let persistedExpired = try ClipboardRepository(url: expiredURL).load(key: key)
-expect(persistedExpired?.isEmpty == true, "opening an entirely expired database removes old disk records after monitoring starts")
-
-let parentPlan = FileOperationPlan.prepare(urls: [secondAction], roots: [operationRoot])
-let movedRoot = root.appendingPathComponent("moved-operation")
-try FileManager.default.moveItem(at: operationRoot, to: movedRoot)
-try FileManager.default.createDirectory(at: operationRoot, withIntermediateDirectories: true)
-try FileManager.default.linkItem(at: movedRoot.appendingPathComponent("second"), to: secondAction)
-expect(!parentPlan.execute { _ in expect(false, "changed parent must not be moved"); return nil }[0].succeeded, "directory identity replacement is rejected even when file inode is preserved")
 var unidentified = connections
 unidentified[2].processStartTime = Date(timeIntervalSince1970: 100)
 let stalePorts = NetworkObservation(connections: unidentified, sampledAt: .now, age: 1)
@@ -541,10 +354,6 @@ defer { corruptHistoryDefaults.removePersistentDomain(forName: corruptHistorySui
 let invalidPoint = NetworkHistoryPoint(timestamp: historyMinute, bytesPerSecond: 10, observedSeconds: 1e100)
 corruptHistoryDefaults.set(try JSONEncoder().encode([invalidPoint]), forKey: "network.history.1h.v2")
 expect(NetworkHistory(defaults: corruptHistoryDefaults, now: historyMinute.addingTimeInterval(30)).points.isEmpty, "corrupt persisted observation duration cannot reach chart integer conversion")
-
-expect(!ClipboardHistory.isSharedInitialized, "isolated regression never initializes the production clipboard singleton")
-ClipboardHistory.stopSharedIfInitialized()
-expect(!ClipboardHistory.isSharedInitialized, "application shutdown does not create an unused clipboard or access Keychain")
 
 let refreshLock = NSLock()
 var refreshCount = 0
@@ -578,177 +387,6 @@ directoryAnalysisTest.receive([refreshEvent]); directoryAnalysisTest.stop()
 RunLoop.main.run(until: Date().addingTimeInterval(0.1))
 refreshLock.lock(); let stoppedCount = refreshCount; refreshLock.unlock()
 expect(stoppedCount == 3 && directoryAnalysisTest.root == nil, "stopping directory analysis invalidates pending recovery work")
-
-// Base64 of 0xff consists of '/', which JSONEncoder escapes. A valid 8 MiB
-// image can therefore exceed the former 16 MiB encrypted read bound.
-let expandedURL = root.appendingPathComponent("expanded-image.sqlite")
-let expandedRecord = ClipboardRecord(sourceBundleID: "image.fixture",
-    items: [[NSPasteboard.PasteboardType.png.rawValue: Data(repeating: 0xff, count: ClipboardHistory.maximumRecordBytes)]])
-let expandedRepository = ClipboardRepository(url: expandedURL)
-try expandedRepository.replace(with: [expandedRecord], key: key)
-let expandedOnDisk = try Data(contentsOf: expandedURL)
-expect(expandedOnDisk.count > ClipboardHistory.maximumRecordBytes * 2, "valid Base64-escaped image reproduces former read-size failure")
-let expandedReopened = ClipboardRepository(url: expandedURL)
-let expandedCatalog = try expandedReopened.loadCatalog(key: key)!
-let expandedPage = try expandedReopened.loadPage(entries: expandedCatalog, key: key)
-expect(expandedPage.count == 1 && expandedPage[0].items == expandedRecord.items,
-       "reopened paged database restores a maximum-size image without rejecting encoded expansion")
-let expandedFullyLoaded = try expandedReopened.load(key: key)
-expect(expandedFullyLoaded?.first?.items == expandedRecord.items,
-       "full migration verification accepts the same maximum-size image")
-let expandedHistory = ClipboardHistory(fileURL: root.appendingPathComponent("expanded-legacy.bin"), defaults: defaults,
-    pasteboard: pasteboard, keyProvider: { key }, repositoryURL: expandedURL)
-expect(expandedHistory.storageError == nil && expandedHistory.records.count == 1,
-       "history initialization after restart reads the expanded image")
-expandedHistory.stop()
-
-let pagedURL = root.appendingPathComponent("paged.sqlite")
-let pagedRepository = ClipboardRepository(url: pagedURL)
-let pageDate = Date()
-let manyRecords = (0..<125).map { index in
-    ClipboardRecord(capturedAt: pageDate.addingTimeInterval(-Double(index)), sourceBundleID: "paged.fixture", items: [["public.utf8-plain-text": Data("page-\(index)".utf8)]])
-}
-try pagedRepository.replace(with: manyRecords, key: key)
-let paged = ClipboardHistory(fileURL: root.appendingPathComponent("paged-legacy.bin"), defaults: defaults, pasteboard: pasteboard, keyProvider: { key }, repositoryURL: pagedURL)
-expect(paged.records.count == 40 && paged.totalRecordCount == 125 && paged.hasMoreRecords, "opening paged history decrypts only the first 40 record bodies")
-let addedPageItem = NSPasteboardItem(); addedPageItem.setString("new-page-capture", forType: .string)
-paged.capture([addedPageItem], sourceBundleID: "paged.fixture")
-paged.stop()
-let preservedPageRecords = try ClipboardRepository(url: pagedURL).load(key: key)!
-expect(preservedPageRecords.count == 126 && Set(manyRecords.map(\.id)).isSubset(of: Set(preservedPageRecords.map(\.id))), "saving a partial page retains every unloaded record")
-for _ in 0..<4 { paged.loadMore(); RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
-expect(paged.records.count == 126 && !paged.hasMoreRecords && Set(paged.records.map(\.id)).count == 126, "successive pages have stable identity without duplicates or omissions")
-paged.loadMore(); paged.clear(); paged.stop()
-RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-expect(paged.records.isEmpty && paged.totalRecordCount == 0 && !FileManager.default.fileExists(atPath: pagedURL.path), "explicit clearing removes paged history and its catalog")
-
-let deletionURL = root.appendingPathComponent("single-deletion.sqlite")
-try ClipboardRepository(url: deletionURL).replace(with: manyRecords, key: key)
-let deletionHistory = ClipboardHistory(fileURL: root.appendingPathComponent("single-deletion-legacy.bin"), defaults: defaults,
-    pasteboard: pasteboard, keyProvider: { key }, repositoryURL: deletionURL)
-let removedVisible = deletionHistory.records[0].id
-let removedUnloaded = manyRecords.last!.id
-// Deletion while a page is running invalidates that page's publication.
-deletionHistory.loadMore()
-deletionHistory.remove(removedVisible)
-deletionHistory.search("page-124")
-RunLoop.main.run(until: Date().addingTimeInterval(0.3))
-expect(deletionHistory.searchResults.first?.id == removedUnloaded, "single deletion still searches unloaded records")
-deletionHistory.remove(removedUnloaded)
-deletionHistory.stop()
-RunLoop.main.run(until: Date().addingTimeInterval(0.3))
-expect(!deletionHistory.records.contains { $0.id == removedVisible } && deletionHistory.searchResults.isEmpty,
-       "deleted records cannot reappear from a pending page or search")
-let deletionReopened = try ClipboardRepository(url: deletionURL).load(key: key)!
-expect(deletionReopened.count == 123 && !deletionReopened.contains { $0.id == removedVisible || $0.id == removedUnloaded },
-       "single deletion persists across restart and preserves all other unloaded history")
-
-let oldDatabaseURL = root.appendingPathComponent("old-schema.sqlite")
-try ClipboardRepository(url: oldDatabaseURL).replace(with: manyRecords, key: key)
-var oldDatabase: OpaquePointer?
-expect(sqlite3_open(oldDatabaseURL.path, &oldDatabase) == SQLITE_OK, "old schema fixture opens")
-expect(sqlite3_exec(oldDatabase, "DROP TABLE catalog", nil, nil, nil) == SQLITE_OK, "old schema fixture omits the new catalog")
-sqlite3_close(oldDatabase)
-let upgradedRepository = ClipboardRepository(url: oldDatabaseURL)
-let upgradedCatalog = try upgradedRepository.loadCatalog(key: key)!
-let upgradedPage = try upgradedRepository.loadPage(entries: Array(upgradedCatalog.prefix(40)), key: key)
-expect(upgradedCatalog.count == 125 && upgradedPage.count == 40, "old SQLite schema upgrades to authenticated catalog without losing records")
-let upgradedBytes = try Data(contentsOf: oldDatabaseURL)
-expect(upgradedBytes.range(of: Data("paged.fixture".utf8)) == nil && upgradedBytes.range(of: Data("page-124".utf8)) == nil, "paged catalog introduces no plaintext source or clipboard contents")
-
-let asyncPaged = ClipboardHistory(fileURL: root.appendingPathComponent("async-legacy.bin"), defaults: defaults, pasteboard: pasteboard, keyProvider: { key }, repositoryURL: oldDatabaseURL, loadAsynchronously: true)
-expect(asyncPaged.isLoadingHistory && asyncPaged.records.isEmpty, "asynchronous opening returns before record decryption")
-RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-expect(!asyncPaged.isLoadingHistory && asyncPaged.records.count == 40 && asyncPaged.totalRecordCount == 125, "asynchronous first page publishes on the main run loop")
-asyncPaged.loadMore(); asyncPaged.clear(); asyncPaged.stop()
-RunLoop.main.run(until: Date().addingTimeInterval(0.1))
-expect(asyncPaged.records.isEmpty && asyncPaged.totalRecordCount == 0, "page completion cannot resurrect history after clear")
-
-let retentionURL = root.appendingPathComponent("paged-retention.sqlite")
-let retentionRecords = (0..<85).map { index in
-    ClipboardRecord(capturedAt: Date().addingTimeInterval(index < 40 ? -Double(index) : -10 * 86400), sourceBundleID: "retention.fixture", items: [["public.utf8-plain-text": Data("retention-\(index)".utf8)]])
-}
-try ClipboardRepository(url: retentionURL).replace(with: retentionRecords, key: key)
-let retainedHistory = ClipboardHistory(fileURL: root.appendingPathComponent("retention-legacy.bin"), defaults: defaults, pasteboard: pasteboard, keyProvider: { key }, repositoryURL: retentionURL)
-retainedHistory.start(); retainedHistory.stop()
-let retentionReload = try ClipboardRepository(url: retentionURL).load(key: key)!
-expect(retentionReload.count == 40 && retainedHistory.totalRecordCount == 40, "retention expires unloaded records using the complete authenticated catalog")
-
-let clearDuringLoadURL = root.appendingPathComponent("clear-during-load.sqlite")
-try ClipboardRepository(url: clearDuringLoadURL).replace(with: manyRecords, key: key)
-let loadingGate = DispatchSemaphore(value: 0)
-let clearDuringLoad = ClipboardHistory(fileURL: root.appendingPathComponent("clear-during-load.bin"), defaults: defaults, pasteboard: pasteboard, keyProvider: { loadingGate.wait(); return key }, repositoryURL: clearDuringLoadURL, loadAsynchronously: true)
-clearDuringLoad.clear(); loadingGate.signal(); clearDuringLoad.stop()
-RunLoop.main.run(until: Date().addingTimeInterval(0.1))
-expect(clearDuringLoad.records.isEmpty && !clearDuringLoad.isLoadingHistory && !FileManager.default.fileExists(atPath: clearDuringLoadURL.path), "clearing during initial asynchronous load invalidates its publication")
-
-let damagedPageURL = root.appendingPathComponent("damaged-page.sqlite")
-try ClipboardRepository(url: damagedPageURL).replace(with: manyRecords, key: key)
-var damagedDB: OpaquePointer?
-sqlite3_open(damagedPageURL.path, &damagedDB)
-let damagedID = manyRecords[40].id.uuidString
-sqlite3_exec(damagedDB, "UPDATE records SET payload=zeroblob(10) WHERE id='" + damagedID + "'", nil, nil, nil)
-sqlite3_close(damagedDB)
-let damagedPage = ClipboardHistory(fileURL: root.appendingPathComponent("damaged-legacy.bin"), defaults: defaults, pasteboard: pasteboard, keyProvider: { key }, repositoryURL: damagedPageURL)
-damagedPage.loadMore(); damagedPage.stop()
-RunLoop.main.run(until: Date().addingTimeInterval(0.1))
-expect(damagedPage.records.count == 40 && damagedPage.storageError != nil && FileManager.default.fileExists(atPath: damagedPageURL.path), "a corrupt unloaded page reports failure and preserves the database and current page")
-
-let searchURL = root.appendingPathComponent("paged-search.sqlite")
-try ClipboardRepository(url: searchURL).replace(with: manyRecords, key: key)
-let searchedHistory = ClipboardHistory(fileURL: root.appendingPathComponent("search-legacy.bin"), defaults: defaults, pasteboard: pasteboard, keyProvider: { key }, repositoryURL: searchURL)
-searchedHistory.search("page-124")
-RunLoop.main.run(until: Date().addingTimeInterval(0.3))
-expect(searchedHistory.records.count == 40 && searchedHistory.searchResults.map(\.id) == [manyRecords[124].id], "encrypted search finds an unloaded record without expanding the visible page")
-searchedHistory.search("page-")
-RunLoop.main.run(until: Date().addingTimeInterval(0.3))
-expect(searchedHistory.searchMatchCount == 125 && searchedHistory.searchResults.count == 100, "search counts all matches while retaining at most 100 result bodies")
-searchedHistory.search("page-124"); searchedHistory.search("page-123")
-RunLoop.main.run(until: Date().addingTimeInterval(0.3))
-expect(searchedHistory.searchResults.map(\.id) == [manyRecords[123].id], "new encrypted query invalidates a pending older search")
-searchedHistory.search("")
-expect(searchedHistory.displayedRecords.count == 40 && !searchedHistory.isSearching, "clearing the query restores the existing page without reloading all history")
-searchedHistory.search("page-"); searchedHistory.clear(); searchedHistory.stop()
-RunLoop.main.run(until: Date().addingTimeInterval(0.25))
-expect(searchedHistory.searchResults.isEmpty && searchedHistory.totalRecordCount == 0, "pending search cannot restore cleared records")
-
-let featureURL = root.appendingPathComponent("clipboard-features.sqlite")
-let featureText = ClipboardRecord(sourceBundleID: "text.fixture", items: [[NSPasteboard.PasteboardType.string.rawValue: Data("backup secret fixture".utf8)]])
-let featureImage = ClipboardRecord(sourceBundleID: "image.fixture", items: [[NSPasteboard.PasteboardType.png.rawValue: Data("image fixture".utf8)]])
-try ClipboardRepository(url: featureURL).replace(with: [featureText, featureImage], key: key)
-let featureHistory = ClipboardHistory(fileURL: root.appendingPathComponent("clipboard-features.bin"), defaults: defaults, pasteboard: pasteboard, keyProvider: { key }, repositoryURL: featureURL)
-featureHistory.setFilters(sourceBundleID: "text.fixture", contentKind: "text")
-RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-expect(featureHistory.searchResults.map(\.id) == [featureText.id], "clipboard filters combine source application and content type")
-featureHistory.setFilters(sourceBundleID: "", contentKind: "")
-featureHistory.updateMetadata(for: featureText.id, isPinned: true, isFavorite: true, note: "project alpha", replaceNote: true)
-let clipboardBackup = try featureHistory.makeEncryptedBackup(passphrase: "backup test passphrase")
-expect(clipboardBackup.range(of: Data("backup secret fixture".utf8)) == nil, "encrypted clipboard backup does not expose copied text")
-let restoreURL = root.appendingPathComponent("clipboard-restore.sqlite")
-try ClipboardRepository(url: restoreURL).replace(with: [ClipboardRecord(sourceBundleID: "stale.fixture", items: [[NSPasteboard.PasteboardType.string.rawValue: Data("stale".utf8)]])], key: key)
-let restoredHistory = ClipboardHistory(fileURL: root.appendingPathComponent("clipboard-restore.bin"), defaults: defaults, pasteboard: pasteboard, keyProvider: { key }, repositoryURL: restoreURL)
-var wrongPassphraseRejected = false
-do { try restoredHistory.restoreEncryptedBackup(clipboardBackup, passphrase: "incorrect test passphrase") }
-catch { wrongPassphraseRejected = true }
-expect(wrongPassphraseRejected, "clipboard backup rejects an incorrect passphrase")
-try restoredHistory.restoreEncryptedBackup(clipboardBackup, passphrase: "backup test passphrase")
-RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-expect(Set(restoredHistory.records.map(\.id)) == Set([featureText.id, featureImage.id]) && restoredHistory.records.first?.isPinned == true && restoredHistory.records.first?.isFavorite == true && restoredHistory.records.first?.note == "project alpha", "clipboard backup restore replaces history and preserves pin, favorite, and note metadata")
-
-let autoKeyURL = root.appendingPathComponent("automatic-key.sqlite")
-var automaticKeyReads = 0
-var keyReadOnMain = false
-let automaticHistory = ClipboardHistory(fileURL: root.appendingPathComponent("automatic-key.bin"), defaults: defaults, pasteboard: pasteboard, keyProvider: {
-    automaticKeyReads += 1; keyReadOnMain = keyReadOnMain || Thread.isMainThread; return key
-}, repositoryURL: autoKeyURL)
-let automaticFirst = NSPasteboardItem(); automaticFirst.setString("automatic-first", forType: .string)
-let automaticSecond = NSPasteboardItem(); automaticSecond.setString("automatic-second", forType: .string)
-automaticHistory.capture([automaticFirst], sourceBundleID: "automatic.fixture")
-automaticHistory.capture([automaticSecond], sourceBundleID: "automatic.fixture")
-automaticHistory.stop()
-expect(automaticKeyReads == 1 && !keyReadOnMain, "capture persistence obtains its key once on the storage queue without blocking the UI")
-let automaticReload = try ClipboardRepository(url: autoKeyURL).load(key: key)
-expect(automaticReload?.count == 2, "automatically managed encryption preserves consecutive captures")
 
 let catalogLock = NSLock()
 var catalogScans = 0

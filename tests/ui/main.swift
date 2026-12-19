@@ -1,7 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
 import SwiftUI
-import CryptoKit
 // Existing UI fixtures assert Chinese titles; isolate them from the user's language choice.
 let languageDefaults = UserDefaults.standard
 let languageKeys = ["overview.language", "overview.followSystemLanguage"]
@@ -17,14 +16,14 @@ let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 if CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "feature-fixes" {
     try MainActor.assumeIsolated {
-        let controller = DashboardWindow.open(.screenRecorder)
+        let controller = DashboardWindow.open(.dockLock)
         let original = controller.window!
         let screen = NSScreen.screens.last!
         original.setFrame(NSRect(x: screen.visibleFrame.minX + 40, y: screen.visibleFrame.minY + 40,
                                  width: 1120, height: 740), display: true)
         RunLoop.main.run(until: Date().addingTimeInterval(0.1))
         let expected = original.frame
-        for module in [DashboardWindow.Module.preferences, .networkDiagnostics, .screenRecorder] {
+        for module in [DashboardWindow.Module.preferences, .networkDiagnostics, .dockLock] {
             let next = DashboardWindow.open(module).window!
             RunLoop.main.run(until: Date().addingTimeInterval(0.1))
             precondition(next.frame == expected, "Module switching must preserve location and size: " + module.rawValue + " expected \(expected) got \(next.frame)")
@@ -162,22 +161,6 @@ if CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "overview" {
     print("Rendered overview at 392x600")
     exit(0)
 }
-let uiRoot = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ailock-ui-history-" + UUID().uuidString)
-let uiSuite = "com.laogu.ailock.ui-tests." + UUID().uuidString
-let uiDefaults = UserDefaults(suiteName: uiSuite)!
-defer { uiDefaults.removePersistentDomain(forName: uiSuite); try? FileManager.default.removeItem(at: uiRoot) }
-let uiKey = SymmetricKey(size: .bits256)
-let clipboardMode = CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "clipboard"
-let repositoryURL = uiRoot.appendingPathComponent("history.sqlite")
-if clipboardMode {
-    let fixture = (0..<225).map { index in
-        ClipboardRecord(capturedAt: Date().addingTimeInterval(-Double(index)), sourceBundleID: "ui.fixture", items: [["public.utf8-plain-text": Data("分页测试记录 \(index)".utf8)]])
-    }
-    try ClipboardRepository(url: repositoryURL).replace(with: fixture, key: uiKey)
-}
-let uiPasteboard = NSPasteboard.withUniqueName()
-let history = ClipboardHistory(fileURL: uiRoot.appendingPathComponent("history.bin"), defaults: uiDefaults,
-    pasteboard: uiPasteboard, keyProvider: { uiKey }, repositoryURL: clipboardMode ? repositoryURL : nil)
 if CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "appearance" {
     let defaults = UserDefaults.standard
     let previousAppearance = defaults.object(forKey: "appearance.mode")
@@ -186,8 +169,8 @@ if CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "appearance" {
         else { defaults.removeObject(forKey: "appearance.mode") }
     }
     defaults.set("dark", forKey: "appearance.mode")
-    let modules: [DashboardWindow.Module] = [.files, .processes, .network, .clipboard, .preferences, .search, .launcher, .uninstaller]
-    let controllers = modules.map { DashboardWindow(module: $0, registerServices: false, clipboardHistory: history) }
+    let modules: [DashboardWindow.Module] = [.files, .processes, .network, .preferences, .search, .launcher, .dockLock]
+    let controllers = modules.map { DashboardWindow(module: $0, registerServices: false) }
     let originalViews = controllers.map { $0.window!.contentView! }
     for mode in ["light", "dark", "light", "system"] {
         defaults.set(mode, forKey: "appearance.mode")
@@ -206,11 +189,11 @@ if CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "appearance" {
         }
     }
     controllers.forEach { $0.window?.close() }
-    print("PASS: 11 cached module windows follow repeated theme changes and system mode without replacing content")
+    print("PASS: \(modules.count) cached module windows follow repeated theme changes and system mode without replacing content")
     exit(0)
 }
-let requestedModule: DashboardWindow.Module = CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "network" ? .network : CommandLine.arguments.count > 2 && ["processes", "processes-close-confirmation"].contains(CommandLine.arguments[2]) ? .processes : clipboardMode ? .clipboard : .files
-let controller = DashboardWindow(module: requestedModule, registerServices: false, clipboardHistory: history)
+let requestedModule: DashboardWindow.Module = CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "network" ? .network : CommandLine.arguments.count > 2 && ["processes", "processes-close-confirmation"].contains(CommandLine.arguments[2]) ? .processes : .files
+let controller = DashboardWindow(module: requestedModule, registerServices: false)
 guard let window = controller.window else { fatalError("Missing window") }
 let dockMode = CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "dock"
 if dockMode {
@@ -240,50 +223,13 @@ view.layoutSubtreeIfNeeded()
 RunLoop.main.run(until: Date().addingTimeInterval(0.3))
 view.layoutSubtreeIfNeeded()
 func verifyControls(_ node: NSView) {
-    if let button = node as? NSButton, ["分析文件", "取消扫描", "监控目录", "停止监控", "加载更多", "复制所选", "清空历史"].contains(button.title) {
+    if let button = node as? NSButton, ["分析文件", "取消扫描", "监控目录", "停止监控", "清空历史"].contains(button.title) {
         let rect = button.convert(button.bounds, to: view)
         precondition(rect.minX >= 0 && rect.maxX <= view.bounds.width, "Control outside viewport: " + button.title)
     }
     node.subviews.forEach(verifyControls)
 }
 verifyControls(view)
-if clipboardMode {
-    RunLoop.main.run(until: Date().addingTimeInterval(0.3))
-    precondition(history.records.count >= 40 && history.records.count < 225 && history.totalRecordCount == 225,
-                 "Clipboard UI should show an initial page without loading the entire history")
-    func findScrolls(_ node: NSView) -> [NSScrollView] {
-        let own = (node as? NSScrollView).map { [$0] } ?? []
-        return own + node.subviews.flatMap(findScrolls)
-    }
-    guard let scroll = findScrolls(view)
-        .filter({ $0.bounds.width > view.bounds.width * 0.55 && $0.documentView != nil })
-        .max(by: { ($0.documentView?.bounds.height ?? 0) < ($1.documentView?.bounds.height ?? 0) }),
-          let document = scroll.documentView else { fatalError("Missing Lumen clipboard card grid scroll view") }
-    let previouslyLoaded = history.records.count
-    scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, document.bounds.height - scroll.contentView.bounds.height)))
-    scroll.reflectScrolledClipView(scroll.contentView)
-    RunLoop.main.run(until: Date().addingTimeInterval(0.4))
-    precondition(history.records.count > previouslyLoaded && history.totalRecordCount == 225,
-                 "Scrolling to the last visible clipboard card automatically loads the next page")
-
-    let deletedID = history.records[0].id
-    let pasteboardChangeCount = uiPasteboard.changeCount
-    history.remove(deletedID)
-    RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-    precondition(!history.records.contains { $0.id == deletedID } && history.totalRecordCount == 224,
-                 "Removing a clipboard card deletes exactly one history record")
-    precondition(uiPasteboard.changeCount == pasteboardChangeCount, "Deletion never copies to the clipboard")
-
-    let afterDeletion = history.records.count
-    history.search("分页测试记录 224")
-    let searchDeadline = Date().addingTimeInterval(5)
-    while (history.isSearching || history.searchResults.isEmpty) && Date() < searchDeadline {
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-    }
-    precondition(history.searchResults.count == 1 && history.records.count == afterDeletion,
-                 "Clipboard search includes records that have not been loaded into the visible page")
-    history.search("")
-}
 if CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "processes-close-confirmation" {
     func findButton(_ node: NSView, title: String) -> NSButton? {
         if let button = node as? NSButton, button.title == title { return button }
@@ -316,7 +262,6 @@ if CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "processes-clo
     precondition(fixture.isRunning && close.isEnabled && window.attachedSheet == nil, "Cancel must leave processes running and restore the button")
     print("PASS: background command listed; confirmation closes nothing; cancel leaves fixture running")
 }
-precondition(!ClipboardHistory.isSharedInitialized, "UI testing must not initialize the production clipboard")
 guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { fatalError("Cannot render window") }
 view.cacheDisplay(in: view.bounds, to: bitmap)
 let output = URL(fileURLWithPath: CommandLine.arguments[1])
