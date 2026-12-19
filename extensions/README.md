@@ -34,7 +34,7 @@ NOTIFY 客户端订阅 OPEN/CLOSE/CREATE/WRITE/UNLINK/RENAME 和 EXEC/FORK/EXIT�
 
 进程树按 audit token（PID + pidversion）记录 FORK/EXEC/EXIT：AI 程序本身仍按名称规则识别（可执行路径、签名 ID，node/python 等解释器看脚本路径），它派生的 shell、脚本和命令继承同一个 AI 根；AI 应用的 Helper 也挂在最上层 AI 根下，文件与网络事件因此共用一个根标识（PID@启动时间）。经 launchd 启动的辅助服务按系统责任进程（`responsible_audit_token`）归属。客户端创建前已运行的进程用一次 libproc 快照按父进程链归属，并用启动时间核对身份，不信任单独的 PID。归属类型随事件导出：`self`、`descendant`、`responsible`、`baseline`、`none`。由 AI 应用派生的进程也可能来自用户在该应用中的手动操作（例如 Cursor 内置终端）。
 
-根目录 `/` 是全机模式：任何进程的敏感路径访问都保留；AI 进程树的其他文件事件跳过系统目录、未修改的 CLOSE 和 10 秒内的重复事件。被过滤的事件按会话计数并随 fetch 返回 `filtered`，与交付遗漏、内核序列缺口分开显示。其他根目录仍保留目录内全部事件。
+根目录 `/` 是全机模式：任何进程的敏感路径访问都保留，launchd 启动的苹果系统服务（secd、bluetoothd 等维护钥匙串的守护进程）除外，除非它归属到 AI 进程树；AI 进程树只保留文件修改（写入、创建、删除、移动、截断、复制、修改后关闭），不保留普通文件的打开，并跳过系统目录和 10 秒内的重复事件。被过滤的事件按会话计数并随 fetch 返回 `filtered`，与交付遗漏、内核序列缺口分开显示。其他根目录仍保留目录内全部事件。
 
 ### 访问后联网
 
@@ -61,12 +61,14 @@ CLI 模式仍需显式绝对目录（`/` 为全机模式），向 stdout 输出 
 1. Identifiers：`com.laogu.ailock` 勾选 System Extension；`com.laogu.ailock.auditprototype` 在 Additional Capabilities 中勾选 Endpoint Security。
 2. Profiles：分别为两个 App ID 生成 **Developer ID** 类型 profile，选择 `Developer ID Application: gu lao (TQ74Z4L53F)` 证书，下载为 host / audit 两个 `.provisionprofile`（仓库 `.gitignore` 已排除该扩展名，请放在仓库外）。
 3. 打包：`AILOCK_HOST_PROFILE=… AILOCK_AUDIT_PROFILE=… ./release.sh` 会在公证前嵌入扩展；只验证本机时可 `./build.sh --release` 后运行 `package-audit.sh`。
+4. **本机安装前必须公证**：macOS 26 的 sysextd 激活前会查询公证状态，未公证的包会以 `code signature invalid`（日志为 `-67050 does not satisfy requirement`）失败并被卸载。`package-audit.sh` 之后需要 `ditto -c -k --keepParent` 压缩、`xcrun notarytool submit --wait`、`xcrun stapler staple`，再用 `ditto` 拷到 `/Applications`。
+5. **每次重装都要换构建号**：系统只在扩展版本不同时替换，扩展版本跟随主应用 `CFBundleVersion`；本地测试可用 `BUILD_NUM=<n> ./build.sh --release` 临时覆盖。替换后旧版本显示为 `terminated waiting to uninstall on reboot`，重启后清理，不影响新版本运行。
 
 ### 实机验收清单
 
 只用临时虚构文件，不要用真实密钥。
 
-1. 把应用放到 `/Applications`，文件活动 → 更多操作 → 安装 / 更新审计扩展，在系统设置批准；为“AI Lock 审计扩展”开启完全磁盘访问。
+1. 把应用放到 `/Applications` 后打开：应用启动时会比对已安装的扩展版本，缺失或较旧时自动提交安装 / 更新，并自动开始全机审计；扩展重启或被替换后审计客户端自动重连。首次安装需在系统设置批准，并为「AI Lock 审计扩展」开启完全磁盘访问。
 2. 开始文件审计：状态应为“全机审计已开始”。未授权时应显示具体原因（完全磁盘访问、签名能力等）。
 3. 在 Claude Code / Codex 等 Agent 中执行 `cat ~/.ssh/ailock-test-key`（预先创建的虚构文件）：事件应标为“AI 子进程”，归属链包含 Agent → shell → cat。在普通终端执行同一命令：不应归属到 AI。
 4. 让 Agent 执行 `curl https://example.com`：相关敏感事件详情应出现“访问后联网”。

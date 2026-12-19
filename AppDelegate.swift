@@ -55,6 +55,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         if SystemExtensionController.preflight(bundleID: ContentFilterConfiguration.bundleID) == nil {
             ContentFilterConfiguration.shared.refresh()
         }
+        // Opening the app installs or updates the embedded audit extension and starts the whole-machine audit, independent
+        // of which window opens. The client keeps reconnecting while the extension is activating or being replaced.
+        if SystemExtensionController.preflight(bundleID: AuditIPCIdentity.bundleID) == nil {
+            SystemExtensionController.shared.ensureAuditCurrent()
+            AuditExtensionClient.shared.start(root: URL(fileURLWithPath: "/"))
+        }
         if !attemptStart() {
             waitTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] timer in
                 if self?.attemptStart() == true { timer.invalidate() }

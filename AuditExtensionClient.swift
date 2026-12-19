@@ -349,35 +349,68 @@ final class AuditExtensionClient: ObservableObject {
     private var fetching = false
     private var pendingFiltered: UInt64 = 0
     private var auditStartedAt = Date()
+    /// The root the app wants audited. The page has no start button: the audit must survive the extension
+    /// restarting (update, crash, reboot of sysextd) on its own, so failures reconnect until `stop()`.
+    private var desiredRoot: URL?
+    private var retryDelay: TimeInterval = 3
+    private var retryWork: DispatchWorkItem?
     func start(root: URL) {
         guard !busy else { return }
+        desiredRoot = root
+        retryDelay = 3
+        connect(root: root)
+    }
+    private func connect(root: URL) {
+        retryWork?.cancel(); retryWork = nil
         auditStartedAt = Date()
         disconnect(); lines = []; cursor = "0"
-        guard let team = AuditIPCIdentity.team() else { status = "文件审计需要有效团队签名"; return }
+        // Unsigned development builds can never reach the extension; retrying would only repeat the message.
+        guard let team = AuditIPCIdentity.team() else { desiredRoot = nil; status = "文件审计需要有效团队签名"; return }
         let current = UUID(); generation = current
         let connection = NSXPCConnection(machServiceName: team + "." + AuditIPCIdentity.bundleID, options: .privileged)
         connection.setCodeSigningRequirement(AuditIPCIdentity.requirement(bundleID: AuditIPCIdentity.bundleID, team: team))
         connection.remoteObjectInterface = NSXPCInterface(with: AILockAuditIPC.self)
-        let failed: (String) -> Void = { [weak self] message in DispatchQueue.main.async {
-            guard let self, self.generation == current else { return }; self.disconnect(); self.status = message
+        let failed: (Bool, String) -> Void = { [weak self] interrupted, message in DispatchQueue.main.async {
+            guard let self, self.generation == current else { return }
+            self.disconnect(); self.scheduleReconnect(interrupted: interrupted, reason: message)
         } }
-        connection.interruptionHandler = { failed("审计连接中断；请重新开始文件审计") }
-        connection.invalidationHandler = { failed("审计连接已失效；采集已停止") }
+        connection.interruptionHandler = { failed(true, "审计连接中断") }
+        connection.invalidationHandler = { failed(false, "审计连接已失效") }
         self.connection = connection; busy = true; status = "正在配置审计范围…"; connection.resume()
-        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ failed($0.localizedDescription) }) as? AILockAuditIPC else { failed("审计服务不可用"); return }
+        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ failed(false, $0.localizedDescription) }) as? AILockAuditIPC else { failed(false, "审计服务不可用"); return }
         proxy.configure(root: root.path) { [weak self] success, message in DispatchQueue.main.async {
             guard let self, self.generation == current else { return }
             self.busy = false; self.status = message; self.active = success
             if success && NotificationManager.shared.auditEnabled {
                 NotificationManager.shared.requestAuthorization { _ in }
             }
-            guard success else { self.disconnect(); self.status = message; return }
+            // A refused configuration (Full Disk Access missing, client limit) keeps its reason visible and retries quietly.
+            guard success else { self.disconnect(); self.scheduleReconnect(interrupted: false, reason: message, keepReason: true); return }
+            self.retryDelay = 3
             if self.protection.mode != .off { self.sendProtection() }
             let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.fetch() }
             self.timer = timer; RunLoop.main.add(timer, forMode: .common); self.fetch()
         } }
     }
-    func stop() { disconnect(); status = "审计连接已停止；扩展在连接失效后停止此会话采集" }
+    /// Backs off 3, 6, 12 … 60 s. The extension is replaced asynchronously after an update, so the first attempts may
+    /// still meet the old process or none at all.
+    private func scheduleReconnect(interrupted: Bool, reason: String, keepReason: Bool = false) {
+        guard let root = desiredRoot else { status = reason; return }
+        let delay = retryDelay
+        retryDelay = min(retryDelay * 2, 60)
+        if keepReason { status = reason }
+        else { status = L10n.format(interrupted ? "审计连接中断；%{0} 秒后自动重连" : "审计连接已失效；%{0} 秒后自动重连", arguments: [String(Int(delay))]) }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.desiredRoot == root, !self.active, !self.busy else { return }
+            self.connect(root: root)
+        }
+        retryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+    func stop() {
+        desiredRoot = nil; retryWork?.cancel(); retryWork = nil
+        disconnect(); status = "审计连接已停止；扩展在连接失效后停止此会话采集"
+    }
     private func disconnect() {
         generation = UUID(); timer?.invalidate(); timer = nil; active = false; busy = false; fetching = false
         connection?.invalidationHandler = nil; connection?.interruptionHandler = nil; connection?.invalidate(); connection = nil
@@ -387,13 +420,15 @@ final class AuditExtensionClient: ObservableObject {
         guard active, !fetching, let connection else { return }
         let current = generation; fetching = true
         guard let proxy = connection.remoteObjectProxyWithErrorHandler({ [weak self] error in DispatchQueue.main.async {
-            guard let self, self.generation == current else { return }; self.disconnect(); self.status = error.localizedDescription
-        } }) as? AILockAuditIPC else { disconnect(); status = "审计服务不可用"; return }
+            guard let self, self.generation == current else { return }; self.disconnect(); self.scheduleReconnect(interrupted: false, reason: error.localizedDescription)
+        } }) as? AILockAuditIPC else { disconnect(); scheduleReconnect(interrupted: false, reason: "审计服务不可用"); return }
         proxy.fetch(after: cursor) { [weak self] data, failure in DispatchQueue.main.async {
             guard let self, self.generation == current else { return }; self.fetching = false
             guard let data, data.count <= 16 * 1024 * 1024, let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let cursor = payload["cursor"] as? String, UInt64(cursor) != nil,
-                  let events = payload["events"] as? [[String: Any]], events.count <= 500 else { self.disconnect(); self.status = failure ?? "审计返回的数据无效"; return }
+                  let events = payload["events"] as? [[String: Any]], events.count <= 500 else {
+                self.disconnect(); self.scheduleReconnect(interrupted: false, reason: failure ?? "审计返回的数据无效", keepReason: true); return
+            }
             self.apply(payload, events: events, cursor: cursor)
             // A full page means the extension still holds a backlog; drain it without waiting for the timer.
             if events.count == 500 { DispatchQueue.main.async { [weak self] in self?.fetch() } }
