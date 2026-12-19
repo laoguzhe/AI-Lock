@@ -59,6 +59,7 @@ final class ProcessTelemetryClient: ObservableObject {
     @Published private(set) var snapshot: AuditProcessSnapshot?
     @Published private(set) var status = "未连接审计扩展；使用本地采样"
     @Published private(set) var connected = false
+    @Published private(set) var connecting = false
     private var connection: NSXPCConnection?
     private var generation = UUID()
     private var owners = Set<String>()
@@ -155,11 +156,11 @@ final class ProcessTelemetryClient: ObservableObject {
         connection.invalidationHandler = { failed("未连接审计扩展；使用本地采样") }
         self.connection = connection; connection.resume()
         guard let proxy = connection.remoteObjectProxyWithErrorHandler({ failed("未连接审计扩展；使用本地采样（\($0.localizedDescription)）") }) as? AILockAuditIPC else { failed("审计服务不可用"); return }
-        status = "正在连接审计扩展…"
+        status = "正在连接审计扩展…"; connecting = true
         proxy.configureTelemetry(true) { [weak self] success, message in DispatchQueue.main.async {
             guard let self, self.generation == current else { return }
             guard success else { failed(message); return }
-            self.connected = true; self.status = message; self.cursor = "0"
+            self.connected = true; self.connecting = false; self.status = message; self.cursor = "0"
             if self.wantsSnapshot { self.fetch() }
             if self.wantsConnections { self.fetchConnections() }
             self.fetchEvents()
@@ -206,7 +207,7 @@ final class ProcessTelemetryClient: ObservableObject {
     }
 
     private func disconnect(status: String) {
-        generation = UUID(); fetching = false; fetchingEvents = false; fetchingConnections = false; connected = false
+        generation = UUID(); fetching = false; fetchingEvents = false; fetchingConnections = false; connected = false; connecting = false
         connectionsLock.lock(); latestConnections = nil; connectionsLock.unlock()
         connection?.invalidationHandler = nil; connection?.interruptionHandler = nil; connection?.invalidate(); connection = nil
         self.status = status

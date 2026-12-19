@@ -3,9 +3,9 @@ import Darwin
 import SwiftUI
 
 // ============================================================================
-//  进程管理
-//  采样逻辑、身份复核、批量关闭流程与原实现保持一致；
-//  视图层完全重写为 SwiftUI。
+//  AI 进程
+//  通用的资源占用交给系统的活动监视器；这里默认只列 AI 进程树和未正式签名的程序，
+//  身份信息全部来自审计扩展，扩展未连接时不展示进程表。
 // ============================================================================
 
 @MainActor
@@ -13,10 +13,16 @@ final class ProcessesModel: ObservableObject {
     @Published private(set) var entries: [MonitoredProcess] = []
     @Published private(set) var status: String = "正在读取进程…"
     @Published var search = ""
+    @Published var scope: Scope = .attention
     @Published var sortKey: ProcessSort = .cpu
     @Published var ascending = false
     @Published var selection: pid_t?
     @Published var busyClosing = false
+
+    enum Scope: String, CaseIterable {
+        case attention, all
+        var title: String { self == .attention ? "需关注" : "全部" }
+    }
 
     enum ProcessSort: String, CaseIterable {
         case cpu, memory, network
@@ -39,6 +45,7 @@ final class ProcessesModel: ObservableObject {
     var telemetryStatus: String { telemetry.status }
     var telemetryConnected: Bool { telemetry.connected && telemetry.snapshot != nil }
     var aiAttributedCount: Int { entries.filter { $0.identity?.isAttributedToAI == true }.count }
+    var attentionCount: Int { entries.filter(\.needsAttention).count }
 
     // ---------------------------------------------------------------- 生命周期
 
@@ -66,6 +73,10 @@ final class ProcessesModel: ObservableObject {
     // ---------------------------------------------------------------- 采样
 
     func refresh() {
+        guard telemetryConnected else {
+            ModuleBadgeCenter.shared.report(.processes, nil)
+            return
+        }
         guard !sampling else { return }
         sampling = true
         let request = generation
@@ -124,14 +135,15 @@ final class ProcessesModel: ObservableObject {
     }
 
     private func reportBadge() {
-        ModuleBadgeCenter.shared.report(.processes, entries.count)
+        ModuleBadgeCenter.shared.report(.processes, attentionCount)
     }
 
     // ---------------------------------------------------------------- 过滤排序
 
     var visible: [MonitoredProcess] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        let filtered = query.isEmpty ? entries : entries.filter {
+        let scoped = scope == .all ? entries : entries.filter(\.needsAttention)
+        let filtered = query.isEmpty ? scoped : scoped.filter {
             $0.name.localizedCaseInsensitiveContains(query)
                 || $0.executablePath.localizedCaseInsensitiveContains(query)
                 || $0.ports.contains { String($0).contains(query) }
@@ -316,6 +328,7 @@ final class ProcessesModel: ObservableObject {
 struct LumenProcessesView: View {
     @ObservedObject private var localizationState = LumenLanguageState.shared
     @ObservedObject private var telemetry = ProcessTelemetryClient.shared
+    @ObservedObject private var extensions = SystemExtensionController.shared
     @StateObject private var model = ProcessesModel()
 
     private static let columns: [ColumnSpec] = [
@@ -337,17 +350,23 @@ struct LumenProcessesView: View {
             subtitle: subtitle,
             trailing: { headerActions },
             footer: { footer },
-            content: { table }
+            content: {
+                if model.telemetryConnected { table } else { unavailable }
+            }
         )
         .onAppear { model.start() }
         .onDisappear { model.stop() }
+        .onChange(of: model.telemetryConnected) { _, connected in
+            if connected { model.refresh() } else { ModuleBadgeCenter.shared.report(.processes, nil) }
+        }
         .moduleActivity(module: .processes,
                         onResume: { model.start() },
                         onSuspend: { model.stop() })
     }
 
     private var subtitle: String {
-        UnitFormat.joined([
+        guard model.telemetryConnected else { return L10n.text("需要审计扩展才能识别 AI 进程") }
+        return UnitFormat.joined([
             L10n.text(model.status),
             L10n.text(telemetry.status),
             L10n.format("已按%{0} · %{1}排序", arguments: [
@@ -367,9 +386,52 @@ struct LumenProcessesView: View {
             .disabled(model.busyClosing)
     }
 
+    @ViewBuilder
+    private var unavailable: some View {
+        if telemetry.connecting || telemetry.connected {
+            EmptyState(symbol: "hourglass", title: "正在连接审计扩展…", detail: telemetry.connected ? telemetry.status : nil)
+        } else {
+            VStack(spacing: Lumen.Metrics.s3) {
+                Image(systemName: "cpu")
+                    .font(.system(size: 26, weight: .light))
+                    .foregroundStyle(Lumen.Palette.textGhost)
+                Text(L10n.text("需要审计扩展"))
+                    .font(Lumen.Typo.heading())
+                    .foregroundStyle(Lumen.Palette.textMuted)
+                Text(L10n.text("这一页列出 AI 启动的进程和未正式签名的程序，以及它们的签名身份与派生链，这些信息都来自审计扩展。查看一般进程的处理器、内存和能耗，请用系统自带的活动监视器。"))
+                    .font(Lumen.Typo.caption())
+                    .foregroundStyle(Lumen.Palette.textFaint)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 380)
+                HStack(spacing: Lumen.Metrics.s2) {
+                    Button(L10n.text("安装 / 更新审计扩展")) { extensions.activateAudit() }
+                        .lumenButton(.primary, compact: true)
+                        .disabled(extensions.busy)
+                    Button(L10n.text("打开活动监视器")) { Self.openActivityMonitor() }
+                        .lumenButton(.secondary, compact: true)
+                }
+                .padding(.top, 2)
+                if extensions.status != "尚未查询系统扩展" {
+                    Text(L10n.text(extensions.status))
+                        .font(Lumen.Typo.caption())
+                        .foregroundStyle(Lumen.Palette.textFaint)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(Lumen.Metrics.s8)
+        }
+    }
+
+    private static func openActivityMonitor() {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.ActivityMonitor") else { return }
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+    }
+
     private var toolbar: some View {
         ModuleToolbar {
             SearchBox(placeholder: "进程 / 路径 / 端口", text: $model.search, width: 220)
+            SegmentedBar(options: ProcessesModel.Scope.allCases.map { ($0.title, $0) }, selection: $model.scope)
+                .help(L10n.text("「需关注」只列出 AI 进程树中的进程，以及未签名或 ad-hoc 签名的程序。"))
             SegmentedBar(
                 options: ProcessesModel.ProcessSort.allCases.map { ($0.title, $0) },
                 selection: Binding(
@@ -407,38 +469,42 @@ struct LumenProcessesView: View {
                         )
                     }
                     if model.visible.isEmpty {
-                        EmptyState(symbol: "cpu",
-                                   title: model.entries.isEmpty ? "正在读取进程…" : "没有匹配的进程",
-                                   detail: model.entries.isEmpty ? nil : "换个关键词，或清空搜索条件。")
-                            .frame(height: 220)
+                        Group {
+                            if model.entries.isEmpty {
+                                EmptyState(symbol: "cpu", title: "正在读取进程…")
+                            } else if model.scope == .attention {
+                                EmptyState(symbol: "checkmark.shield",
+                                           title: model.search.isEmpty ? "没有需关注的进程" : "没有匹配的进程",
+                                           detail: "「需关注」只列出 AI 进程树中的进程，以及未签名或 ad-hoc 签名的程序。",
+                                           action: (label: "显示全部进程", run: { model.scope = .all }))
+                            } else {
+                                EmptyState(symbol: "cpu", title: "没有匹配的进程", detail: "换个关键词，或清空搜索条件。")
+                            }
+                        }
+                        .frame(height: 220)
                     }
                 }
             }
             .scrollContentBackground(.hidden)
             .background(Lumen.Palette.canvas)
             if let selected = model.selected {
-                ProcessDetailPanel(process: selected, telemetryConnected: model.telemetryConnected)
+                ProcessDetailPanel(process: selected)
                     .padding(.horizontal, Lumen.Metrics.pageInset)
                     .padding(.vertical, Lumen.Metrics.s3)
-            } else if !model.telemetryConnected {
-                NoticeBar(level: .info,
-                          text: "安装并批准审计扩展后，这里会显示每个进程的签名 ID、Team ID、是否 ad-hoc 签名、父子派生链与 AI 归属；端口也改由扩展以系统权限读取，不再依赖 lsof。现在显示的是本地采样。")
-                    .padding(.horizontal, Lumen.Metrics.pageInset)
-                    .padding(.bottom, Lumen.Metrics.s3)
             }
         }
     }
 
     private var footer: some View {
         PageFooter(
-            leading: model.status,
-            tone: .active,
-            trailing: [
+            leading: model.telemetryConnected ? model.status : L10n.text("未连接审计扩展"),
+            tone: model.telemetryConnected ? .active : .caution,
+            trailing: model.telemetryConnected ? [
                 "\(model.entries.count) 个进程",
-                model.telemetryConnected ? L10n.format("AI 进程树 %{0} 个", arguments: [String(model.aiAttributedCount)]) : L10n.text("身份：本地采样"),
+                L10n.format("AI 进程树 %{0} 个", arguments: [String(model.aiAttributedCount)]),
                 "合计处理器 \(String(format: "%.1f", model.cpuTotal))%",
                 "合计内存 \(UnitFormat.bytes(model.memoryTotal))"
-            ]
+            ] : []
         )
     }
 }
@@ -450,7 +516,6 @@ struct LumenProcessesView: View {
 /// Identity and lineage from the extension; local sampling only knows PID, path and user.
 private struct ProcessDetailPanel: View {
     let process: MonitoredProcess
-    let telemetryConnected: Bool
 
     var body: some View {
         LumenPanel("进程身份", code: "IDENTITY") {
@@ -485,11 +550,19 @@ private struct ProcessDetailPanel: View {
                             .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
                     }
                 } else {
-                    Text(L10n.text(telemetryConnected ? "扩展尚未描述此进程（可能刚启动或已退出）。" : "未连接审计扩展：签名身份、派生链和 AI 归属不可用。"))
+                    Text(L10n.text("扩展尚未描述此进程（可能刚启动或已退出）。"))
                         .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
                 }
             }
         }
+    }
+}
+
+private extension MonitoredProcess {
+    /// AI process trees plus programs without a real signing identity; platform binaries never qualify.
+    var needsAttention: Bool {
+        guard let identity else { return false }
+        return identity.isAttributedToAI || (identity.platformBinary != true && (identity.isUnsigned || identity.isAdHoc))
     }
 }
 

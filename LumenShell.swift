@@ -36,7 +36,7 @@ enum ModuleCatalog {
     static func shortTitle(_ module: DashboardWindow.Module) -> String {
         switch module {
         case .cacheCleaner:       return "系统健康"
-        case .processes:          return "进程"
+        case .processes:          return "AI 进程"
         case .network:            return "网络活动"
         case .networkDiagnostics: return "网络诊断"
         case .files:              return "AI 活动"
@@ -105,7 +105,7 @@ enum ModuleCatalog {
     static func englishName(_ module: DashboardWindow.Module) -> String {
         switch module {
         case .cacheCleaner:       return "System Health"
-        case .processes:          return "Processes"
+        case .processes:          return "AI Processes"
         case .network:            return "Network Activity"
         case .networkDiagnostics: return "Net Diagnostics"
         case .files:              return "AI Activity"

@@ -202,7 +202,6 @@
 				"C6DDF1953BA0B0C056C7E51B",
 				"A3826044AB4287CE3CF9DADE",
 				"507ECA777695197E27454A9C",
-				"8823FA9EA2ABE1308CD5F2F9",
 				"DC57D81D2F96D2499C17ADDB",
 				"04D40A0CE3E4DA2B3C91D3A7",
 				"BECC53D767D299D977B9FD44",
@@ -233,10 +232,6 @@
 			"isa" = "PBXFileReference";
 			"lastKnownFileType" = "sourcecode.swift";
 			"sourceTree" = "<group>";
-		};
-		"12EFBC3B070A663EADE52F55" = {
-			"isa" = "PBXBuildFile";
-			"fileRef" = "8823FA9EA2ABE1308CD5F2F9";
 		};
 		"11D20C0071952B66935CCBF1" = {
 			"isa" = "PBXBuildFile";
@@ -719,7 +714,6 @@
 				"E37326ABB2C77A0614D1CC22",
 				"5A09CAAEDA4A150CB52C3093",
 				"C2AD78E8F51EE42A1AF03AED",
-				"12EFBC3B070A663EADE52F55",
 				"3C33067FF3D0CD5E61A31DBC",
 				"BFC02B074D3BC1F82971FC42",
 				"0ACBA71C4A0BB9A44C129123",
@@ -1008,12 +1002,6 @@
 		"E0E520877D100F9CEAD7517B" = {
 			"isa" = "PBXBuildFile";
 			"fileRef" = "3FF23AD4F0150B221CEE6FC4";
-		};
-		"8823FA9EA2ABE1308CD5F2F9" = {
-			"path" = "ProcessesModuleController.swift";
-			"isa" = "PBXFileReference";
-			"lastKnownFileType" = "sourcecode.swift";
-			"sourceTree" = "<group>";
 		};
 		"BFC02B074D3BC1F82971FC42" = {
 			"isa" = "PBXBuildFile";

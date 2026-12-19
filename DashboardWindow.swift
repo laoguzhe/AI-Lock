@@ -44,7 +44,7 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
     }
 
     enum Module: String {
-        var displayTitle: String { self == .logs ? "应用日志" : rawValue }
+        var displayTitle: String { self == .logs ? "应用日志" : self == .processes ? "AI 进程" : rawValue }
         case menuBarOrganizer = "菜单栏收纳", files = "AI 活动", processes = "进程管理", network = "网络活动", networkDiagnostics = "网络诊断", logs = "系统日志", clipboard = "剪贴板历史", settings = "监控预警", preferences = "设置", dockLock = "DockLock", search = "快速文件搜索", cacheCleaner = "系统健康检查", uninstaller = "应用卸载", launchItems = "启动项检查", launcher = "快捷操作", screenRecorder = "录屏工具", displayBrightness = "显示器控制"
     }
 
@@ -108,7 +108,7 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
         let window = suppliedWindow ?? NSWindow(contentRect: NSRect(origin: .zero, size: size),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
-        window.title = L10n.text(module == .logs ? L10n.text("AI Lock 应用日志") : (module?.rawValue ?? "AI Lock"))
+        window.title = L10n.text(module == .logs ? L10n.text("AI Lock 应用日志") : (module?.displayTitle ?? "AI Lock"))
         window.minSize = module.map { LumenWindowMetrics.minimumSize(for: $0) } ?? NSSize(width: 960, height: 620)
         window.backgroundColor = canvas
         window.appearance = Self.preferredAppearance
@@ -125,7 +125,6 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
         }
     }
 
-    private var processesModule: ProcessesModuleController?
     private var networkDiagnosticsModel: NetworkDiagnosticsModel?
     /// 网络诊断的控制台由 SwiftUI 持有模型，这里留存引用以便挂起窗口时取消任务。
     static func registerDiagnosticsModel(_ model: NetworkDiagnosticsModel) {
@@ -143,7 +142,6 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
 
     private func suspendPageSampling() {
         networkDiagnosticsModel?.cancel()
-        processesModule?.stop()
         fileSearch.cancel()
         // 页面窗口只是隐藏而非销毁，SwiftUI 的 onDisappear 不会触发，
         // 因此显式通知当前页面的模型停止后台采样。
@@ -165,7 +163,7 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
     @objc private func refreshLanguage() {
         guard let window else { return }
         NativeLocalization.refresh(window)
-        window.title = L10n.text(module == .logs ? "AI Lock 应用日志" : module?.rawValue ?? "AI Lock")
+        window.title = L10n.text(module == .logs ? "AI Lock 应用日志" : module?.displayTitle ?? "AI Lock")
         if module == .clipboard { clipboardModule?.refreshStatusText() }
     }
 
@@ -233,7 +231,7 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
         // Drop focus from the page being hidden so keystrokes don't land in an invisible view.
         window.makeFirstResponder(nil)
         module = next
-        window.title = L10n.text(next == .logs ? "AI Lock 应用日志" : next.rawValue)
+        window.title = L10n.text(next == .logs ? "AI Lock 应用日志" : next.displayTitle)
         window.backgroundColor = next == .networkDiagnostics ? DiagnosticConsole.backgroundColor : canvas
         installModuleContent(next, in: moduleRoot)
         if next == .clipboard { clipboardHistory.start() }
@@ -868,7 +866,7 @@ struct DashboardOverviewView: View {
         ("AI 活动", "sparkles.rectangle.stack", .files),
         ("应用卸载", "app.dashed", .uninstaller),
         ("启动项检查", "rectangle.stack.badge.play", .launchItems),
-        ("进程管理", "cpu", .processes),
+        ("AI 进程", "cpu", .processes),
         ("网络活动", "network", .network),
         ("网络诊断", "speedometer", .networkDiagnostics),
         ("显示器控制", "sun.max", .displayBrightness),
@@ -1326,7 +1324,7 @@ struct DashboardOverviewView: View {
         let descriptions: [DashboardWindow.Module: String] = [
             .dockLock: "配置 DockLock 目标屏幕、锁定边缘和自动拉回行为。",
             .files: "观察本机应用启动、网络连接和可用的文件审计事件。",
-            .processes: "查看进程资源占用并管理进程。",
+            .processes: "查看 AI 启动的进程和未正式签名的程序，以及它们的签名身份、派生链与端口。",
             .network: "查看当前网络连接和活动流量。",
             .networkDiagnostics: "测试网络速度、多节点、多线路、DNS、路由和本机网段配置。",
             .screenRecorder: "录制显示器画面和系统声音，并保存为 QuickTime 视频。",
@@ -2477,7 +2475,7 @@ private struct CommandPaletteCommand: Identifiable {
         .init(title: L10n.text("打开网络诊断"), keywords: "speed dns ping route 网络测速 诊断", module: .networkDiagnostics, action: nil),
         .init(title: L10n.text("打开录屏工具"), keywords: "screen record capture 录屏 屏幕录制", module: .screenRecorder, action: nil),
         .init(title: L10n.text("打开网络活动"), keywords: "network connection 网络 连接", module: .network, action: nil),
-        .init(title: L10n.text("打开进程管理"), keywords: "process cpu memory 进程", module: .processes, action: nil),
+        .init(title: L10n.text("打开 AI 进程"), keywords: "ai process cpu memory 进程 进程管理", module: .processes, action: nil),
         .init(title: L10n.text("打开 AI Lock 应用日志"), keywords: "log 日志", module: .logs, action: nil),
         .init(title: L10n.text("打开剪贴板历史"), keywords: "clipboard 剪贴板", module: .clipboard, action: nil),
         .init(title: L10n.text("查看文件访问审计"), keywords: "audit 文件 访问 审计", module: nil, action: .scanLargeFiles)
@@ -3983,7 +3981,7 @@ final class QuickActionWindowController: NSWindowController, NSTextFieldDelegate
     private let separator = NSBox()
     private let actions: [(String, String, DashboardWindow.Module)] = [
         ("搜索应用与文件", "search apps files", .search), ("剪贴板历史", "clipboard history", .clipboard),
-        ("AI 活动", "AI security files audit", .files), ("进程管理", "process", .processes),
+        ("AI 活动", "AI security files audit", .files), ("AI 进程", "AI process 进程管理", .processes),
         ("网络活动", "network", .network), ("网络诊断", "speed dns ping route 网络测速", .networkDiagnostics), ("录屏工具", "screen recording", .screenRecorder), ("应用日志", "logs", .logs),
         ("系统健康检查", "cache clean", .cacheCleaner), ("应用卸载", "uninstall", .uninstaller),
         ("启动项检查", "startup", .launchItems), ("设置", "settings preferences", .preferences)

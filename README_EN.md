@@ -28,16 +28,16 @@ The overview brings CPU, memory, disk, and network status together with the modu
 ### System monitoring and maintenance
 
 - **Resource overview and alerts:** Samples CPU, memory, disk, network, swap, battery, and thermal status. Configure thresholds and notifications. Alerts can continue in the background while the overview window is closed, with a cooldown for repeated alerts of the same type.
-- **Process manager:** Inspect resource use, listening ports, and network rates; search, filter, or quit and force-quit processes. AI Lock rechecks process identity before acting. Batch quit applies only to ordinary apps belonging to the current user. With the audit extension installed and approved, each process also shows its signing ID, Team ID, ad-hoc or unsigned status, parent chain, working directory and AI process-tree attribution, and listening ports are read by the extension with system privileges; without the extension the page keeps local sampling.
+- **AI processes:** By default lists only processes in AI process trees and programs that are unsigned or ad-hoc signed, with a switch to show every process. Each process shows its signing ID, Team ID, parent chain, command line, working directory and AI attribution, plus processor, memory, network rate and listening ports; search, sort, quit or force-quit. AI Lock rechecks process identity before acting. "Close non-system processes" lists its targets for confirmation first and only closes the current user's apps, background processes and command-line tasks. Identity comes from the audit extension; until the extension is installed and approved the page only shows setup guidance. For resource use of ordinary processes, use the built-in Activity Monitor.
 - **System health checks:** Run disk and memory performance checks and view device and OS information, fan speeds, and names and usage for internal and external disks. Results depend on the current device load, storage, and network conditions.
 - **Cache cleanup:** Review user caches managed by the app and confirm before cleanup. Quit the related app first when possible.
 - **App uninstaller:** Review third-party apps installed for the user or on the Mac and their identifiable related items. Select items individually to move them to Trash. System apps are excluded.
 - **Startup item inspection:** Review LaunchAgents, LaunchDaemons, and other startup configuration for issues such as a missing Label or a missing or non-executable program. A current-user LaunchAgent that cannot be parsed or is otherwise invalid can be backed up before removal. System-level items must be handled through the owning app or an administrator. Removing a configuration does not necessarily stop a service that is already running. While the audit extension runs, registrations and removals of LaunchAgents, LaunchDaemons and login items (including SMAppService items without a plist) appear live under "Recent Startup Item Changes", naming the program that registered them and any AI attribution.
 - **App logs:** View AI Lock's own macOS Unified Logging records. This is not a system-wide log viewer.
 
-| Process manager | App uninstaller |
+| AI processes | App uninstaller |
 | --- | --- |
-| ![Process manager module](screenshots/processes.png) | ![App uninstaller module](screenshots/uninstaller.png) |
+| ![AI processes module](screenshots/processes.png) | ![App uninstaller module](screenshots/uninstaller.png) |
 | Startup items |  |
 | ![Startup item inspection module](screenshots/startup-items.png) |  |
 | App logs |  |
