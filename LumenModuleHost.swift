@@ -80,16 +80,10 @@ struct LumenModuleContent: View {
             LumenFileActivityView()
         case .clipboard:
             LumenClipboardView(history: clipboardHistory)
-        case .cacheCleaner:
-            LegacyMacHealthPage()
         case .uninstaller:
             LumenUninstallerView()
-        case .logs:
-            LumenLogsView()
         case .screenRecorder:
             LumenScreenRecorderView()
-        case .displayBrightness:
-            LumenDisplayBrightnessView()
         case .dockLock:
             LumenDockLockView()
         case .menuBarOrganizer:

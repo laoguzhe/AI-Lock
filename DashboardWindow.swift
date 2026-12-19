@@ -44,8 +44,8 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
     }
 
     enum Module: String {
-        var displayTitle: String { self == .logs ? "应用日志" : self == .processes ? "AI 进程" : rawValue }
-        case menuBarOrganizer = "菜单栏收纳", files = "AI 活动", processes = "进程管理", network = "网络活动", networkDiagnostics = "网络诊断", logs = "系统日志", clipboard = "剪贴板历史", settings = "监控预警", preferences = "设置", dockLock = "DockLock", search = "快速文件搜索", cacheCleaner = "系统健康检查", uninstaller = "应用卸载", launcher = "快捷操作", screenRecorder = "录屏工具", displayBrightness = "显示器控制"
+        var displayTitle: String { self == .processes ? "AI 进程" : rawValue }
+        case menuBarOrganizer = "菜单栏收纳", files = "AI 活动", processes = "进程管理", network = "网络活动", networkDiagnostics = "网络诊断", clipboard = "剪贴板历史", settings = "监控预警", preferences = "设置", dockLock = "DockLock", search = "快速文件搜索", uninstaller = "应用卸载", launcher = "快捷操作", screenRecorder = "录屏工具"
     }
 
     static var dockLockEnabled: Bool { lockController?.enabled ?? (UserDefaults.standard.object(forKey: "dockLock.enabled") as? Bool ?? true) }
@@ -108,7 +108,7 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
         let window = suppliedWindow ?? NSWindow(contentRect: NSRect(origin: .zero, size: size),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
-        window.title = L10n.text(module == .logs ? L10n.text("AI Lock 应用日志") : (module?.displayTitle ?? "AI Lock"))
+        window.title = L10n.text(module?.displayTitle ?? "AI Lock")
         window.minSize = module.map { LumenWindowMetrics.minimumSize(for: $0) } ?? NSSize(width: 960, height: 620)
         window.backgroundColor = canvas
         window.appearance = Self.preferredAppearance
@@ -163,7 +163,7 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
     @objc private func refreshLanguage() {
         guard let window else { return }
         NativeLocalization.refresh(window)
-        window.title = L10n.text(module == .logs ? "AI Lock 应用日志" : module?.displayTitle ?? "AI Lock")
+        window.title = L10n.text(module?.displayTitle ?? "AI Lock")
         if module == .clipboard { clipboardModule?.refreshStatusText() }
     }
 
@@ -231,7 +231,7 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
         // Drop focus from the page being hidden so keystrokes don't land in an invisible view.
         window.makeFirstResponder(nil)
         module = next
-        window.title = L10n.text(next == .logs ? "AI Lock 应用日志" : next.displayTitle)
+        window.title = L10n.text(next.displayTitle)
         window.backgroundColor = next == .networkDiagnostics ? DiagnosticConsole.backgroundColor : canvas
         installModuleContent(next, in: moduleRoot)
         if next == .clipboard { clipboardHistory.start() }
@@ -712,15 +712,14 @@ struct DashboardOverviewView: View {
     private func industrialTint(_ module: String) -> Color {
         switch module {
         case "network", "files": return Color(red: 0.19, green: 0.47, blue: 0.64)
-        case "clipboard", "dockLock", "systemHealth": return Color(red: 0.20, green: 0.53, blue: 0.49)
-        case "processes", "logs", "uninstaller": return Color(red: 0.65, green: 0.43, blue: 0.25)
+        case "clipboard", "dockLock": return Color(red: 0.20, green: 0.53, blue: 0.49)
+        case "processes", "uninstaller": return Color(red: 0.65, green: 0.43, blue: 0.25)
         default: return Color(red: 0.42, green: 0.48, blue: 0.56)
         }
     }
 
 
     private let modules: [(String, String, DashboardWindow.Module)] = [
-        ("系统健康检查", "stethoscope", .cacheCleaner),
         ("DockLock", "dock.rectangle", .dockLock),
         ("菜单栏收纳", "menubar.rectangle", .menuBarOrganizer),
         ("AI 活动", "sparkles.rectangle.stack", .files),
@@ -728,9 +727,7 @@ struct DashboardOverviewView: View {
         ("AI 进程", "cpu", .processes),
         ("网络活动", "network", .network),
         ("网络诊断", "speedometer", .networkDiagnostics),
-        ("显示器控制", "sun.max", .displayBrightness),
         ("录屏工具", "record.circle", .screenRecorder),
-        ("应用日志", "list.bullet.rectangle", .logs),
         ("剪贴板历史", "clipboard", .clipboard),
     ]
 
@@ -1187,12 +1184,10 @@ struct DashboardOverviewView: View {
             .network: "查看当前网络连接和活动流量。",
             .networkDiagnostics: "测试网络速度、多节点、多线路、DNS、路由和本机网段配置。",
             .screenRecorder: "录制显示器画面和系统声音，并保存为 QuickTime 视频。",
-            .logs: "仅查看 AI Lock 当前进程最近的应用日志。",
             .clipboard: "查看本机剪贴板历史记录。",
             .settings: "设置 CPU、磁盘和网络监控预警。",
             .preferences: "设置语言、字体大小和状态栏指标。",
             .search: "搜索并打开本机应用或文件。",
-            .cacheCleaner: "扫描用户缓存，分类展示并在确认后清理。",
             .uninstaller: "卸载应用并预览可识别的用户级残留。"
         ]
         return descriptions[module] ?? title
@@ -1648,8 +1643,8 @@ private struct PreferencesWindowView: View {
                 Text(L10n.text(english ? "AI Lock · Your Mac, at a glance" : L10n.text("AI Lock · 看见 Mac 的运行状态")))
                     .font(.title3.weight(.semibold))
                 Text(english
-                     ? "AI Lock is a native macOS utility for understanding system activity and keeping everyday tools close at hand. It brings resource monitoring, process and network views, app logs, quick search, clipboard history, hardware details, and multi-display Dock control into one place."
-                     : "AI Lock 是一款原生 macOS 系统工具，帮助你了解电脑运行状况，并把常用维护能力集中在一处。你可以查看 CPU、内存、磁盘与网络状态，浏览进程、网络连接和应用日志，使用快速搜索与剪贴板历史，查看硬件信息，也可以将 Dock 固定在指定显示器。")
+                     ? "AI Lock is a native macOS utility for understanding system activity and keeping everyday tools close at hand. It brings resource monitoring, process and network views, quick search, clipboard history, hardware details, and multi-display Dock control into one place."
+                     : "AI Lock 是一款原生 macOS 系统工具，帮助你了解电脑运行状况，并把常用维护能力集中在一处。你可以查看 CPU、内存、磁盘与网络状态，浏览进程与网络连接，使用快速搜索与剪贴板历史，查看硬件信息，也可以将 Dock 固定在指定显示器。")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Text(english
@@ -1701,7 +1696,7 @@ private struct PreferencesWindowView: View {
     }
 
     private func moduleSymbol(_ module: DashboardWindow.Module) -> String {
-        ["DockLock 设置": "dock.rectangle", "快捷操作": "command", "菜单栏收纳": "menubar.rectangle", "AI 活动": "sparkles.rectangle.stack", "应用卸载": "app.dashed", "进程管理": "cpu", "网络活动": "network", "网络诊断": "speedometer", "录屏工具": "record.circle", "显示器控制": "sun.max", "系统日志": "list.bullet.rectangle", "剪贴板历史": "clipboard", "系统健康检查": "stethoscope", "设置": "gearshape"][module.rawValue] ?? "square"
+        ["DockLock 设置": "dock.rectangle", "快捷操作": "command", "菜单栏收纳": "menubar.rectangle", "AI 活动": "sparkles.rectangle.stack", "应用卸载": "app.dashed", "进程管理": "cpu", "网络活动": "network", "网络诊断": "speedometer", "录屏工具": "record.circle", "剪贴板历史": "clipboard", "设置": "gearshape"][module.rawValue] ?? "square"
     }
 
 
@@ -1743,7 +1738,7 @@ extension Notification.Name {
 }
 
 private extension DashboardWindow.Module {
-    static var allCasesForPreferences: [DashboardWindow.Module] { [.menuBarOrganizer, .files, .uninstaller, .processes, .network, .networkDiagnostics, .displayBrightness, .screenRecorder, .logs, .clipboard, .cacheCleaner] }
+    static var allCasesForPreferences: [DashboardWindow.Module] { [.menuBarOrganizer, .files, .uninstaller, .processes, .network, .networkDiagnostics, .screenRecorder, .clipboard] }
 }
 
 struct ScreenTopologyView: View {
@@ -1993,86 +1988,6 @@ private final class DisplayPrivacyManager {
     }
 }
 
-private final class LogTableDataSource: NSObject, NSTableViewDataSource, NSTableViewDelegate {
-    var entries: [SystemLogGroup]
-
-    init(entries: [SystemLogGroup]) { self.entries = entries }
-
-    func numberOfRows(in tableView: NSTableView) -> Int { entries.count }
-
-    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        guard entries.indices.contains(row), let column = tableView.tableColumns.first(where: { $0.identifier.rawValue == "message" }) else { return 34 }
-        let message = entries[row].title as NSString
-        let width = max(column.width - 16, 40)
-        let bounds = message.boundingRect(with: NSSize(width: width, height: .greatestFiniteMagnitude),
-                                          options: [.usesLineFragmentOrigin, .usesFontLeading],
-                                          attributes: [.font: NSFont.systemFont(ofSize: 12)])
-        return max(34, ceil(bounds.height) + 12)
-    }
-
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard entries.indices.contains(row), let identifier = tableColumn?.identifier.rawValue else { return nil }
-        let group = entries[row]
-        let entry = group.latest
-        if identifier == "level" {
-            let cell = NSTableCellView()
-            let image = NSImageView()
-            image.translatesAutoresizingMaskIntoConstraints = false
-            image.image = NSImage(systemSymbolName: symbol(for: entry.level), accessibilityDescription: L10n.text(entry.level.rawValue))
-            image.contentTintColor = entry.needsAttention ? .systemOrange : .secondaryLabelColor
-            cell.addSubview(image)
-            cell.imageView = image
-            NSLayoutConstraint.activate([
-                image.centerXAnchor.constraint(equalTo: cell.centerXAnchor),
-                image.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-                image.widthAnchor.constraint(equalToConstant: 14),
-                image.heightAnchor.constraint(equalToConstant: 14)
-            ])
-            return cell
-        }
-        let cell = NSTableCellView()
-        let text = NSTextField(wrappingLabelWithString: L10n.text(""))
-        text.translatesAutoresizingMaskIntoConstraints = false
-        text.font = .systemFont(ofSize: 12)
-        text.textColor = ink
-        if identifier == "message" {
-            text.lineBreakMode = .byWordWrapping
-            text.usesSingleLineMode = false
-            text.maximumNumberOfLines = 0
-        } else {
-            text.lineBreakMode = .byTruncatingTail
-            text.usesSingleLineMode = true
-        }
-        switch identifier {
-        case "time": text.stringValue = entry.formattedTime
-        case "process": text.stringValue = entry.process
-        case "message": text.stringValue = group.title
-        default: return nil
-        }
-        cell.addSubview(text)
-        cell.textField = text
-        NSLayoutConstraint.activate([
-            text.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 6),
-            text.trailingAnchor.constraint(lessThanOrEqualTo: cell.trailingAnchor, constant: -6),
-            text.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
-        ])
-        return cell
-    }
-
-    private func symbol(for level: SystemLogLevel) -> String {
-        switch level {
-        case .all: return "line.3.horizontal.decrease.circle"
-        case .debug: return "ladybug"
-        case .info: return "info.circle"
-        case .notice: return "bell"
-        case .error: return "exclamationmark.circle"
-        case .fault: return "xmark.octagon"
-        }
-    }
-}
-
-
-
 private final class SearchTableDataSource: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     var results: [SearchResult]
     init(results: [SearchResult]) { self.results = results }
@@ -2122,59 +2037,6 @@ private struct ShortcutReorderDelegate: DropDelegate {
     }
 }
 
-private final class CacheTableDataSource: NSObject, NSTableViewDataSource, NSTableViewDelegate {
-    var entries: [CacheEntry]
-    private var applicationCache: [String: (String, NSImage?)] = [:]
-
-    init(entries: [CacheEntry]) { self.entries = entries }
-    func numberOfRows(in tableView: NSTableView) -> Int { entries.count }
-
-    private func application(for entry: CacheEntry) -> (String, NSImage?) {
-        if let cached = applicationCache[entry.name] { return cached }
-        let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: entry.name)
-        let appName = appURL.flatMap { Bundle(url: $0)?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String }
-            ?? appURL.flatMap { Bundle(url: $0)?.object(forInfoDictionaryKey: "CFBundleName") as? String }
-            ?? entry.name
-        let icon = appURL.map { NSWorkspace.shared.icon(forFile: $0.path) }
-        let resolved = (appName, icon)
-        applicationCache[entry.name] = resolved
-        return resolved
-    }
-
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard entries.indices.contains(row), let column = tableColumn?.identifier.rawValue else { return nil }
-        let entry = entries[row]
-        if column == "name" {
-            let cell = NSTableCellView()
-            let imageView = NSImageView()
-            imageView.translatesAutoresizingMaskIntoConstraints = false
-            imageView.imageScaling = .scaleProportionallyDown
-            let app = application(for: entry)
-            imageView.image = app.1 ?? NSImage(named: NSImage.applicationIconName)
-            let text = NSTextField(labelWithString: app.0)
-            text.translatesAutoresizingMaskIntoConstraints = false
-            text.font = .systemFont(ofSize: 12); text.textColor = ink
-            text.usesSingleLineMode = true; text.lineBreakMode = .byTruncatingTail
-            text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            cell.addSubview(imageView); cell.addSubview(text)
-            cell.imageView = imageView; cell.textField = text
-            NSLayoutConstraint.activate([
-                imageView.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 6),
-                imageView.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-                imageView.widthAnchor.constraint(equalToConstant: 20), imageView.heightAnchor.constraint(equalToConstant: 20),
-                text.leadingAnchor.constraint(equalTo: imageView.trailingAnchor, constant: 6),
-                text.trailingAnchor.constraint(lessThanOrEqualTo: cell.trailingAnchor, constant: -6),
-                text.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
-            ])
-            return cell
-        }
-        guard column == "size" else { return nil }
-        let cell = NSTextField(labelWithString: L10n.text(CacheCleaner.formattedSize(entry.size)))
-        cell.font = .systemFont(ofSize: 12); cell.textColor = ink
-        return cell
-    }
-}
-
 private final class InstalledAppDataSource: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     var entries: [InstalledApplication]
     init(entries: [InstalledApplication]) { self.entries = entries }
@@ -2185,7 +2047,7 @@ private final class InstalledAppDataSource: NSObject, NSTableViewDataSource, NST
         let text: String
         switch column {
         case "name": text = app.name
-        case "size": text = CacheCleaner.formattedSize(app.size)
+        case "size": text = ApplicationUninstaller.formattedSize(app.size)
         case "path": text = app.url.path
         default: return nil
         }
@@ -2228,13 +2090,11 @@ private struct CommandPaletteCommand: Identifiable {
 
     static let all: [CommandPaletteCommand] = [
         .init(title: L10n.text("打开 AI 活动"), keywords: "AI security file activity 文件", module: .files, action: nil),
-        .init(title: L10n.text("打开系统健康检查"), keywords: "health cache 清理 缓存", module: .cacheCleaner, action: nil),
         .init(title: L10n.text("打开应用卸载"), keywords: "uninstall app 卸载 应用", module: .uninstaller, action: nil),
         .init(title: L10n.text("打开网络诊断"), keywords: "speed dns ping route 网络测速 诊断", module: .networkDiagnostics, action: nil),
         .init(title: L10n.text("打开录屏工具"), keywords: "screen record capture 录屏 屏幕录制", module: .screenRecorder, action: nil),
         .init(title: L10n.text("打开网络活动"), keywords: "network connection 网络 连接", module: .network, action: nil),
         .init(title: L10n.text("打开 AI 进程"), keywords: "ai process cpu memory 进程 进程管理", module: .processes, action: nil),
-        .init(title: L10n.text("打开 AI Lock 应用日志"), keywords: "log 日志", module: .logs, action: nil),
         .init(title: L10n.text("打开剪贴板历史"), keywords: "clipboard 剪贴板", module: .clipboard, action: nil),
         .init(title: L10n.text("查看文件访问审计"), keywords: "audit 文件 访问 审计", module: nil, action: .scanLargeFiles)
     ]
@@ -2326,7 +2186,7 @@ private struct ApplicationUninstallerView: View {
                                             Text(categorySummary(category)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                         }
                                         Spacer(minLength: 2)
-                                        Text(categoryItems(for: category).isEmpty ? "–" : CacheCleaner.formattedSize(categorySize(for: category)))
+                                        Text(categoryItems(for: category).isEmpty ? "–" : ApplicationUninstaller.formattedSize(categorySize(for: category)))
                                             .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                     }
                                     .padding(.horizontal, 10)
@@ -2356,7 +2216,7 @@ private struct ApplicationUninstallerView: View {
                                             Text(item.url.path).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                                         }
                                         Spacer(minLength: 4)
-                                        Text(CacheCleaner.formattedSize(item.size)).font(.caption).foregroundStyle(.secondary)
+                                        Text(ApplicationUninstaller.formattedSize(item.size)).font(.caption).foregroundStyle(.secondary)
                                     }
                                     .padding(9)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -2389,7 +2249,7 @@ private struct ApplicationUninstallerView: View {
                                             .resizable().scaledToFit().frame(width: 76, height: 76)
                                         Text(app.name).font(.system(size: 13, weight: .medium))
                                             .lineLimit(2).multilineTextAlignment(.center).frame(height: 36)
-                                        Text(L10n.text(app.sizeIsCalculated ? CacheCleaner.formattedSize(app.size) : L10n.text("正在计算大小…"))).font(.caption).foregroundStyle(.secondary)
+                                        Text(L10n.text(app.sizeIsCalculated ? ApplicationUninstaller.formattedSize(app.size) : L10n.text("正在计算大小…"))).font(.caption).foregroundStyle(.secondary)
                                     }.frame(maxWidth: .infinity)
                                 }.buttonStyle(.plain).accessibilityLabel(L10n.format("查看 %{0} 详情", arguments: [String(describing: app.name)]))
                             }
@@ -2416,7 +2276,7 @@ private struct ApplicationUninstallerView: View {
                     Image(nsImage: NSWorkspace.shared.icon(forFile: app.url.path)).resizable().scaledToFit().frame(width: 80, height: 80)
                     VStack(alignment: .leading, spacing: 6) {
                         Text(app.name).font(.title2)
-                        Text(L10n.text(currentApp.sizeIsCalculated ? CacheCleaner.formattedSize(currentApp.size) : L10n.text("正在计算大小…"))).foregroundStyle(.secondary)
+                        Text(L10n.text(currentApp.sizeIsCalculated ? ApplicationUninstaller.formattedSize(currentApp.size) : L10n.text("正在计算大小…"))).foregroundStyle(.secondary)
                     }
                 }
                 Divider()
@@ -2447,1238 +2307,6 @@ private struct ApplicationUninstallerView: View {
     private func categorySummary(_ category: ExtensionUninstallCategory) -> String {
         let count = categoryItems(for: category).count
         return count == 0 ? L10n.text("无项目") : L10n.format("%{0} 个项目", arguments: [String(count)])
-    }
-}
-
-// Health checks are read-only; cache actions use the existing verified trash plan.
-private final class MacHealthModel: ObservableObject {
-    @Published var externalDisks: [MountedDiskUsage] = []
-    @Published var hardware: HardwareSnapshot?
-    @Published var inspection: [MachineInspectionItem] = []
-    @Published var snapshot: SystemSnapshot?
-    @Published var userFolders: [FolderUsage] = []
-    @Published var applications: [InstalledApplication] = []
-    @Published var startup: [StartupItem] = []
-    @Published var caches: [CacheEntry] = []
-    @Published var systemCacheEntries: [CacheEntry] = []
-    @Published var systemCaches: (bytes: Int64, incomplete: Bool)?
-    @Published var systemLibraryCaches: (bytes: Int64, incomplete: Bool)?
-    @Published var systemStorage: (bytes: Int64, incomplete: Bool)?
-    @Published var userLibraryStorage: (bytes: Int64, incomplete: Bool)?
-    @Published var scanning = false
-    @Published var phase = "准备检查"
-    @Published var checkedAt: Date?
-    var problems: [StartupItem] {
-        startup.filter { item in
-            ["无法解析", "不存在", "缺少", "未确认", "未读取"].contains { item.startupStatus.contains($0) }
-        }
-    }
-    static func measure(_ root: URL, excludingPaths: Set<String> = []) -> (bytes: Int64, incomplete: Bool) {
-        var incomplete = false
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileAllocatedSizeKey]
-        guard let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys), errorHandler: { _, _ in incomplete = true; return true }) else { return (0, true) }
-        var bytes: Int64 = 0
-        for case let url as URL in walker {
-            if excludingPaths.contains(url.standardizedFileURL.path) { walker.skipDescendants(); continue }
-            guard let values = try? url.resourceValues(forKeys: keys) else { incomplete = true; continue }
-            if values.isSymbolicLink == true { walker.skipDescendants(); continue }
-            if values.isRegularFile == true { bytes += Int64(values.totalFileAllocatedSize ?? values.fileAllocatedSize ?? 0) }
-        }
-        return (bytes, incomplete)
-    }
-
-    private static let userFolderDirectories: [(String, FileManager.SearchPathDirectory)] = [
-        ("桌面", .desktopDirectory), ("文稿", .documentDirectory), ("下载", .downloadsDirectory),
-        ("影片", .moviesDirectory), ("音乐", .musicDirectory), ("图片", .picturesDirectory)
-    ]
-
-    private static func userFolders() -> [(name: String, url: URL)] {
-        let home = URL(fileURLWithPath: NSHomeDirectory()).standardizedFileURL
-        return userFolderDirectories.compactMap { definition in
-            let (name, directory) = definition
-            guard let url = FileManager.default.urls(for: directory, in: .userDomainMask).first else { return nil }
-            let standardized = url.standardizedFileURL
-            let values = try? standardized.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            guard standardized.path.hasPrefix(home.path + "/"),
-                  values?.isDirectory == true,
-                  values?.isSymbolicLink != true else { return nil }
-            return (name, standardized)
-        }
-    }
-
-    static func scanUserFolders() -> [FolderUsage] {
-        userFolders().map { folder in
-            let result = measure(folder.url)
-            return FolderUsage(name: folder.name, url: folder.url, bytes: result.bytes, incomplete: result.incomplete)
-        }.sorted { $0.bytes > $1.bytes }
-    }
-
-    static func findLargeFiles(minimumSize: Int64 = 100 * 1024 * 1024) -> [LargeFileEntry] {
-        let keys: Set<URLResourceKey> = [
-            .isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .isPackageKey,
-            .fileSizeKey, .fileAllocatedSizeKey, .totalFileAllocatedSizeKey, .contentModificationDateKey
-        ]
-        var matches: [LargeFileEntry] = []
-        for folder in userFolders() {
-            guard let walker = FileManager.default.enumerator(
-                at: folder.url,
-                includingPropertiesForKeys: Array(keys),
-                options: [.skipsHiddenFiles],
-                errorHandler: { _, _ in true }
-            ) else { continue }
-            for case let fileURL as URL in walker {
-                guard let values = try? fileURL.resourceValues(forKeys: keys) else { continue }
-                if values.isSymbolicLink == true || (values.isDirectory == true && values.isPackage == true) {
-                    walker.skipDescendants()
-                    continue
-                }
-                guard values.isRegularFile == true else { continue }
-                let fileSizeValue = values.fileSize ?? 0
-                let fileSize = Int64(fileSizeValue)
-                let allocatedSize = Int64(values.totalFileAllocatedSize ?? values.fileAllocatedSize ?? fileSizeValue)
-                guard allocatedSize >= minimumSize else { continue }
-                matches.append(LargeFileEntry(
-                    url: fileURL.standardizedFileURL,
-                    folderName: folder.name,
-                    allocatedSize: allocatedSize,
-                    fileSize: fileSize,
-                    modifiedAt: values.contentModificationDate
-                ))
-            }
-        }
-        return matches.sorted { $0.allocatedSize > $1.allocatedSize }
-    }
-}
-
-private struct MountedDiskUsage: Identifiable {
-    let url: URL
-    let name: String
-    let total: Int64
-    let available: Int64
-    var id: String { url.path }
-    var used: Int64 { max(0, total - available) }
-    static func externalDisks() -> [Self] {
-        let keys: Set<URLResourceKey> = [.volumeNameKey, .volumeTotalCapacityKey, .volumeAvailableCapacityKey, .volumeIsInternalKey, .volumeIsLocalKey]
-        return (FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: Array(keys), options: [.skipHiddenVolumes]) ?? []).compactMap { url in
-            guard let values = try? url.resourceValues(forKeys: keys), values.volumeIsInternal == false,
-                  values.volumeIsLocal == true, let total = values.volumeTotalCapacity,
-                  let available = values.volumeAvailableCapacity else { return nil }
-            return Self(url: url, name: values.volumeName ?? url.lastPathComponent, total: Int64(total), available: Int64(available))
-        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-    }
-}
-
-private struct FolderUsage: Identifiable {
-    let name: String
-    let url: URL
-    let bytes: Int64
-    let incomplete: Bool
-    var id: String { url.path }
-}
-
-private struct DiskUsageSegment: Identifiable {
-    let id: String
-    let title: String
-    let bytes: Int64
-    let color: Color
-    let start: Double
-    let end: Double
-}
-
-private struct LargeFileEntry: Identifiable {
-    let url: URL
-    let folderName: String
-    let allocatedSize: Int64
-    let fileSize: Int64
-    let modifiedAt: Date?
-    var id: String { url.path }
-}
-
-@MainActor
-private final class HardwareBenchmarkModel: ObservableObject {
-    @Published var running = false
-    @Published var results: [HardwareBenchmark: [(String, String)]] = [:]
-    @Published var messages: [HardwareBenchmark: String] = [:]
-    private var task: Task<Void, Never>?
-    private var hasStarted = false
-
-    func startAllIfNeeded() {
-        guard !hasStarted else { return }
-        hasStarted = true
-        running = true
-        for kind in HardwareBenchmark.allCases {
-            messages[kind] = "测试中…"
-            results[kind] = nil
-        }
-        task = Task.detached(priority: .utility) { [weak self] in
-            for kind in HardwareBenchmark.allCases {
-                do {
-                    let result = try kind.run()
-                    await self?.finish(kind, result: result, message: "测试完成")
-                } catch is CancellationError {
-                    await self?.finish(kind, result: [], message: "测试已取消")
-                    break
-                } catch {
-                    await self?.finish(kind, result: [], message: error.localizedDescription)
-                }
-            }
-            await self?.finishAll()
-        }
-    }
-
-    private func finish(_ kind: HardwareBenchmark, result: [(String, String)], message: String) {
-        results[kind] = result
-        messages[kind] = message
-    }
-
-    private func finishAll() {
-        running = false
-        task = nil
-    }
-
-    deinit { task?.cancel() }
-}
-
-private struct MacHealthView: View {
-    @AppStorage("overview.language") private var localizationEnglish = false
-    @AppStorage("overview.followSystemLanguage") private var localizationFollowsSystem = true
-    @StateObject private var benchmarks = HardwareBenchmarkModel()
-    @ObservedObject var model: MacHealthModel
-    let scan: () -> Void
-    let clean: ([CacheEntry]) -> Void
-    @State private var selected = Set<URL>()
-    @State private var showingCacheAnalysis = false
-    @State private var largeFiles: [LargeFileEntry] = []
-    @State private var selectedLargeFileIDs = Set<String>()
-    @State private var searchingLargeFiles = false
-    @State private var searchedLargeFiles = false
-    @State private var largeFileOperationMessage: String?
-    @State private var largeFilesWindowController: NSWindowController?
-    private let folderColors: [Color] = [.blue, .orange, .green, .pink, .cyan, .indigo]
-    private let columns = [GridItem(.adaptive(minimum: 360), spacing: 18, alignment: .top)]
-    private func size(_ value: Int64) -> String { CacheCleaner.formattedSize(value) }
-    private func folderName(_ name: String) -> String {
-        guard L10n.isEnglish else { return name }
-        switch name {
-        case "桌面": return "Desktop"
-        case "文稿": return "Documents"
-        case "下载": return "Downloads"
-        case "影片": return "Movies"
-        case "音乐": return "Music"
-        case "图片": return "Pictures"
-        default: return name
-        }
-    }
-    private var installedApplications: [InstalledApplication] {
-        model.applications.filter { FileManager.default.fileExists(atPath: $0.url.path) }
-    }
-    private var automaticInspection: [MachineInspectionItem] { model.inspection.filter { $0.id == "battery" } }
-    private var selectedLargeFiles: [LargeFileEntry] { largeFiles.filter { selectedLargeFileIDs.contains($0.id) } }
-    private var userCacheBytes: Int64 { model.caches.reduce(0) { $0 + max(0, $1.size) } }
-    private var systemCacheBytes: Int64 { (model.systemCaches?.bytes ?? 0) + (model.systemLibraryCaches?.bytes ?? 0) }
-    private var thermalReadings: [String] {
-        (model.hardware?.temperature ?? "读取中…").components(separatedBy: " · ")
-            .filter { $0.split(separator: " ").first.map(String.init) != L10n.text("电池") }
-    }
-    private var batteryTemperature: String? {
-        model.hardware?.temperature.components(separatedBy: " · ").first {
-            $0.split(separator: " ").first.map(String.init) == L10n.text("电池")
-        }
-    }
-    private var fanRPMReadings: [String] {
-        guard let fanSpeed = model.hardware?.fanSpeed else { return [L10n.text("读取中…")] }
-        let expression = try? NSRegularExpression(pattern: "[0-9,]+\\s*RPM", options: [.caseInsensitive])
-        let range = NSRange(fanSpeed.startIndex..., in: fanSpeed)
-        let readings = expression?.matches(in: fanSpeed, range: range).compactMap {
-            Range($0.range, in: fanSpeed).map { String(fanSpeed[$0]).replacingOccurrences(of: " ", with: "") }
-        } ?? []
-        return readings.isEmpty ? [L10n.text("转速不可用")] : readings
-    }
-
-    var body: some View {
-        let _ = localizationEnglish
-        let _ = localizationFollowsSystem
-        ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 7) {
-                        Text("MAC HEALTH").font(.caption.weight(.semibold)).tracking(2).foregroundStyle(.secondary)
-                        Text(L10n.text("让 Mac 保持好状态")).font(.system(size: 28, weight: .bold))
-                    }
-                    Spacer()
-                    Button(action: scan) { Label(L10n.text(model.scanning ? L10n.text("检查中…") : L10n.text("重新检查")), systemImage: "arrow.clockwise") }
-                        .buttonStyle(.borderedProminent).controlSize(.large).disabled(model.scanning)
-                }
-                if model.scanning {
-                    VStack(alignment: .leading, spacing: 7) {
-                        ProgressView().progressViewStyle(.linear)
-                        Text(L10n.text(model.phase))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .accessibilityLabel(L10n.text(model.phase))
-                    }
-                }
-                HStack(alignment: .top, spacing: 14) {
-                    summaryCard(model.hardware?.modelName ?? L10n.text("读取中…"), symbol: "laptopcomputer", color: .blue) {
-                        Text(L10n.format("%{0} · %{1} 核 · %{2} 内存", arguments: [
-                            String(describing: model.hardware?.chip ?? "—"),
-                            String(describing: model.hardware?.coreCount ?? String(ProcessInfo.processInfo.activeProcessorCount)),
-                            String(describing: model.hardware?.memory ?? size(Int64(ProcessInfo.processInfo.physicalMemory)))
-                        ])).foregroundStyle(.secondary)
-                        Text(ProcessInfo.processInfo.operatingSystemVersionString).font(.caption).foregroundStyle(.secondary)
-                        HStack(spacing: 8) {
-                            Label(L10n.text("序列号"), systemImage: "number")
-                                .font(.caption).foregroundStyle(.secondary)
-                            Spacer(minLength: 4)
-                            if let serialNumber = model.hardware?.serialNumber,
-                               let url = coverageURL(serialNumber: serialNumber) {
-                                Link(serialNumber, destination: url)
-                                    .font(.caption.monospaced()).lineLimit(1)
-                            } else {
-                                Text(model.hardware == nil ? L10n.text("读取中…") : L10n.text("暂不可读取"))
-                                    .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                        }
-                        VStack(alignment: .leading, spacing: 8) {
-                            ForEach(["management", "sip"], id: \.self) { inspectionID in
-                                if let item = model.inspection.first(where: { $0.id == inspectionID }) {
-                                    Label(L10n.text(item.value), systemImage: inspectionSymbol(item.status))
-                                        .font(.system(size: 12, weight: .medium))
-                                        .foregroundStyle(inspectionColor(item.status))
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                        }
-                    }
-                    summaryCard(L10n.statusList("热压力 · " + ((model.snapshot?.thermalLevel ?? 0) == 0 ? "正常" : "异常")), symbol: "thermometer.medium", color: (model.snapshot?.thermalLevel ?? 0) == 0 ? .teal : .orange) {
-                        VStack(alignment: .center, spacing: 7) {
-                            ForEach(Array(thermalReadings.enumerated()), id: \.offset) { _, value in
-                                Text(L10n.statusList(value)).font(.system(size: 14, weight: .regular)).monospacedDigit()
-                                    .frame(maxWidth: .infinity, alignment: .center)
-                            }
-                        }
-                        ForEach(Array(fanRPMReadings.enumerated()), id: \.offset) { _, rpm in
-                            Label(rpm, systemImage: "fanblades")
-                                .font(.system(size: 14, weight: .medium)).monospacedDigit()
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                    summaryCard("", symbol: nil, color: .purple) {
-                        ForEach(Array(NSScreen.screens.enumerated()), id: \.offset) { _, screen in
-                            HStack(alignment: .top, spacing: 8) {
-                                Image(systemName: "display").font(.system(size: 18)).foregroundStyle(.purple)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(screen.localizedName).font(.system(size: 12, weight: .semibold)).lineLimit(2)
-                                    if let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
-                                        Text("\(CGDisplayPixelsWide(number.uint32Value)) × \(CGDisplayPixelsHigh(number.uint32Value))")
-                                            .font(.system(size: 12)).monospacedDigit().foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                    summaryCard("电池", symbol: "battery.100percent", color: .teal) {
-                        ForEach(automaticInspection) { item in
-                            Text(L10n.text(item.value))
-                                .font(.system(size: 14, weight: .semibold)).foregroundStyle(inspectionColor(item.status))
-                            ForEach(Array(item.detail.components(separatedBy: " · ").enumerated()), id: \.offset) { _, metric in
-                                Text(L10n.text(metric))
-                                    .font(.system(size: 13)).foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            if let batteryTemperature {
-                                Text(L10n.statusList(batteryTemperature))
-                                    .font(.system(size: 13)).foregroundStyle(.secondary)
-                            }
-                        }
-                        if automaticInspection.isEmpty {
-                            Text(L10n.text("读取中…")).foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                panel("硬件性能测试", symbol: "speedometer", color: .orange) {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 16)], alignment: .leading, spacing: 16) {
-                        ForEach(HardwareBenchmark.allCases) { kind in
-                            benchmarkSummary(kind)
-                                .padding(14)
-                                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
-                        }
-                    }
-                }
-                LazyVGrid(columns: columns, spacing: 18) {
-                    panel("磁盘空间", symbol: "internaldrive.fill", color: .purple,
-                          headerTrailing: model.inspection.filter { $0.id == "storage" || $0.id == "filevault" }) {
-                        if let s = model.snapshot, s.diskTotal > 0 {
-                            let total = max(1, s.diskTotal)
-                            let used = min(max(0, s.diskUsed), total)
-                            let segments = diskUsageSegments(total: total, used: used)
-                            HStack(spacing: 18) {
-                                ZStack {
-                                    Circle().stroke(.purple.opacity(0.10), lineWidth: 12)
-                                    ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
-                                        Circle().trim(from: segment.start, to: segment.end)
-                                            .stroke(segment.color, style: StrokeStyle(lineWidth: 12, lineCap: .round))
-                                            .rotationEffect(.degrees(-90))
-                                    }
-                                    Text(L10n.format("%{0}%\n已使用", arguments: [String(describing: Int(Double(used) / Double(total) * 100))])).font(.headline).multilineTextAlignment(.center)
-                                }.frame(width: 108, height: 108)
-                                VStack(alignment: .leading, spacing: 9) {
-                                    Text(size(Int64(total - used))).font(.title2.weight(.semibold))
-                                    Text(L10n.format("可用 / 共 %{0}", arguments: [String(describing: size(Int64(total)))] )).foregroundStyle(.secondary)
-                                    Text(L10n.text(Double(total - used) / Double(total) < 0.1 ? L10n.text("空间偏低，建议检查大文件") : L10n.text("空间充足"))).foregroundStyle(Double(total - used) / Double(total) < 0.1 ? .orange : .teal)
-                                }
-                            }
-                            LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 0), alignment: .leading), count: 3), alignment: .leading, spacing: 6) {
-                                ForEach(segments) { segment in
-                                    HStack(spacing: 4) {
-                                        Circle().fill(segment.color).frame(width: 7, height: 7)
-                                        Text(L10n.text(segment.title)).lineLimit(1)
-                                        Spacer(minLength: 1)
-                                        Text(size(segment.bytes)).monospacedDigit().lineLimit(1)
-                                    }
-                                    .font(.system(size: 10)).foregroundStyle(.secondary)
-                                }
-                            }
-                            Text(L10n.text("分项之和与磁盘已用总量一致；其他包含未分类文件、系统快照和文件系统开销。"))
-                                .font(.system(size: 9)).foregroundStyle(.tertiary).lineLimit(2)
-                        } else {
-                            Text(L10n.text("磁盘容量尚未读取")).foregroundStyle(.secondary)
-                        }
-                        if !model.externalDisks.isEmpty {
-                            Divider()
-                            ScrollView(.vertical) {
-                                VStack(alignment: .leading, spacing: 8) {
-                                    ForEach(model.externalDisks) { disk in
-                                        externalDiskRow(disk)
-                                    }
-                                }
-                            }.frame(maxHeight: 110)
-                        }
-                        Divider()
-                        HStack {
-                            Spacer()
-                            Button(action: openLargeFilesWindow) {
-                                Label(L10n.text("查找大文件"), systemImage: "doc.text.magnifyingglass")
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.large)
-                            .tint(.purple)
-                            .disabled(searchingLargeFiles || model.scanning)
-                        }
-                    }
-                    .frame(height: model.externalDisks.isEmpty ? 360 : 470, alignment: .topLeading)
-                    panel("应用分析", symbol: "square.stack.3d.up.fill", color: .indigo,
-                          headerAction: AnyView(
-                            Button { _ = DashboardWindow.open(.uninstaller) } label: {
-                                Label(L10n.text("管理已安装应用"), systemImage: "square.grid.2x2")
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.large)
-                            .tint(.indigo)
-                          )) {
-                        HStack(spacing: 12) {
-                            Text(L10n.format("%{0} 个应用", arguments: [String(describing: installedApplications.count)]))
-                                .font(.title2.weight(.semibold))
-                            Text(L10n.format("占用 %{0} 空间", arguments: [String(describing: size(installedApplications.reduce(0) { $0 + $1.size }))]))
-                                .foregroundStyle(.secondary)
-                        }
-                        ScrollView(.vertical) {
-                            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 10) {
-                                ForEach(installedApplications.sorted { $0.size > $1.size }) { app in
-                                    VStack(spacing: 5) {
-                                        Image(nsImage: NSWorkspace.shared.icon(forFile: app.url.path)).resizable().frame(width: 40, height: 40)
-                                        Text(app.name).font(.caption).lineLimit(1)
-                                        Text(size(app.size)).font(.caption2).foregroundStyle(.secondary)
-                                    }.frame(maxWidth: .infinity).help("\(app.name) · \(app.url.path)")
-                                }
-                            }
-                        }
-                        .frame(maxHeight: .infinity)
-                        .scrollIndicators(.visible)
-                    }
-                    .frame(height: 305, alignment: .topLeading)
-                    panel("启动与配置", symbol: "gearshape.2.fill", color: .orange) {
-                        Text(L10n.text(model.scanning ? L10n.text("正在检查配置…") : model.problems.isEmpty ? L10n.text("未发现配置异常") : L10n.format("%{0} 项需要核查", arguments: [String(describing: model.problems.count)]))).font(.title2.weight(.semibold))
-                        Text(L10n.format("检查 %{0} 个 LaunchAgent / LaunchDaemon 的格式、程序路径与执行权限。运行状态未知。", arguments: [String(describing: model.startup.count)])).foregroundStyle(.secondary)
-                        ForEach(model.problems.prefix(3)) { item in
-                            Button { NSWorkspace.shared.activateFileViewerSelecting([item.url]) } label: {
-                                Label(item.label, systemImage: "exclamationmark.triangle.fill").font(.caption).lineLimit(1)
-                            }.buttonStyle(.bordered).help(L10n.statusList(item.startupStatus))
-                        }
-                        Button(L10n.text("系统登录项设置")) { SMAppService.openSystemSettingsLoginItems() }.buttonStyle(.bordered)
-                    }
-                    panel("磁盘缓存", symbol: "externaldrive.badge.minus", color: .teal) {
-                        Text(size(userCacheBytes + systemCacheBytes)).font(.title2.weight(.semibold))
-                        HStack(spacing: 14) {
-                            Label(L10n.format("用户缓存 %{0}", arguments: [size(userCacheBytes)]), systemImage: "person.fill")
-                            Label(L10n.format("系统缓存 %{0}", arguments: [model.systemCaches.map { size($0.bytes + (model.systemLibraryCaches?.bytes ?? 0)) } ?? L10n.text("分析中…")]), systemImage: "gearshape.fill")
-                        }
-                        .font(.caption).foregroundStyle(.secondary)
-                        Text(L10n.text("缓存分析包含用户缓存和 /Library/Caches。选择要清理的项目后，会逐项验证并移入废纸篓。"))
-                            .font(.caption).foregroundStyle(.secondary)
-                        HStack {
-                            Spacer()
-                            Button(L10n.text("清理缓存")) { showingCacheAnalysis = true }
-                                .buttonStyle(.borderedProminent).disabled(model.scanning)
-                        }
-                    }
-                }
-            }.padding(8)
-        }
-        .task { benchmarks.startAllIfNeeded() }
-        .onChange(of: model.scanning) { _, scanning in if scanning { selected.removeAll() } }
-        .sheet(isPresented: $showingCacheAnalysis) {
-            CacheAnalysisSheet(
-                userCaches: model.caches,
-                systemCaches: model.systemCacheEntries,
-                systemTotal: model.systemCaches?.bytes,
-                systemIncomplete: model.systemCaches?.incomplete ?? false,
-                selectedIDs: $selected,
-                scanning: model.scanning,
-                name: cacheName,
-                size: size
-            ) { entries in
-                showingCacheAnalysis = false
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { clean(entries) }
-            }
-            .frame(minWidth: 640, minHeight: 520)
-        }
-    }
-
-    private func cacheName(_ entry: CacheEntry) -> String {
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: entry.name) else { return entry.name }
-        return FileManager.default.displayName(atPath: url.path)
-    }
-    private func externalDiskRow(_ disk: MountedDiskUsage) -> some View {
-        let total = max(1, disk.total)
-        let used = min(max(0, disk.used), total)
-        let usedRatio = Double(used) / Double(total)
-        let usedPercent = Int((usedRatio * 100).rounded())
-        let availablePercent = 100 - usedPercent
-        return VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 8) {
-                Image(systemName: "externaldrive.fill").foregroundStyle(.purple)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(disk.name).font(.system(size: 12, weight: .semibold))
-                    Text(L10n.format("已用 %{0} / 共 %{1} · 可用 %{2}", arguments: [size(disk.used), size(disk.total), size(disk.available)]))
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
-            }
-            GeometryReader { geometry in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.secondary.opacity(0.14))
-                    Capsule().fill(.purple).frame(width: geometry.size.width * usedRatio)
-                }
-            }
-            .frame(height: 6)
-            .accessibilityLabel("\(L10n.text("已使用")) \(usedPercent)%, \(L10n.text("可用空间")) \(availablePercent)%")
-            HStack {
-                Text("\(L10n.text("已使用")) \(usedPercent)%").foregroundStyle(.purple)
-                Spacer()
-                Text("\(L10n.text("可用空间")) \(availablePercent)%").foregroundStyle(.secondary)
-            }
-            .font(.system(size: 10, weight: .medium))
-            .monospacedDigit()
-        }
-        .padding(.vertical, 2)
-        .help(disk.url.path)
-    }
-    private func diskUsageSegments(total: UInt64, used: UInt64) -> [DiskUsageSegment] {
-        guard total > 0, used > 0 else { return [] }
-
-        var categories: [(id: String, title: String, bytes: Int64, color: Color)] = model.userFolders.enumerated().map { index, folder in
-            ("folder:\(folder.id)", folderName(folder.name), max(0, folder.bytes), folderColors[index % folderColors.count])
-        }
-        let applicationBytes = installedApplications.reduce(Int64(0)) { $0 + max(0, $1.size) }
-        let userLibraryBytes = model.userLibraryStorage?.bytes ?? 0
-        let systemBytes = model.systemStorage?.bytes ?? 0
-        if applicationBytes > 0 { categories.append(("applications", "应用占用", applicationBytes, .indigo)) }
-        if userLibraryBytes > 0 { categories.append(("user-library", "用户资料库", userLibraryBytes, .cyan)) }
-        if userCacheBytes > 0 { categories.append(("user-caches", "用户缓存", userCacheBytes, .mint)) }
-        if systemCacheBytes > 0 { categories.append(("system-caches", "系统缓存", systemCacheBytes, .orange)) }
-        if systemBytes > 0 { categories.append(("system", "macOS 系统占用", systemBytes, .purple)) }
-        categories.removeAll { $0.bytes <= 0 }
-
-        let targetBytes = Int64(min(used, UInt64(Int64.max)))
-        let measuredBytes = categories.reduce(0.0) { $0 + Double($1.bytes) }
-        let scale = measuredBytes > Double(targetBytes) && measuredBytes > 0
-            ? Double(targetBytes) / measuredBytes
-            : 1
-        var normalized = categories.map { Int64((Double($0.bytes) * scale).rounded(.down)) }
-        let normalizedTotal = normalized.reduce(Int64(0), +)
-        if scale < 1, let last = normalized.indices.last {
-            normalized[last] += max(0, targetBytes - normalizedTotal)
-        }
-        let knownBytes = normalized.reduce(Int64(0), +)
-        let otherBytes = max(0, targetBytes - knownBytes)
-
-        var cursor = 0.0
-        var segments: [DiskUsageSegment] = []
-        for (index, category) in categories.enumerated() {
-            let bytes = normalized[index]
-            guard bytes > 0 else { continue }
-            let end = min(Double(used) / Double(total), cursor + Double(bytes) / Double(total))
-            segments.append(DiskUsageSegment(id: category.id, title: category.title, bytes: bytes,
-                                             color: category.color, start: cursor, end: end))
-            cursor = end
-        }
-        if otherBytes > 0 {
-            let end = min(Double(used) / Double(total), cursor + Double(otherBytes) / Double(total))
-            segments.append(DiskUsageSegment(id: "other", title: "其他占用", bytes: otherBytes,
-                                             color: .gray, start: cursor, end: end))
-        }
-        return segments
-    }
-    private func benchmarkSummary(_ kind: HardwareBenchmark) -> some View {
-        let label: String
-        switch kind {
-        case .disk: label = "硬盘"
-        case .memory: label = "内存"
-        case .localAI: label = "本地 AI 估算"
-        }
-        let metrics = (benchmarks.results[kind] ?? []).compactMap { name, value -> (String, String)? in
-            guard name != "校验值" else { return nil }
-            let shortName: String
-            switch name {
-            case "顺序写入", "内存写入": shortName = "写"
-            case "顺序读取": shortName = "读"
-            case "CPU计算": shortName = "CPU 算力"
-            case "GPU设备": shortName = "GPU"
-            case "GPU计算": shortName = "GPU 算力"
-            case "系统内存": shortName = "内存"
-            case "4-bit模型": shortName = "4-bit"
-            case "8-bit模型": shortName = "8-bit"
-            case "FP16模型": shortName = "FP16"
-            default: shortName = "复制"
-            }
-            return (shortName, benchmarkRate(value))
-        }
-        let aiMetrics = metrics.filter { $0.0 == "CPU 算力" || $0.0 == "GPU 算力" }
-        let fp16Estimate = benchmarks.results[kind]?.first { $0.0 == "FP16模型" }?.1
-        let heading: String
-        if kind == .localAI, let fp16Estimate {
-            heading = label + " · FP16 " + L10n.text(fp16Estimate)
-        } else {
-            heading = label
-        }
-        return VStack(alignment: .leading, spacing: 6) {
-            Label(L10n.text(heading), systemImage: kind.symbol)
-                .font(.caption.weight(.semibold)).foregroundStyle(.orange)
-                .lineLimit(1).minimumScaleFactor(0.8)
-            if kind == .localAI {
-                if aiMetrics.isEmpty {
-                    if let message = benchmarks.messages[kind], message != "测试中…" {
-                        Text(L10n.text(message)).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                    } else {
-                        ProgressView().controlSize(.small)
-                    }
-                } else {
-                    ForEach(Array(aiMetrics.enumerated()), id: \.offset) { _, metric in
-                        HStack(spacing: 2) {
-                            Text(L10n.text(metric.0)).foregroundStyle(.secondary)
-                            Spacer(minLength: 8)
-                            Text(L10n.text(metric.1)).monospacedDigit().foregroundStyle(.primary)
-                        }
-                        .font(.caption2).lineLimit(1)
-                    }
-                }
-            } else if metrics.isEmpty {
-                if let message = benchmarks.messages[kind], message != "测试中…" {
-                    Text(L10n.text(message)).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                } else {
-                    ProgressView().controlSize(.small)
-                }
-            } else {
-                ForEach(Array(metrics.enumerated()), id: \.offset) { _, metric in
-                    HStack(spacing: 2) {
-                        Text(L10n.text(metric.0)).foregroundStyle(.secondary)
-                        Spacer(minLength: 8)
-                        Text(L10n.text(metric.1)).monospacedDigit().foregroundStyle(.primary)
-                    }
-                    .font(.caption2).lineLimit(1)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-    private func benchmarkRate(_ value: String) -> String {
-        guard let megabytesPerSecond = Double(value.replacingOccurrences(of: " MB/s", with: "")) else { return value }
-        if megabytesPerSecond >= 1_000 {
-            return String(format: "%.1f GB/s", megabytesPerSecond / 1_000)
-        }
-        return String(format: "%.0f MB/s", megabytesPerSecond)
-    }
-    private func coverageURL(serialNumber: String) -> URL? {
-        var components = URLComponents(string: "https://checkcoverage.apple.com/")
-        components?.queryItems = [URLQueryItem(name: "locale", value: "zh_CN"), URLQueryItem(name: "sn", value: serialNumber)]
-        return components?.url
-    }
-    private func openLargeFilesWindow() {
-        if let window = largeFilesWindowController?.window {
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
-        let rootView = LargeFilesWindowView(
-            files: $largeFiles,
-            selectedIDs: $selectedLargeFileIDs,
-            searching: $searchingLargeFiles,
-            searched: $searchedLargeFiles,
-            operationMessage: $largeFileOperationMessage,
-            scan: findLargeFiles,
-            trash: trashSelectedLargeFiles,
-            folderName: folderName,
-            size: size
-        )
-        let controller = LargeFilesWindowController(rootView: rootView)
-        largeFilesWindowController = controller
-        controller.showWindow(nil)
-        controller.window?.center()
-        NSApp.activate(ignoringOtherApps: true)
-        findLargeFiles()
-    }
-
-    private func findLargeFiles() {
-        guard !searchingLargeFiles else { return }
-        searchingLargeFiles = true
-        searchedLargeFiles = false
-        largeFileOperationMessage = nil
-        DispatchQueue.global(qos: .utility).async {
-            let results = MacHealthModel.findLargeFiles()
-            DispatchQueue.main.async {
-                self.largeFiles = results
-                self.selectedLargeFileIDs.removeAll()
-                self.searchingLargeFiles = false
-                self.searchedLargeFiles = true
-            }
-        }
-    }
-    private func trashSelectedLargeFiles() {
-        let candidates = selectedLargeFiles
-        guard !candidates.isEmpty else { return }
-        DispatchQueue.global(qos: .utility).async {
-            var trashedIDs = Set<String>()
-            var failures = 0
-            for file in candidates {
-                guard self.isUnchangedLargeFile(file) else { failures += 1; continue }
-                do {
-                    try FileManager.default.trashItem(at: file.url, resultingItemURL: nil)
-                    trashedIDs.insert(file.id)
-                } catch {
-                    failures += 1
-                }
-            }
-            let updatedFolders = MacHealthModel.scanUserFolders()
-            DispatchQueue.main.async {
-                self.largeFiles.removeAll { trashedIDs.contains($0.id) }
-                self.selectedLargeFileIDs.subtract(trashedIDs)
-                self.model.userFolders = updatedFolders
-                self.largeFileOperationMessage = failures == 0
-                    ? L10n.format("已将 %{0} 个文件移入废纸篓", arguments: [String(trashedIDs.count)])
-                    : L10n.format("已移入 %{0} 个文件，另有 %{1} 个未处理", arguments: [String(trashedIDs.count), String(failures)])
-            }
-        }
-    }
-    private func isUnchangedLargeFile(_ file: LargeFileEntry) -> Bool {
-        let home = URL(fileURLWithPath: NSHomeDirectory()).standardizedFileURL
-        let url = file.url.standardizedFileURL
-        guard url.path.hasPrefix(home.path + "/"),
-              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]),
-              values.isRegularFile == true,
-              values.isSymbolicLink != true,
-              Int64(values.fileSize ?? 0) == file.fileSize,
-              values.contentModificationDate == file.modifiedAt else { return false }
-        var parent = url.deletingLastPathComponent()
-        while parent.path != home.path {
-            guard parent.path.hasPrefix(home.path + "/"),
-                  let parentValues = try? parent.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
-                  parentValues.isDirectory == true,
-                  parentValues.isSymbolicLink != true else { return false }
-            parent.deleteLastPathComponent()
-        }
-        return true
-    }
-    private func metric(_ title: String, value: String, symbol: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Label(L10n.text(title), systemImage: symbol).font(.caption).foregroundStyle(.secondary)
-            Text(L10n.text(value)).font(.headline)
-        }.padding(12).frame(maxWidth: .infinity, alignment: .leading).background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
-    }
-    private func inspectionSymbol(_ status: MachineInspectionStatus) -> String {
-        switch status {
-        case .passed: return "checkmark.circle.fill"
-        case .attention: return "exclamationmark.triangle.fill"
-        case .informational: return "info.circle.fill"
-        case .unavailable: return "questionmark.circle"
-        }
-    }
-    private func inspectionColor(_ status: MachineInspectionStatus) -> Color {
-        switch status {
-        case .passed: return .teal
-        case .attention: return .orange
-        case .informational, .unavailable: return .secondary
-        }
-    }
-    private func summaryCard<Content: View>(_ title: String, symbol: String?, color: Color, @ViewBuilder content: @escaping () -> Content) -> some View {
-        GeometryReader { geometry in
-            VStack(alignment: .leading, spacing: 12) {
-                if !title.isEmpty {
-                    HStack(spacing: 8) {
-                        if let symbol {
-                            Image(systemName: symbol).font(.system(size: 17, weight: .semibold)).foregroundStyle(color)
-                                .frame(width: 30, height: 30).background(color.opacity(0.1), in: RoundedRectangle(cornerRadius: 9))
-                        }
-                        Text(L10n.text(title)).font(.system(size: 14, weight: .semibold)).lineLimit(2)
-                    }
-                }
-                ScrollView(.vertical) {
-                    VStack(alignment: .leading, spacing: 10) { content() }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-            .padding(14)
-            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.primary.opacity(0.08)))
-        }
-        .aspectRatio(1, contentMode: .fit)
-        .frame(maxWidth: .infinity)
-    }
-
-    private func panel<Content: View>(_ title: String, symbol: String, color: Color,
-                                      headerTrailing: [MachineInspectionItem] = [],
-                                      headerAction: AnyView? = nil,
-                                      @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
-                Image(systemName: symbol).font(.system(size: 18, weight: .semibold)).foregroundStyle(color)
-                    .frame(width: 38, height: 38).background(color.opacity(0.1), in: RoundedRectangle(cornerRadius: 11))
-                Text(L10n.text(title)).font(.headline)
-                ForEach(headerTrailing) { item in
-                    Label(L10n.text(item.value), systemImage: inspectionSymbol(item.status))
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(inspectionColor(item.status))
-                        .lineLimit(1)
-                        .help(L10n.text(item.detail))
-                }
-                Spacer()
-                if let headerAction { headerAction }
-            }
-            content()
-        }.padding(20).frame(minWidth: 0, maxWidth: .infinity, minHeight: 180, alignment: .topLeading)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 18))
-            .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.primary.opacity(0.06)))
-    }
-}
-
-/// Restores the original Mac Health experience inside the current module shell.
-struct LegacyMacHealthPage: View {
-    @StateObject private var controller = LegacyMacHealthController()
-
-    var body: some View {
-        MacHealthView(model: controller.model, scan: controller.scan, clean: controller.clean)
-            .onAppear {
-                controller.refreshVolumes()
-                if controller.model.checkedAt == nil { controller.scan() }
-            }
-            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in controller.refreshVolumes() }
-            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in controller.refreshVolumes() }
-    }
-}
-
-private final class LegacyMacHealthController: ObservableObject {
-    let model = MacHealthModel()
-    private var cacheEntries: [CacheEntry] = []
-    private var scanGeneration = 0
-    private var scanInProgress = false
-
-    func refreshVolumes() {
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let disks = MountedDiskUsage.externalDisks()
-            DispatchQueue.main.async { self?.model.externalDisks = disks }
-        }
-    }
-
-    func scan() {
-        guard !scanInProgress else { return }
-        scanGeneration += 1
-        let generation = scanGeneration
-        scanInProgress = true
-        model.scanning = true
-        model.phase = "正在读取硬件与磁盘…"
-        cacheEntries = []
-        model.caches = []
-
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            guard let self else { return }
-            let hardware = HardwareSnapshot.read()
-            let snapshot = SystemMonitor().sample()
-            let externalDisks = MountedDiskUsage.externalDisks()
-            let inspection = MachineInspection.read()
-            let userFolders = MacHealthModel.scanUserFolders()
-            DispatchQueue.main.async {
-                guard generation == self.scanGeneration else { return }
-                self.model.hardware = hardware
-                self.model.snapshot = snapshot
-                self.model.externalDisks = externalDisks
-                self.model.inspection = inspection
-                self.model.userFolders = userFolders
-                self.model.phase = "正在分析应用与启动配置…"
-            }
-
-            let applications = ApplicationUninstaller.scan()
-            let startup = StartupItemInspector.scan()
-            let systemCaches = MacHealthModel.measure(URL(fileURLWithPath: "/Library/Caches"))
-            let systemLibraryCachePath = URL(fileURLWithPath: "/System/Library/Caches", isDirectory: true)
-            let systemLibraryCaches = MacHealthModel.measure(systemLibraryCachePath)
-            let systemLibraryPath = URL(fileURLWithPath: "/System/Library", isDirectory: true)
-            let systemLibrary = MacHealthModel.measure(systemLibraryPath, excludingPaths: [systemLibraryCachePath.path])
-            let systemApplications = MacHealthModel.measure(URL(fileURLWithPath: "/System/Applications", isDirectory: true))
-            let systemStorage = (bytes: systemLibrary.bytes + systemApplications.bytes,
-                                 incomplete: systemLibrary.incomplete || systemApplications.incomplete)
-            let userLibraryPath = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library", isDirectory: true)
-            let userLibraryStorage = MacHealthModel.measure(
-                userLibraryPath,
-                excludingPaths: [userLibraryPath.appendingPathComponent("Caches", isDirectory: true).path]
-            )
-            var systemCacheEntries: [CacheEntry] = []
-            CacheCleaner.scanBatches(isSystem: true) { batch, _ in systemCacheEntries.append(contentsOf: batch) }
-            DispatchQueue.main.async {
-                guard generation == self.scanGeneration else { return }
-                self.model.applications = applications
-                self.model.startup = startup
-                self.model.systemCaches = systemCaches
-                self.model.systemLibraryCaches = systemLibraryCaches
-                self.model.systemStorage = systemStorage
-                self.model.userLibraryStorage = userLibraryStorage
-                self.model.systemCacheEntries = systemCacheEntries.sorted { $0.size > $1.size }
-                self.model.phase = "正在分析用户缓存…"
-            }
-            CacheCleaner.scanBatches { batch, isComplete in
-                DispatchQueue.main.async {
-                    guard generation == self.scanGeneration else { return }
-                    self.cacheEntries.append(contentsOf: batch)
-                    self.cacheEntries.sort { $0.size > $1.size }
-                    self.model.caches = self.cacheEntries
-                    if isComplete {
-                        self.scanInProgress = false
-                        self.model.scanning = false
-                        self.model.checkedAt = Date()
-                        self.model.phase = "检查完成 · 基于当前可访问的目录"
-                    }
-                }
-            }
-        }
-    }
-
-    func clean(_ entries: [CacheEntry]) {
-        guard let target = NSApp.keyWindow ?? NSApp.mainWindow else { return }
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let plan = CacheCleaner.prepare(entries)
-            DispatchQueue.main.async {
-                guard let self, target.isVisible else { return }
-                let alert = NSAlert()
-                alert.messageText = L10n.text("将所选缓存内容移入废纸篓？")
-                alert.informativeText = L10n.format(
-                    "共 %{0} 个内容项，无法验证 %{1} 项。缓存目录将保留；建议先退出对应应用。清理前会再次验证路径和文件身份。可从废纸篓恢复。",
-                    arguments: [String(plan.items.count), String(plan.rejected.count)]
-                )
-                let listing = NSTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 180))
-                listing.isEditable = false
-                listing.font = .systemFont(ofSize: 11)
-                listing.string = (plan.items.map { $0.url.path }
-                    + plan.rejected.map { L10n.text("不可处理：") + $0.url.path }).joined(separator: "\n")
-                let scroll = NSScrollView(frame: listing.frame)
-                scroll.documentView = listing
-                scroll.hasVerticalScroller = true
-                alert.accessoryView = scroll
-                alert.addButton(withTitle: L10n.text("取消"))
-                alert.addButton(withTitle: L10n.text("移入废纸篓"))
-                alert.beginSheetModal(for: target) { response in
-                    guard response == .alertSecondButtonReturn else { return }
-                    DispatchQueue.global(qos: .utility).async {
-                        let results = plan.execute()
-                        DispatchQueue.main.async {
-                            self.scan()
-                            let resultAlert = NSAlert()
-                            resultAlert.messageText = L10n.text("缓存清理结果")
-                            resultAlert.informativeText = FileOperationPlan.summary(results)
-                            resultAlert.addButton(withTitle: L10n.text("好"))
-                            resultAlert.beginSheetModal(for: target) { _ in }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-private struct CacheAnalysisSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    let userCaches: [CacheEntry]
-    let systemCaches: [CacheEntry]
-    let systemTotal: Int64?
-    let systemIncomplete: Bool
-    @Binding var selectedIDs: Set<URL>
-    let scanning: Bool
-    let name: (CacheEntry) -> String
-    let size: (Int64) -> String
-    let onClean: ([CacheEntry]) -> Void
-
-    private var allEntries: [CacheEntry] { userCaches + systemCaches }
-    private var selectedEntries: [CacheEntry] { allEntries.filter { selectedIDs.contains($0.id) } }
-    private var selectedSize: Int64 { selectedEntries.reduce(0) { $0 + $1.size } }
-    private var allSelected: Bool { !allEntries.isEmpty && allEntries.allSatisfy { selectedIDs.contains($0.id) } }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(L10n.text("缓存空间分析")).font(.title2.weight(.semibold))
-                    Text(L10n.text("选择要清理的用户缓存或系统缓存目录；清理前会列出具体内容并再次验证。"))
-                        .font(.callout).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button(L10n.text(allSelected ? "取消全选" : "全选")) {
-                    if allSelected { selectedIDs.subtract(allEntries.map(\.id)) }
-                    else { selectedIDs.formUnion(allEntries.map(\.id)) }
-                }
-                .disabled(allEntries.isEmpty || scanning)
-            }
-            HStack(spacing: 12) {
-                cacheSummary(title: "用户缓存", value: size(userCaches.reduce(0) { $0 + $1.size }), count: userCaches.count, color: .teal)
-                cacheSummary(title: "系统缓存", value: size(systemTotal ?? systemCaches.reduce(0) { $0 + $1.size }), count: systemCaches.count, color: .orange)
-                cacheSummary(title: "所选项目", value: size(selectedSize), count: selectedEntries.count, color: .purple)
-            }
-            if systemIncomplete {
-                Label(L10n.text("部分系统缓存不可读取，显示的系统占用可能不完整。"), systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption).foregroundStyle(.orange)
-            }
-            Text(L10n.text("系统缓存扫描范围为 /Library/Caches；/System 与 /private/var 由 macOS 管理，不纳入清理。"))
-                .font(.caption).foregroundStyle(.secondary)
-            if scanning {
-                ProgressView(L10n.text("正在分析缓存…"))
-            }
-            if allEntries.isEmpty && !scanning {
-                ContentUnavailableView(L10n.text("没有可供清理的缓存目录"), systemImage: "externaldrive.badge.checkmark")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 18) {
-                        cacheSection("用户缓存", path: "~/Library/Caches", entries: userCaches)
-                        cacheSection("系统缓存", path: "/Library/Caches", entries: systemCaches)
-                    }
-                }
-                .frame(minHeight: 220)
-            }
-            Text(L10n.text("系统目录中的受保护项目可能无法移入废纸篓；无法处理的项目会保留并显示在结果中。"))
-                .font(.caption).foregroundStyle(.secondary)
-            Divider()
-            HStack {
-                Button(L10n.text("取消")) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Spacer()
-                Button(L10n.format("审核并清理（%{0}）", arguments: [String(selectedEntries.count)])) {
-                    let entries = selectedEntries
-                    dismiss()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { onClean(entries) }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(selectedEntries.isEmpty || scanning)
-            }
-        }
-        .padding(22)
-    }
-
-    private func cacheSummary(title: String, value: String, count: Int, color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(L10n.text(title)).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.headline.monospacedDigit())
-            Text(L10n.format("%{0} 个目录", arguments: [String(count)]))
-                .font(.caption2).foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-    }
-
-    @ViewBuilder
-    private func cacheSection(_ title: String, path: String, entries: [CacheEntry]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(L10n.text(title)).font(.headline)
-                Text(path).font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Text(L10n.format("%{0} 个目录", arguments: [String(entries.count)]))
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            if entries.isEmpty {
-                Text(L10n.text(scanning ? "正在分析缓存…" : "没有可读取的缓存目录"))
-                    .font(.caption).foregroundStyle(.secondary).padding(.vertical, 8)
-            } else {
-                ForEach(entries) { entry in
-                    Button {
-                        if selectedIDs.contains(entry.id) { selectedIDs.remove(entry.id) }
-                        else { selectedIDs.insert(entry.id) }
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: selectedIDs.contains(entry.id) ? "checkmark.circle.fill" : "circle")
-                                .foregroundStyle(selectedIDs.contains(entry.id) ? .teal : .secondary)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(name(entry)).font(.body.weight(.medium)).lineLimit(1)
-                                Text(entry.url.path).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                            Spacer(minLength: 10)
-                            Text(size(entry.size)).font(.body.monospacedDigit()).foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 10).padding(.vertical, 8)
-                        .contentShape(Rectangle())
-                        .background(selectedIDs.contains(entry.id) ? Color.teal.opacity(0.08) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(scanning)
-                    .help(entry.url.path)
-                }
-            }
-        }
-    }
-}
-
-private final class LargeFilesWindowController: NSWindowController {
-    init(rootView: LargeFilesWindowView) {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 580),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                              backing: .buffered, defer: false)
-        window.title = L10n.text("查找大文件")
-        window.minSize = NSSize(width: 560, height: 400)
-        window.appearance = DashboardWindow.preferredAppearance
-        window.contentView = NSHostingView(rootView: rootView.preferredColorScheme(DashboardWindow.preferredColorScheme))
-        super.init(window: window)
-        NotificationCenter.default.addObserver(self, selector: #selector(refreshAppearance),
-                                              name: .appearanceModeChanged, object: nil)
-    }
-
-    @objc private func refreshAppearance() {
-        window?.appearance = DashboardWindow.preferredAppearance
-    }
-
-    deinit { NotificationCenter.default.removeObserver(self) }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-}
-
-private struct LargeFilesWindowView: View {
-    @Binding var files: [LargeFileEntry]
-    @Binding var selectedIDs: Set<String>
-    @Binding var searching: Bool
-    @Binding var searched: Bool
-    @Binding var operationMessage: String?
-    let scan: () -> Void
-    let trash: () -> Void
-    let folderName: (String) -> String
-    let size: (Int64) -> String
-    @State private var confirmingTrash = false
-    @State private var preferredScheme = DashboardWindow.preferredColorScheme
-
-    private var selectedFiles: [LargeFileEntry] { files.filter { selectedIDs.contains($0.id) } }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .center) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(L10n.text("查找大文件")).font(.title2.weight(.semibold))
-                    Text(L10n.text("扫描桌面、文稿、下载、影片、音乐和图片目录中的 100 MB 以上文件。"))
-                        .font(.callout).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button(action: scan) {
-                    Label(L10n.text(searching ? "查找中…" : "重新扫描"), systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(.bordered)
-                .disabled(searching)
-            }
-            Divider()
-            HStack {
-                Text(searched
-                     ? L10n.format("找到 %{0} 个大文件（≥ %{1}）", arguments: [String(files.count), size(100 * 1024 * 1024)])
-                     : L10n.text("准备扫描常用文件夹"))
-                    .font(.subheadline).foregroundStyle(.secondary)
-                Spacer()
-                if searching { ProgressView().controlSize(.small) }
-                if !files.isEmpty {
-                    Button(L10n.text(selectedIDs.count == files.count ? "取消全选" : "全选")) {
-                        if selectedIDs.count == files.count { selectedIDs.removeAll() }
-                        else { selectedIDs = Set(files.map(\.id)) }
-                    }
-                    .buttonStyle(.borderless)
-                }
-            }
-            if searching && files.isEmpty {
-                Spacer()
-                ProgressView(L10n.text("正在扫描文件…"))
-                    .frame(maxWidth: .infinity)
-                Spacer()
-            } else if searched && files.isEmpty {
-                Spacer()
-                ContentUnavailableView(L10n.text("未找到 100 MB 以上的大文件"), systemImage: "doc.text.magnifyingglass")
-                    .frame(maxWidth: .infinity)
-                Spacer()
-            } else {
-                List(files) { file in
-                    Button {
-                        if selectedIDs.contains(file.id) { selectedIDs.remove(file.id) }
-                        else { selectedIDs.insert(file.id) }
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: selectedIDs.contains(file.id) ? "checkmark.circle.fill" : "circle")
-                                .font(.title3).foregroundStyle(selectedIDs.contains(file.id) ? .teal : .secondary)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(file.url.lastPathComponent).font(.body.weight(.medium)).lineLimit(1)
-                                Text("\(folderName(file.folderName)) · \(file.url.deletingLastPathComponent().path)")
-                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                            Spacer(minLength: 12)
-                            Text(size(file.allocatedSize)).font(.body.monospacedDigit()).foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 4)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(file.url.path)
-                }
-            }
-            if let operationMessage {
-                Text(L10n.text(operationMessage)).font(.caption).foregroundStyle(.secondary)
-            }
-            Divider()
-            HStack {
-                Button(L10n.text("在 Finder 中显示")) {
-                    NSWorkspace.shared.activateFileViewerSelecting(selectedFiles.map(\.url))
-                }
-                .buttonStyle(.bordered)
-                .disabled(selectedFiles.isEmpty)
-                Spacer()
-                Button(L10n.format("移入废纸篓（%{0}）", arguments: [String(selectedFiles.count)])) {
-                    confirmingTrash = true
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(selectedFiles.isEmpty || searching)
-            }
-        }
-        .padding(22)
-        .frame(minWidth: 560, minHeight: 400)
-        .confirmationDialog(L10n.text("将所选大文件移入废纸篓？"), isPresented: $confirmingTrash, titleVisibility: .visible) {
-            Button(L10n.text("移入废纸篓"), role: .destructive, action: trash)
-            Button(L10n.text("取消"), role: .cancel) {}
-        } message: {
-            Text(L10n.format("将 %{0} 个所选文件移入废纸篓，可从废纸篓恢复。", arguments: [String(selectedFiles.count)]))
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .appearanceModeChanged)) { _ in
-            preferredScheme = DashboardWindow.preferredColorScheme
-        }
-        .preferredColorScheme(preferredScheme)
     }
 }
 
@@ -3740,8 +2368,8 @@ final class QuickActionWindowController: NSWindowController, NSTextFieldDelegate
     private let actions: [(String, String, DashboardWindow.Module)] = [
         ("搜索应用与文件", "search apps files", .search), ("剪贴板历史", "clipboard history", .clipboard),
         ("AI 活动", "AI security files audit", .files), ("AI 进程", "AI process 进程管理", .processes),
-        ("网络活动", "network", .network), ("网络诊断", "speed dns ping route 网络测速", .networkDiagnostics), ("录屏工具", "screen recording", .screenRecorder), ("应用日志", "logs", .logs),
-        ("系统健康检查", "cache clean", .cacheCleaner), ("应用卸载", "uninstall", .uninstaller),
+        ("网络活动", "network", .network), ("网络诊断", "speed dns ping route 网络测速", .networkDiagnostics), ("录屏工具", "screen recording", .screenRecorder),
+        ("应用卸载", "uninstall", .uninstaller),
         ("设置", "settings preferences", .preferences)
     ]
     private enum Target { case item(SearchResult), operation(DashboardWindow.Module), website(URL), command(String), diskAccess, status }

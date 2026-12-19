@@ -15,8 +15,6 @@
 		"AA20261014B1000000000005" = { "isa" = "PBXShellScriptBuildPhase"; "buildActionMask" = "2147483647"; "files" = (); "inputFileListPaths" = (); "inputPaths" = ("$(SRCROOT)/icon.png",); "name" = "Copy Menu Bar Status Icon"; "outputFileListPaths" = (); "outputPaths" = ("$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/StatusIcon.png",); "runOnlyForDeploymentPostprocessing" = "0"; "shellPath" = "/bin/sh"; "shellScript" = "set -e\ncp \"$SRCROOT/icon.png\" \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/StatusIcon.png\"\n"; };
 		"AA20261011A1000000000004" = { "isa" = "PBXFileReference"; "path" = "ScreenRecorder.swift"; "lastKnownFileType" = "sourcecode.swift"; "sourceTree" = "<group>"; };
 		"AA20261011A1000000000005" = { "isa" = "PBXBuildFile"; "fileRef" = "AA20261011A1000000000004"; };
-		"AA20261011A1000000000006" = { "isa" = "PBXFileReference"; "path" = "DisplayBrightness.swift"; "lastKnownFileType" = "sourcecode.swift"; "sourceTree" = "<group>"; };
-		"AA20261011A1000000000007" = { "isa" = "PBXBuildFile"; "fileRef" = "AA20261011A1000000000006"; };
 		"AA20261011A1000000000008" = { "isa" = "PBXFileReference"; "path" = "AIUsageTracker.swift"; "lastKnownFileType" = "sourcecode.swift"; "sourceTree" = "<group>"; };
 		"AA20261011A1000000000009" = { "isa" = "PBXBuildFile"; "fileRef" = "AA20261011A1000000000008"; };
 		"AA20261011A1000000000010" = { "isa" = "PBXFileReference"; "path" = "MediaAccessMonitor.swift"; "lastKnownFileType" = "sourcecode.swift"; "sourceTree" = "<group>"; };
@@ -165,16 +163,12 @@
 				"AA20261011A1000000000010",
 				"3D5C111F0440BD85446A0676",
 				"0D565D0CC84057EAE0BD6C34",
-				"B10B8F8E92BEBA0168325370",
 				"3176CCFDFBAB36B632EE5EC9",
 				"AF92A00F947683DEE98A45D0",
 				"22D8629726EAA5BB45D1259A",
 				"68C841AC26F75EFB6C290484",
 				"AA20261011A1000000000004",
-				"AA20261011A1000000000006",
 				"5D8D82D598D1A20478CAA9DA",
-				"34C94474EF77806EFF0F0E05",
-				"2896CCD8CC8F3AEA32B32E30",
 				"77F64D9B12CC6820E6383591",
                 "AA20261011A1000000000001",
                 "AA20261014B1000000000003",
@@ -216,7 +210,6 @@
 				"E10000000000000000000006",
 				"E10000000000000000000007",
 				"E10000000000000000000009",
-				"E1000000000000000000000A",
 				"E1000000000000000000000B",
 				"E1000000000000000000000C",
 				"E1000000000000000000000D",
@@ -226,12 +219,6 @@
 		"40D17CB6E511A7280150E0A0" = {
 			"isa" = "PBXBuildFile";
 			"fileRef" = "CFAB2856947A0031CF9960CE";
-		};
-		"B10B8F8E92BEBA0168325370" = {
-			"path" = "CacheCleaner.swift";
-			"isa" = "PBXFileReference";
-			"lastKnownFileType" = "sourcecode.swift";
-			"sourceTree" = "<group>";
 		};
 		"11D20C0071952B66935CCBF1" = {
 			"isa" = "PBXBuildFile";
@@ -476,10 +463,6 @@
 			"lastKnownFileType" = "sourcecode.swift";
 			"sourceTree" = "<group>";
 		};
-		"AAD008DE698C2AB992C54219" = {
-			"isa" = "PBXBuildFile";
-			"fileRef" = "34C94474EF77806EFF0F0E05";
-		};
 		"E55D5A8F2AC1D6456D7A1F01" = {
 			"isa" = "PBXBuildFile";
 			"fileRef" = "1DD55081916D094DEEB0A2BA";
@@ -676,18 +659,14 @@
 				"AA20261012A1000000000002",
 				"1658BFAC7D40F68421F575C9",
 				"09269D3D6C691B50D2A093E2",
-				"3804709DA414D3A9EF1EDEAE",
 				"8874EDEA02083CBBF833E9AF",
 				"AF92A00F947683DEE98A45D1",
 				"0FC665FDEB4B0C44E56E7FFF",
 				"7A4C9019BF16C076E40F6066",
 				"AA20261011A1000000000005",
-				"AA20261011A1000000000007",
 				"AA20261011A1000000000009",
 				"AA20261011A1000000000011",
 				"E64B8A525ED69E36F73F9AEB",
-				"AAD008DE698C2AB992C54219",
-				"78F81CB5BF8FBEF936C68CC2",
 				"71AF060BCE948FA7640175E3",
 				"4B66E6CCC4794F8397735E7F",
 				"11D20C0071952B66935CCBF1",
@@ -731,7 +710,6 @@
 				"E20000000000000000000006",
 				"E20000000000000000000007",
 				"E20000000000000000000009",
-				"E2000000000000000000000A",
 				"E2000000000000000000000B",
 				"E2000000000000000000000C",
 				"E2000000000000000000000D",
@@ -816,10 +794,6 @@
 				"0E9F08FD527EE73BD605E9FB",
 			);
 			"sourceTree" = "<group>";
-		};
-		"3804709DA414D3A9EF1EDEAE" = {
-			"isa" = "PBXBuildFile";
-			"fileRef" = "B10B8F8E92BEBA0168325370";
 		};
 		"DC57D81D2F96D2499C17ADDB" = {
 			"path" = "NetworkModuleController.swift";
@@ -962,12 +936,6 @@
 			"isa" = "PBXBuildFile";
 			"fileRef" = "69AD7189F09CD0CF35320D81";
 		};
-		"2896CCD8CC8F3AEA32B32E30" = {
-			"path" = "LogStore.swift";
-			"isa" = "PBXFileReference";
-			"lastKnownFileType" = "sourcecode.swift";
-			"sourceTree" = "<group>";
-		};
 		"09269D3D6C691B50D2A093E2" = {
 			"isa" = "PBXBuildFile";
 			"fileRef" = "0D565D0CC84057EAE0BD6C34";
@@ -1077,19 +1045,9 @@
 			"lastKnownFileType" = "sourcecode.swift";
 			"sourceTree" = "<group>";
 		};
-		"34C94474EF77806EFF0F0E05" = {
-			"path" = "HardwareInfo.swift";
-			"isa" = "PBXFileReference";
-			"lastKnownFileType" = "sourcecode.swift";
-			"sourceTree" = "<group>";
-		};
 		"13B8DAEFDEBFF58B8A86E23C" = {
 			"isa" = "PBXBuildFile";
 			"fileRef" = "20EE5E2B53279B1A895BAD42";
-		};
-		"78F81CB5BF8FBEF936C68CC2" = {
-			"isa" = "PBXBuildFile";
-			"fileRef" = "2896CCD8CC8F3AEA32B32E30";
 		};
 		"3BCCCEDF13D76C23DFC756F8" = {
 			"isa" = "PBXBuildFile";
@@ -1113,7 +1071,6 @@
 		"E10000000000000000000006" = { "isa" = "PBXFileReference"; "path" = "LumenFileActivityView.swift"; "lastKnownFileType" = "sourcecode.swift"; "sourceTree" = "<group>"; };
 		"E10000000000000000000007" = { "isa" = "PBXFileReference"; "path" = "LumenClipboardView.swift"; "lastKnownFileType" = "sourcecode.swift"; "sourceTree" = "<group>"; };
 		"E10000000000000000000009" = { "isa" = "PBXFileReference"; "path" = "LumenUninstallerView.swift"; "lastKnownFileType" = "sourcecode.swift"; "sourceTree" = "<group>"; };
-		"E1000000000000000000000A" = { "isa" = "PBXFileReference"; "path" = "LumenLogsView.swift"; "lastKnownFileType" = "sourcecode.swift"; "sourceTree" = "<group>"; };
 		"E1000000000000000000000B" = { "isa" = "PBXFileReference"; "path" = "LumenScreenViews.swift"; "lastKnownFileType" = "sourcecode.swift"; "sourceTree" = "<group>"; };
 		"E1000000000000000000000C" = { "isa" = "PBXFileReference"; "path" = "LumenPreferencesView.swift"; "lastKnownFileType" = "sourcecode.swift"; "sourceTree" = "<group>"; };
 		"E1000000000000000000000D" = { "isa" = "PBXFileReference"; "path" = "LumenModuleHost.swift"; "lastKnownFileType" = "sourcecode.swift"; "sourceTree" = "<group>"; };
@@ -1125,7 +1082,6 @@
 		"E20000000000000000000006" = { "isa" = "PBXBuildFile"; "fileRef" = "E10000000000000000000006"; };
 		"E20000000000000000000007" = { "isa" = "PBXBuildFile"; "fileRef" = "E10000000000000000000007"; };
 		"E20000000000000000000009" = { "isa" = "PBXBuildFile"; "fileRef" = "E10000000000000000000009"; };
-		"E2000000000000000000000A" = { "isa" = "PBXBuildFile"; "fileRef" = "E1000000000000000000000A"; };
 		"E2000000000000000000000B" = { "isa" = "PBXBuildFile"; "fileRef" = "E1000000000000000000000B"; };
 		"E2000000000000000000000C" = { "isa" = "PBXBuildFile"; "fileRef" = "E1000000000000000000000C"; };
 		"E2000000000000000000000D" = { "isa" = "PBXBuildFile"; "fileRef" = "E1000000000000000000000D"; };

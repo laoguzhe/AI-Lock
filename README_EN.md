@@ -29,16 +29,11 @@ The overview brings CPU, memory, disk, and network status together with the modu
 
 - **Resource overview and alerts:** Samples CPU, memory, disk, network, swap, battery, and thermal status. Configure thresholds and notifications. Alerts can continue in the background while the overview window is closed, with a cooldown for repeated alerts of the same type.
 - **AI processes:** By default lists only processes in AI process trees and programs that are unsigned or ad-hoc signed, with a switch to show every process. Each process shows its signing ID, Team ID, parent chain, command line, working directory and AI attribution, plus processor, memory, network rate and listening ports; search, sort, quit or force-quit. AI Lock rechecks process identity before acting. "Close non-system processes" lists its targets for confirmation first and only closes the current user's apps, background processes and command-line tasks. Identity comes from the audit extension; until the extension is installed and approved the page only shows setup guidance. For resource use of ordinary processes, use the built-in Activity Monitor.
-- **System health checks:** Run disk and memory performance checks and view device and OS information, fan speeds, and names and usage for internal and external disks. It also checks LaunchAgent / LaunchDaemon configurations that cannot be parsed, lack a valid Label, or point to a missing or non-executable program; turn login and background items on or off in System Settings. Results depend on the current device load, storage, and network conditions.
-- **Cache cleanup:** Review user caches managed by the app and confirm before cleanup. Quit the related app first when possible.
 - **App uninstaller:** Review third-party apps installed for the user or on the Mac and their identifiable related items. Select items individually to move them to Trash. System apps are excluded.
-- **App logs:** View AI Lock's own macOS Unified Logging records. This is not a system-wide log viewer.
 
 | AI processes | App uninstaller |
 | --- | --- |
 | ![AI processes module](screenshots/processes.png) | ![App uninstaller module](screenshots/uninstaller.png) |
-| App logs |  |
-| ![Application log module](screenshots/logs.png) |  |
 
 ### Network activity and diagnostics
 
@@ -93,16 +88,13 @@ If no content appears, click Check Clipboard Access to retry and allow access wh
 
 For privacy, the screenshot crops out recording history and hides the local output path. Recording requires Screen & System Audio Recording permission.
 
-- **Display controls:** Select one or more external displays, or select all, to adjust brightness and speaker volume. Displays must support and enable DDC/CI; some HDMI and dock setups are unsupported. Unidentified control channels are reported as failures.
 - **DockLock:** On multi-display setups, restrict the pointer from crossing an edge away from the target display and return the pointer to the Dock on that display when idle. Real mouse movement cancels a return in progress. Accessibility permission is required.
 - **Menu bar organizer:** Fold less-used menu bar icons to the left of an arrow and expand them on demand. Configure automatic collapse after expansion.
 - **Screen mask:** Show a black visual mask on selected displays while keeping at least one display visible. Press `⌘⌃⇧Esc` to remove all masks. A mask does not turn off a display or prevent macOS or other apps from reading its contents.
 
-| Display controls | DockLock |
+| DockLock | Menu bar organizer |
 | --- | --- |
-| ![Display controls module](screenshots/displays.png) | ![DockLock and screen mask controls](screenshots/docklock.png) |
-| Menu bar organizer |  |
-| ![Menu bar organizer module](screenshots/menu-bar.png) |  |
+| ![DockLock and screen mask controls](screenshots/docklock.png) | ![Menu bar organizer module](screenshots/menu-bar.png) |
 
 ## Permissions and privacy
 

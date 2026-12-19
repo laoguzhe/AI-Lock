@@ -5,8 +5,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 // ============================================================================
-//  屏幕录制 / 显示器控制 / 程序坞锁定 / 菜单栏收纳
-//  录制配置项、DDC 写入、Dock 边缘参数、收纳开关的存取方式保持不变。
+//  屏幕录制 / 程序坞锁定 / 菜单栏收纳
+//  录制配置项、Dock 边缘参数、收纳开关的存取方式保持不变。
 // ============================================================================
 
 // ============================================================================
@@ -454,103 +454,6 @@ private struct RecordingPreview: View {
         .onDisappear {
             player?.pause()
             player = nil
-        }
-    }
-}
-
-// ============================================================================
-// MARK: - 显示器亮度
-// ============================================================================
-
-struct LumenDisplayBrightnessView: View {
-    @ObservedObject private var localizationState = LumenLanguageState.shared
-    @State private var brightness = 70.0
-    @State private var volume = 50.0
-    @State private var displays: [ExternalDisplayDDC.DisplayTarget] = []
-    @State private var selected = Set<CGDirectDisplayID>()
-    @State private var status = ""
-    @State private var applying = false
-
-    var body: some View {
-        let _ = localizationState.revision
-        ModulePage(module: .displayBrightness,
-                   subtitle: status.isEmpty ? "选择外接显示器后调整亮度或音量。" : status,
-                   trailing: {
-                       Button(L10n.text("重新检测")) { rescan() }
-                           .lumenButton(.secondary, icon: "arrow.clockwise").disabled(applying)
-                   },
-                   footer: {
-                       PageFooter(leading: status, tone: .active,
-                                  trailing: [L10n.format("已选择 %{0} / %{1} 块显示器", arguments: [String(selected.count), String(displays.count)])])
-                   },
-                   content: {
-                       ModuleForm(maxWidth: 620) {
-                           VStack(alignment: .leading, spacing: Lumen.Metrics.s3) {
-                               LumenPanel("显示器", code: "DISPLAY") {
-                                   VStack(alignment: .leading, spacing: 10) {
-                                       Toggle(L10n.text("全选"), isOn: Binding(
-                                           get: { !displays.isEmpty && selected == Set(displays.map(\.id)) },
-                                           set: { selected = $0 ? Set(displays.map(\.id)) : [] }
-                                       )).toggleStyle(.checkbox).disabled(applying || displays.isEmpty)
-                                       ForEach(displays) { display in
-                                           Toggle(isOn: Binding(
-                                               get: { selected.contains(display.id) },
-                                               set: { enabled in
-                                                   if enabled { selected.insert(display.id); DisplaySelectionIndicator.flash(display.id) }
-                                                   else { selected.remove(display.id) }
-                                               }
-                                           )) {
-                                               Label(display.name + " · " + String(display.id), systemImage: "display")
-                                           }.toggleStyle(.checkbox).disabled(applying)
-                                       }
-                                       if displays.isEmpty { Text(L10n.text("未发现外接显示器。")) }
-                                   }
-                               }
-                               LumenPanel("亮度", code: "DDC / 10") {
-                                   control($brightness, symbol: "sun.max.fill", code: 0x10)
-                               }
-                               LumenPanel("显示器音量", code: "DDC / 62") {
-                                   control($volume, symbol: "speaker.wave.2.fill", code: 0x62)
-                               }
-                               NoticeBar(level: .info, text: "松开滑块后只控制所选显示器。显示器需支持并启用 DDC/CI；音量需要显示器支持扬声器音量命令。无法确认控制通道时会报告失败。")
-                           }
-                       }
-                   })
-        .onAppear { rescan() }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in rescan() }
-    }
-
-    private func control(_ value: Binding<Double>, symbol: String, code: UInt8) -> some View {
-        HStack(spacing: Lumen.Metrics.s3) {
-            Image(systemName: symbol).foregroundStyle(Lumen.Palette.textMuted)
-            Slider(value: value, in: 0...100, step: 1) { editing in
-                if !editing { apply(code, percent: Int(value.wrappedValue)) }
-            }.tint(Lumen.Palette.active).disabled(selected.isEmpty || applying)
-            MonoText(text: "\(Int(value.wrappedValue))%", size: 13).frame(width: 52, alignment: .trailing)
-        }
-    }
-
-    private func rescan() {
-        let previous = displays
-        displays = ExternalDisplayDDC.connectedDisplays().filter { !$0.builtIn }
-        selected.formIntersection(Set(displays.map(\.id)))
-        if previous.isEmpty && selected.isEmpty, let first = displays.first { selected.insert(first.id) }
-        status = displays.isEmpty ? "未发现外接显示器。" : "请选择要控制的显示器。"
-    }
-
-    private func apply(_ code: UInt8, percent: Int) {
-        guard !selected.isEmpty, !applying else { return }
-        let targets = selected
-        applying = true
-        status = "正在发送显示器控制命令…"
-        Task { @MainActor in
-            let result = await Task.detached(priority: .userInitiated) {
-                ExternalDisplayDDC.setControl(code, percent: percent, displayIDs: targets)
-            }.value
-            applying = false
-            guard let result else { status = "当前设备不支持 DDC 控制。"; return }
-            status = "已向 \(result.sent) 块显示器发送命令，\(result.failed) 块失败。"
-            if result.failed > 0 { status += "请检查 DDC/CI、连接方式及显示器支持情况。" }
         }
     }
 }

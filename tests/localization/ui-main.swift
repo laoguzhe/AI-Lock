@@ -20,7 +20,7 @@ let help = DelayedHelpButton(title: "刷新", target: nil, action: nil)
 let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
 defer { try? FileManager.default.removeItem(at: root) }
 let history = ClipboardHistory(fileURL: root.appendingPathComponent("history.bin"), defaults: UserDefaults(suiteName: UUID().uuidString)!, pasteboard: .withUniqueName(), keyProvider: { SymmetricKey(size: .bits256) })
-let modules: [DashboardWindow.Module] = [.menuBarOrganizer, .files, .processes, .network, .networkDiagnostics, .clipboard, .logs, .settings, .preferences, .dockLock, .search, .cacheCleaner, .uninstaller, .launcher, .screenRecorder, .displayBrightness]
+let modules: [DashboardWindow.Module] = [.menuBarOrganizer, .files, .processes, .network, .networkDiagnostics, .clipboard, .settings, .preferences, .dockLock, .search, .uninstaller, .launcher, .screenRecorder]
 let controllers = modules.map { DashboardWindow(module: $0, registerServices: false, clipboardHistory: history) }
 let originalViews = controllers.map { $0.window!.contentView! }
 func accessibleStrings(_ element: Any, depth: Int = 0) -> [String] {
@@ -80,10 +80,10 @@ for english in [true, false, true] {
         window.orderFrontRegardless()
         window.contentView?.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.15))
-        precondition(window.title == (modules[index] == .logs ? L10n.text("AI Lock 应用日志") : L10n.text(modules[index].rawValue)), "Wrong window title for \(modules[index]): \(window.title)")
+        precondition(window.title == L10n.text(modules[index].rawValue), "Wrong window title for \(modules[index]): \(window.title)")
         let labels = accessibleStrings(window.contentView!)
         let chinese = labels.filter { $0.range(of: #"[\u4e00-\u9fff]"#, options: .regularExpression) != nil }
-        if english && modules[index] != .logs && modules[index] != .preferences && modules[index] != .uninstaller && modules[index] != .cacheCleaner {
+        if english && modules[index] != .preferences && modules[index] != .uninstaller {
             if !chinese.isEmpty { try save(window, name: "debug-" + modules[index].rawValue) }
             precondition(chinese.isEmpty, "Chinese UI in \(modules[index]): \(chinese)")
         }

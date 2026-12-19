@@ -41,11 +41,16 @@ final class UninstallerPageModel: ObservableObject {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let extensions = ExtensionUninstaller.scan()
             var collected: [InstalledApplication] = []
-            var seen = Set<String>()
+            var indexByID: [String: Int] = [:]
             ApplicationUninstaller.scanIncrementally { batch in
-                // 就地合并，避免列表在增量扫描时反复重排。
-                for app in batch where seen.insert(app.id).inserted {
-                    collected.append(app)
+                // 第二轮批次带回已算好的大小，按 id 就地替换第一轮的占位项。
+                for app in batch {
+                    if let index = indexByID[app.id] {
+                        collected[index] = app
+                    } else {
+                        indexByID[app.id] = collected.count
+                        collected.append(app)
+                    }
                 }
                 let snapshot = collected.sorted {
                     $0.name.localizedStandardCompare($1.name) == .orderedAscending
@@ -270,7 +275,7 @@ struct LumenUninstallerView: View {
                 SearchBox(placeholder: "搜索应用名称或标识", text: $model.search, width: 220)
                 Spacer(minLength: Lumen.Metrics.s2)
                 Text(L10n.format("已选 %{0} 个 · %{1}",
-                                 arguments: [String(model.selected.count), CacheCleaner.formattedSize(model.selectedAppSize)]))
+                                 arguments: [String(model.selected.count), ApplicationUninstaller.formattedSize(model.selectedAppSize)]))
                     .font(Lumen.Typo.caption())
                     .foregroundStyle(Lumen.Palette.textFaint)
                 Button(L10n.text(model.selected.count == model.visibleApps.count ? "取消全选" : "全选")) {
@@ -284,7 +289,7 @@ struct LumenUninstallerView: View {
             } else {
                 Spacer()
                 Text(L10n.format("已选 %{0} 项 · %{1}",
-                                 arguments: [String(model.selectedExtensions.count), CacheCleaner.formattedSize(model.selectedExtensionSize)]))
+                                 arguments: [String(model.selectedExtensions.count), ApplicationUninstaller.formattedSize(model.selectedExtensionSize)]))
                     .font(Lumen.Typo.caption())
                     .foregroundStyle(Lumen.Palette.textFaint)
             }
@@ -361,7 +366,7 @@ struct LumenUninstallerView: View {
                                         .truncationMode(.middle)
                                         .frame(width: 240, alignment: .leading)
 
-                                    MonoText(text: CacheCleaner.formattedSize(item.size), size: 11, color: Lumen.Palette.textMuted)
+                                    MonoText(text: ApplicationUninstaller.formattedSize(item.size), size: 11, color: Lumen.Palette.textMuted)
                                         .frame(width: 76, alignment: .trailing)
 
                                     IconAction(symbol: "folder", help: "在 Finder 中显示") {
@@ -399,7 +404,7 @@ struct LumenUninstallerView: View {
                         }
                         MonoText(text: "\(model.categoryCount(category))", size: 15, weight: .light,
                                  color: model.category == category ? Lumen.Palette.activeInk : Lumen.Palette.text)
-                        Text(CacheCleaner.formattedSize(model.categorySize(category)))
+                        Text(ApplicationUninstaller.formattedSize(model.categorySize(category)))
                             .font(Lumen.Typo.caption())
                             .foregroundStyle(Lumen.Palette.textFaint)
                     }
@@ -454,7 +459,8 @@ private struct AppCard: View {
                         .font(.system(size: 12.5 * Lumen.scale, weight: .medium))
                         .foregroundStyle(Lumen.Palette.text)
                         .lineLimit(1)
-                    MonoText(text: CacheCleaner.formattedSize(app.size), size: 10.5, color: Lumen.Palette.textFaint)
+                    MonoText(text: app.sizeIsCalculated ? ApplicationUninstaller.formattedSize(app.size) : L10n.text("正在计算大小…"),
+                             size: 10.5, color: Lumen.Palette.textFaint)
                     Text(app.bundleID)
                         .font(Lumen.Typo.mono(9.5))
                         .foregroundStyle(Lumen.Palette.textGhost)
@@ -565,14 +571,14 @@ private struct UninstallReviewSheet: View {
         if target.isExtension {
             let size = target.extensions.reduce(0) { $0 + $1.size }
             return L10n.format("共 %{0} 项 · %{1}",
-                               arguments: [String(target.extensions.count), CacheCleaner.formattedSize(size)])
+                               arguments: [String(target.extensions.count), ApplicationUninstaller.formattedSize(size)])
         }
         let appSize = target.apps.reduce(0) { $0 + $1.size }
         let checkedCount = checked.reduce(0) { $0 + $1.count }
         return L10n.format("应用 %{0} · 关联项 %{1} 项 · 合计 %{2}",
-                           arguments: [CacheCleaner.formattedSize(appSize),
+                           arguments: [ApplicationUninstaller.formattedSize(appSize),
                                        String(checkedCount),
-                                       CacheCleaner.formattedSize(appSize + totalRelatedSize)])
+                                       ApplicationUninstaller.formattedSize(appSize + totalRelatedSize)])
     }
 
     private var extensionList: some View {
@@ -592,7 +598,7 @@ private struct UninstallReviewSheet: View {
                                 .truncationMode(.middle)
                         }
                         Spacer(minLength: Lumen.Metrics.s2)
-                        MonoText(text: CacheCleaner.formattedSize(item.size), size: 11, color: Lumen.Palette.textMuted)
+                        MonoText(text: ApplicationUninstaller.formattedSize(item.size), size: 11, color: Lumen.Palette.textMuted)
                     }
                     .padding(.horizontal, 14)
                     .frame(height: 40)
@@ -603,7 +609,7 @@ private struct UninstallReviewSheet: View {
     }
 
     private func applicationSection(index: Int, app: InstalledApplication) -> some View {
-        LumenPanel(app.name, code: CacheCleaner.formattedSize(app.size), padding: 0) {
+        LumenPanel(app.name, code: ApplicationUninstaller.formattedSize(app.size), padding: 0) {
             VStack(spacing: 0) {
                 HStack(spacing: Lumen.Metrics.s3) {
                     AppGlyph(name: app.name, image: NSWorkspace.shared.icon(forFile: app.url.path), size: 20)
@@ -644,7 +650,7 @@ private struct UninstallReviewSheet: View {
                                 .truncationMode(.middle)
                                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                            MonoText(text: CacheCleaner.formattedSize(item.size), size: 10.5, color: Lumen.Palette.textFaint)
+                            MonoText(text: ApplicationUninstaller.formattedSize(item.size), size: 10.5, color: Lumen.Palette.textFaint)
                                 .frame(width: 72, alignment: .trailing)
                         }
                         .padding(.horizontal, 14)

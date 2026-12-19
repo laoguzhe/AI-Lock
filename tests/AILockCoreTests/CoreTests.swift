@@ -41,10 +41,10 @@ final class CoreTests: XCTestCase {
         let suite = "ailock.core-tests." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        defaults.set(["文件活动": 3, "应用日志": 8], forKey: "overview.hotkeys")
+        defaults.set(["文件活动": 3, "剪贴板历史": 8], forKey: "overview.hotkeys")
         defaults.set("⌃ Space", forKey: "search.hotkey")
         let settings = AppSettings(defaults: defaults)
-        XCTAssertEqual(settings.moduleHotkeys, ["files": 3, "logs": 8])
+        XCTAssertEqual(settings.moduleHotkeys, ["files": 3, "clipboard": 8])
         XCTAssertEqual(settings.searchHotkey, .controlSpace)
         settings.moduleHotkeys = ["network": 4]
         XCTAssertEqual(AppSettings(defaults: defaults).moduleHotkeys, ["network": 4])
@@ -159,11 +159,11 @@ final class CoreTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(1, forKey: "ailock.settings.schemaVersion")
-        defaults.set("应用日志,文件活动,应用日志", forKey: "overview.visibleModules")
+        defaults.set("剪贴板历史,文件活动,剪贴板历史", forKey: "overview.visibleModules")
         defaults.set("文件活动,网络活动", forKey: "overview.moduleOrder")
         defaults.set(13.0, forKey: "overview.fontSize")
         let settings = AppSettings(defaults: defaults)
-        XCTAssertEqual(settings.visibleModuleIDs, ["logs", "files"])
+        XCTAssertEqual(settings.visibleModuleIDs, ["clipboard", "files"])
         XCTAssertEqual(settings.orderedModuleIDs, ["files", "network"])
         XCTAssertEqual(settings.fontScale, 1)
         settings.visibleModuleIDs = []

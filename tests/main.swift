@@ -474,20 +474,6 @@ RunLoop.main.run(until: Date().addingTimeInterval(0.08))
 expect(asyncService.snapshot.cpuUsage == 0.1 && asyncService.snapshot.userCPU == 0, "production-style resource sampling runs off-main and publishes on-main")
 asyncService.stop()
 
-let startupRoot = root.appendingPathComponent("launchagents")
-try FileManager.default.createDirectory(at: startupRoot, withIntermediateDirectories: true)
-try Data("invalid plist".utf8).write(to: startupRoot.appendingPathComponent("broken.plist"))
-let startupPlist: [String: Any] = ["Label": "test.missing", "Program": "/nonexistent/test", "RunAtLoad": true]
-try PropertyListSerialization.data(fromPropertyList: startupPlist, format: .xml, options: 0).write(to: startupRoot.appendingPathComponent("missing.plist"))
-let incompleteStartupPlist: [String: Any] = ["ProgramArguments": [String](), "RunAtLoad": true]
-try PropertyListSerialization.data(fromPropertyList: incompleteStartupPlist, format: .xml, options: 0).write(to: startupRoot.appendingPathComponent("incomplete.plist"))
-let startup = StartupItemInspector.scan(roots: [(startupRoot, "当前用户 LaunchAgent")])
-expect(startup.count == 3 && startup.contains { $0.startupStatus.contains("无法解析") }, "startup inspector keeps malformed configuration visible")
-expect(startup.contains { $0.startupStatus.contains("程序不存在") } && startup.allSatisfy { $0.startupStatus.contains("运行状态未知") }, "startup configuration diagnostics do not claim verified running status")
-let incompleteStartup = startup.first { $0.url.lastPathComponent == "incomplete.plist" }!
-expect(incompleteStartup.startupStatus.contains("缺少有效 Label") && incompleteStartup.startupStatus.contains("缺少执行程序"),
-       "startup inspector reports missing label and program")
-
 expect(DirectoryActivityMonitor.classify(UInt32(kFSEventStreamEventFlagKernelDropped)).needsRescan, "dropped directory events explicitly require a rescan")
 expect(DirectoryActivityMonitor.classify(UInt32(kFSEventStreamEventFlagItemCreated)).kind == "创建", "directory events classify creation without claiming content reads")
 let watchRoot = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("tests/.watch-" + UUID().uuidString)

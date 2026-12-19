@@ -141,6 +141,8 @@ struct LumenNetworkView: View {
 
     @ViewBuilder
     private var actions: some View {
+        Button(L10n.text("网络诊断")) { _ = DashboardWindow.open(.networkDiagnostics) }
+            .lumenButton(.secondary, icon: "dot.radiowaves.left.and.right")
         Button(L10n.text(model.paused ? "继续采样" : "暂停采样")) { page.togglePause() }
             .lumenButton(.secondary, icon: model.paused ? "play" : "pause")
     }

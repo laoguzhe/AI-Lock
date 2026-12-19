@@ -17,13 +17,13 @@ enum ModuleCatalog {
     /// 侧栏顺序。这里同时是"模块在界面上的自然顺序"的唯一定义。
     static let groups: [ModuleGroup] = [
         ModuleGroup(id: "monitor", title: "监控", modules: [
-            .cacheCleaner, .processes, .network, .networkDiagnostics
+            .processes, .network
         ]),
         ModuleGroup(id: "tools", title: "工具", modules: [
-            .files, .clipboard, .uninstaller, .logs
+            .files, .clipboard, .uninstaller
         ]),
         ModuleGroup(id: "screen", title: "屏幕", modules: [
-            .screenRecorder, .displayBrightness, .dockLock, .menuBarOrganizer
+            .screenRecorder, .dockLock, .menuBarOrganizer
         ]),
         ModuleGroup(id: "system", title: "系统", modules: [
             .settings, .preferences
@@ -35,16 +35,13 @@ enum ModuleCatalog {
     /// 模块的短标题（侧栏用）
     static func shortTitle(_ module: DashboardWindow.Module) -> String {
         switch module {
-        case .cacheCleaner:       return "系统健康"
         case .processes:          return "AI 进程"
         case .network:            return "网络活动"
         case .networkDiagnostics: return "网络诊断"
         case .files:              return "AI 活动"
         case .clipboard:          return "剪贴板"
         case .uninstaller:        return "卸载与清理"
-        case .logs:               return "应用日志"
         case .screenRecorder:     return "录屏"
-        case .displayBrightness:  return "显示器"
         case .dockLock:           return "程序坞锁定"
         case .menuBarOrganizer:   return "菜单栏收纳"
         case .settings:           return "监控预警"
@@ -55,16 +52,13 @@ enum ModuleCatalog {
 
     static func symbol(_ module: DashboardWindow.Module) -> String {
         switch module {
-        case .cacheCleaner:       return "stethoscope"
         case .processes:          return "cpu"
         case .network:            return "network"
         case .networkDiagnostics: return "dot.radiowaves.left.and.right"
         case .files:              return "sparkles.rectangle.stack"
         case .clipboard:          return "doc.on.clipboard"
         case .uninstaller:        return "shippingbox"
-        case .logs:               return "list.bullet.rectangle"
         case .screenRecorder:     return "record.circle"
-        case .displayBrightness:  return "sun.max"
         case .dockLock:           return "dock.rectangle"
         case .menuBarOrganizer:   return "menubar.rectangle"
         case .settings:           return "bell.badge"
@@ -76,16 +70,13 @@ enum ModuleCatalog {
     /// 模块编号，用于页头 "MODULE 02 / PROCESSES" 这类标识
     static func code(_ module: DashboardWindow.Module) -> String {
         switch module {
-        case .cacheCleaner:       return "SYS-01"
         case .processes:          return "PRO-02"
         case .network:            return "NET-03"
         case .networkDiagnostics: return "NET-04"
         case .files:              return "FILE-05"
         case .clipboard:          return "CLP-06"
         case .uninstaller:        return "UNI-07"
-        case .logs:               return "LOG-09"
         case .screenRecorder:     return "REC-10"
-        case .displayBrightness:  return "DIS-11"
         case .dockLock:           return "DCK-12"
         case .menuBarOrganizer:   return "MBO-13"
         case .settings:           return "ALT-16"
@@ -101,16 +92,13 @@ enum ModuleCatalog {
 
     static func englishName(_ module: DashboardWindow.Module) -> String {
         switch module {
-        case .cacheCleaner:       return "System Health"
         case .processes:          return "AI Processes"
         case .network:            return "Network Activity"
         case .networkDiagnostics: return "Net Diagnostics"
         case .files:              return "AI Activity"
         case .clipboard:          return "Clipboard"
         case .uninstaller:        return "Uninstaller"
-        case .logs:               return "Application Log"
         case .screenRecorder:     return "Screen Recorder"
-        case .displayBrightness:  return "Displays"
         case .dockLock:           return "DockLock"
         case .menuBarOrganizer:   return "Menu Bar"
         case .settings:           return "Alerts"
@@ -191,7 +179,7 @@ struct LumenSidebar: View {
                         ForEach(group.modules, id: \.rawValue) { module in
                             SidebarItem(
                                 module: module,
-                                selected: module == selection,
+                                selected: module == selection || (module == .network && selection == .networkDiagnostics),
                                 badge: badgeCenter.badges[module.rawValue],
                                 trailingDot: trailingDot(for: module)
                             ) {
