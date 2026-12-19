@@ -17,9 +17,19 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
 
     private override init() { super.init() }
 
+    private static let auditCategory = "ailock.audit"
+    private static let muteAction = "ailock.audit.mute"
+
     func start() {
-        UNUserNotificationCenter.current().delegate = self
-        UNUserNotificationCenter.current().getNotificationSettings { settings in
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        // One action shows as a button on the banner. The event has already happened, so there is nothing to allow or block.
+        center.setNotificationCategories([UNNotificationCategory(
+            identifier: Self.auditCategory,
+            actions: [UNNotificationAction(identifier: Self.muteAction, title: L10n.text("不再提醒"), options: [])],
+            intentIdentifiers: [], options: []
+        )])
+        center.getNotificationSettings { settings in
             log("通知权限状态：\(settings.authorizationStatus.rawValue)")
         }
     }
@@ -46,13 +56,15 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
     }
 
     private var lastAuditAlert: [String: Date] = [:]
+    /// Agents repeat routine actions every minute or so; one banner per tool and action in this window is enough.
+    private let auditRepeatInterval: TimeInterval = 600
 
     // Called on the main queue only for newly delivered, deduplicated events. Answered prompts are not repeated,
     // and suspicious-but-common actions (an agent reading .env) stay on the activity page instead of interrupting.
     func reportAudit(_ records: [FileAuditRecord]) {
         guard auditEnabled else { return }
         let now = Date()
-        lastAuditAlert = lastAuditAlert.filter { now.timeIntervalSince($0.value) < 30 }
+        lastAuditAlert = lastAuditAlert.filter { now.timeIntervalSince($0.value) < auditRepeatInterval }
         for record in records {
             guard let threat = record.threat else { continue }
             let headline: String
@@ -65,6 +77,7 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
                 headline = "发现 AI 危险操作"
             }
             let tool = record.aiTool
+            guard !AuditExtensionClient.shared.notificationsMuted(tool: tool, title: threat.title) else { continue }
             let key = tool + "|" + threat.title + "|" + headline
             guard lastAuditAlert[key] == nil else { continue }
             lastAuditAlert[key] = now
@@ -73,6 +86,8 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
             content.subtitle = tool + " · " + L10n.text(threat.title)
             content.body = L10n.text(threat.risk)
             content.sound = .default
+            content.categoryIdentifier = Self.auditCategory
+            content.userInfo = ["tool": tool, "threat": threat.title]
             UNUserNotificationCenter.current().add(UNNotificationRequest(
                 identifier: "ailock.audit.\(UUID().uuidString)", content: content, trigger: nil
             )) { error in
@@ -110,8 +125,20 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
-        if response.notification.request.identifier.hasPrefix("ailock.audit.") {
+        let request = response.notification.request
+        guard request.identifier.hasPrefix("ailock.audit.") else { completionHandler(); return }
+        switch response.actionIdentifier {
+        case Self.muteAction:
+            guard let tool = request.content.userInfo["tool"] as? String, let title = request.content.userInfo["threat"] as? String else { break }
+            DispatchQueue.main.async { AuditExtensionClient.shared.muteNotifications(tool: tool, title: title) }
+            center.getDeliveredNotifications { delivered in
+                center.removeDeliveredNotifications(withIdentifiers: delivered.filter {
+                    $0.request.content.userInfo["tool"] as? String == tool && $0.request.content.userInfo["threat"] as? String == title
+                }.map(\.request.identifier))
+            }
+        case UNNotificationDefaultActionIdentifier:
             DispatchQueue.main.async { _ = DashboardWindow.open(.files) }
+        default: break
         }
         completionHandler()
     }

@@ -501,7 +501,7 @@ struct LumenAIAuditSettingsView: View {
             LumenPanel("总是允许的操作", code: "ALLOW LIST") {
                 VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
                     if audit.alwaysAllowed.isEmpty {
-                        Text(L10n.text("还没有设为总是允许的操作。在询问弹窗里点「总是允许」后会出现在这里。"))
+                        Text(L10n.text("还没有设为总是允许或不再提醒的操作。在询问弹窗里点「总是允许」，或在通知上点「不再提醒」后会出现在这里。"))
                             .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
                             .fixedSize(horizontal: false, vertical: true)
                     } else {
@@ -509,11 +509,13 @@ struct LumenAIAuditSettingsView: View {
                             HStack(spacing: Lumen.Metrics.s3) {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(rule.tool + " · " + L10n.text(rule.title)).font(Lumen.Typo.dense())
-                                    Text(rule.rule).font(Lumen.Typo.mono(10)).foregroundStyle(Lumen.Palette.textFaint)
-                                        .lineLimit(1).truncationMode(.middle)
+                                    if !rule.rule.isEmpty {
+                                        Text(rule.rule).font(Lumen.Typo.mono(10)).foregroundStyle(Lumen.Palette.textFaint)
+                                            .lineLimit(1).truncationMode(.middle)
+                                    }
                                 }
                                 Spacer()
-                                Button(L10n.text("恢复询问")) { audit.removeAlwaysAllow(rule) }
+                                Button(L10n.text(rule.rule.isEmpty ? "恢复提醒" : "恢复询问")) { audit.removeAlwaysAllow(rule) }
                                     .lumenButton(.secondary, compact: true)
                             }
                         }

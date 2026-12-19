@@ -218,10 +218,11 @@ final class ProcessTelemetryClient: ObservableObject {
 /// the extension still asks, and the app answers at once without showing the prompt.
 struct AuditAllowRule: Codable, Equatable, Identifiable {
     let tool: String
+    /// The protection rule a prompt was answered under; empty for an after-the-fact notification the user silenced.
     let rule: String
     /// The plain-language action shown in Settings ("访问你的 SSH 密钥").
     let title: String
-    var id: String { tool + "\n" + rule }
+    var id: String { tool + "\n" + rule + "\n" + title }
 }
 
 /// Connects only after an explicit UI action. Both peers require the same Team ID.
@@ -375,6 +376,16 @@ final class AuditExtensionClient: ObservableObject {
 
     private func allowsAlways(_ prompt: AuditPrompt) -> Bool {
         alwaysAllowed.contains { $0.tool == prompt.application && $0.rule == prompt.rule }
+    }
+
+    /// Actions that only reach the user after the fact cannot be allowed or blocked; the user can only stop hearing about them.
+    func muteNotifications(tool: String, title: String) {
+        let rule = AuditAllowRule(tool: tool, rule: "", title: title)
+        if !alwaysAllowed.contains(rule) { alwaysAllowed.append(rule); saveAlwaysAllowed() }
+    }
+
+    func notificationsMuted(tool: String, title: String) -> Bool {
+        alwaysAllowed.contains { $0.tool == tool && $0.rule.isEmpty && $0.title == title }
     }
 
     private func saveAlwaysAllowed() {

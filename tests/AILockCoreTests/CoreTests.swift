@@ -646,6 +646,9 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(ssh.aiTool, "Claude Code")
         XCTAssertEqual(ssh.threatOutcome, .recorded)
         XCTAssertEqual(event("open", path: "/Users/test/project/.env", age: 10).threat?.level, .suspicious)
+        XCTAssertEqual(event("open", path: "/Users/test/Library/Keychains/login.keychain-db", age: 10).threat?.level, .suspicious,
+                       "Every keychain API user opens the file; it must not raise a notification")
+        XCTAssertEqual(event("clone", path: "/Users/test/Library/Keychains/login.keychain-db", age: 10).threat?.level, .high, "Copying the file out is the offline attack")
         XCTAssertEqual(event("listing", path: "/Users/test/.ssh", age: 10).threat?.title, "查看密钥文件夹里有什么", "The behaviour wins over the folder it touched")
         XCTAssertEqual(event("auth", path: "/Users/test/.gnupg/S.gpg-agent", age: 10, decision: "denied", authEvent: "uipc_connect").threat?.title, "借用你的密钥代理")
         XCTAssertNil(event("open", path: "/Users/test/project/main.swift", age: 10).threat, "Ordinary files are not threats")

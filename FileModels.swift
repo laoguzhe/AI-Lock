@@ -567,7 +567,12 @@ struct AuditThreat: Equatable {
             return path.contains("/.gnupg")
                 ? AuditThreat(.credentials, .high, "访问你的 GPG 密钥", "GPG 密钥用来签名和解密，被拿走后别人可以冒充你签名或读取加密内容。")
                 : AuditThreat(.credentials, .high, "访问你的 SSH 密钥", "SSH 密钥用来登录服务器和代码仓库，被拿走后别人可以冒充你登录。")
-        case "钥匙串目录"?: return AuditThreat(.credentials, .high, "访问钥匙串", "钥匙串里保存着网站、Wi-Fi 和应用的密码。")
+        case "钥匙串目录"?:
+            // Every program that saves a login or checks a certificate opens these files through the Security
+            // framework, and the passwords inside stay encrypted; a copy of the file is what an offline attack needs.
+            return ["clone", "copyfile"].contains(record.kind)
+                ? AuditThreat(.credentials, .high, "复制钥匙串文件", "拿到钥匙串文件后，别人可以离线破解里面的网站、Wi-Fi 和应用密码。")
+                : AuditThreat(.credentials, .suspicious, "访问钥匙串", "保存登录信息、校验证书时都会打开钥匙串；要读出其他程序的密码，系统通常会再弹窗确认。")
         case "云服务 / 容器凭据目录"?:
             return path.contains("/.docker") || path.contains("/.kube")
                 ? AuditThreat(.credentials, .high, "访问容器与集群凭据", "这些凭据能直接操作你的镜像仓库和 Kubernetes 集群。")
