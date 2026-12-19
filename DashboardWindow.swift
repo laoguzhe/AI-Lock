@@ -45,7 +45,7 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
 
     enum Module: String {
         var displayTitle: String { self == .logs ? "应用日志" : self == .processes ? "AI 进程" : rawValue }
-        case menuBarOrganizer = "菜单栏收纳", files = "AI 活动", processes = "进程管理", network = "网络活动", networkDiagnostics = "网络诊断", logs = "系统日志", clipboard = "剪贴板历史", settings = "监控预警", preferences = "设置", dockLock = "DockLock", search = "快速文件搜索", cacheCleaner = "系统健康检查", uninstaller = "应用卸载", launchItems = "启动项检查", launcher = "快捷操作", screenRecorder = "录屏工具", displayBrightness = "显示器控制"
+        case menuBarOrganizer = "菜单栏收纳", files = "AI 活动", processes = "进程管理", network = "网络活动", networkDiagnostics = "网络诊断", logs = "系统日志", clipboard = "剪贴板历史", settings = "监控预警", preferences = "设置", dockLock = "DockLock", search = "快速文件搜索", cacheCleaner = "系统健康检查", uninstaller = "应用卸载", launcher = "快捷操作", screenRecorder = "录屏工具", displayBrightness = "显示器控制"
     }
 
     static var dockLockEnabled: Bool { lockController?.enabled ?? (UserDefaults.standard.object(forKey: "dockLock.enabled") as? Bool ?? true) }
@@ -626,146 +626,6 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
         }
     }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-    private weak var launchItemsStatus: NSTextField?
-    @objc private func refreshLaunchItems(_ sender: Any?) {
-        launchItemsStatus?.stringValue = L10n.text("正在读取 plist…")
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let items = StartupItemInspector.scan()
-            DispatchQueue.main.async {
-                self?.launchItemsStatus?.stringValue = L10n.format("发现 %{0} 个配置项目（含异常项）", arguments: [String(describing: items.count)])
-            }
-        }
-    }
-
-
-
-
-
-
-
-    /// Finder can request administrator authorization when the current process
-    /// cannot move a LaunchAgent plist to the user's Trash itself.
-    /// 移入废纸篓失败（通常因权限不足）时改由 Finder 处理，让系统弹出授权。
-    /// 由启动项页面调用，因此不设为 private。
-    static func deleteStartupItemWithFinder(_ url: URL) -> Error? {
-        let escapedPath = url.path
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        let script = NSAppleScript(source: "tell application \"Finder\" to delete POSIX file \"\(escapedPath)\"")
-        guard let script else {
-            return NSError(domain: "StartupItemDeletion", code: 1,
-                           userInfo: [NSLocalizedDescriptionKey: "无法请求 Finder 删除此启动项。请在 Finder 中手动移入废纸篓，并按提示授权。"])
-        }
-        var scriptError: NSDictionary?
-        _ = script.executeAndReturnError(&scriptError)
-        if scriptError == nil { return nil }
-        guard let scriptError else {
-            return NSError(domain: "StartupItemDeletion", code: 1,
-                           userInfo: [NSLocalizedDescriptionKey: "Finder 未能完成删除。请在 Finder 中手动移入废纸篓，并按提示授权。"])
-        }
-        let message = scriptError[NSAppleScript.errorMessage] as? String ?? "Finder 无法删除此启动项。请在 Finder 中手动移入废纸篓，并按提示授权。"
-        return NSError(domain: "StartupItemDeletion", code: scriptError[NSAppleScript.errorNumber] as? Int ?? 1,
-                       userInfo: [NSLocalizedDescriptionKey: message])
-    }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     @objc fileprivate func toggleDisplayPrivacy(_ sender: NSButton) {
         DisplayPrivacyManager.shared.toggle(CGDirectDisplayID(sender.tag))
     }
@@ -851,7 +711,7 @@ struct DashboardOverviewView: View {
     private var scaledFontSize: CGFloat { 13 * uiScale }
     private func industrialTint(_ module: String) -> Color {
         switch module {
-        case "network", "files", "launchItems": return Color(red: 0.19, green: 0.47, blue: 0.64)
+        case "network", "files": return Color(red: 0.19, green: 0.47, blue: 0.64)
         case "clipboard", "dockLock", "systemHealth": return Color(red: 0.20, green: 0.53, blue: 0.49)
         case "processes", "logs", "uninstaller": return Color(red: 0.65, green: 0.43, blue: 0.25)
         default: return Color(red: 0.42, green: 0.48, blue: 0.56)
@@ -865,7 +725,6 @@ struct DashboardOverviewView: View {
         ("菜单栏收纳", "menubar.rectangle", .menuBarOrganizer),
         ("AI 活动", "sparkles.rectangle.stack", .files),
         ("应用卸载", "app.dashed", .uninstaller),
-        ("启动项检查", "rectangle.stack.badge.play", .launchItems),
         ("AI 进程", "cpu", .processes),
         ("网络活动", "network", .network),
         ("网络诊断", "speedometer", .networkDiagnostics),
@@ -1334,8 +1193,7 @@ struct DashboardOverviewView: View {
             .preferences: "设置语言、字体大小和状态栏指标。",
             .search: "搜索并打开本机应用或文件。",
             .cacheCleaner: "扫描用户缓存，分类展示并在确认后清理。",
-            .uninstaller: "卸载应用并预览可识别的用户级残留。",
-            .launchItems: "检查开机登录项和后台启动项目。"
+            .uninstaller: "卸载应用并预览可识别的用户级残留。"
         ]
         return descriptions[module] ?? title
     }
@@ -1843,7 +1701,7 @@ private struct PreferencesWindowView: View {
     }
 
     private func moduleSymbol(_ module: DashboardWindow.Module) -> String {
-        ["DockLock 设置": "dock.rectangle", "快捷操作": "command", "菜单栏收纳": "menubar.rectangle", "AI 活动": "sparkles.rectangle.stack", "应用卸载": "app.dashed", "启动项检查": "rectangle.stack.badge.play", "进程管理": "cpu", "网络活动": "network", "网络诊断": "speedometer", "录屏工具": "record.circle", "显示器控制": "sun.max", "系统日志": "list.bullet.rectangle", "剪贴板历史": "clipboard", "系统健康检查": "stethoscope", "设置": "gearshape"][module.rawValue] ?? "square"
+        ["DockLock 设置": "dock.rectangle", "快捷操作": "command", "菜单栏收纳": "menubar.rectangle", "AI 活动": "sparkles.rectangle.stack", "应用卸载": "app.dashed", "进程管理": "cpu", "网络活动": "network", "网络诊断": "speedometer", "录屏工具": "record.circle", "显示器控制": "sun.max", "系统日志": "list.bullet.rectangle", "剪贴板历史": "clipboard", "系统健康检查": "stethoscope", "设置": "gearshape"][module.rawValue] ?? "square"
     }
 
 
@@ -1885,7 +1743,7 @@ extension Notification.Name {
 }
 
 private extension DashboardWindow.Module {
-    static var allCasesForPreferences: [DashboardWindow.Module] { [.menuBarOrganizer, .files, .uninstaller, .launchItems, .processes, .network, .networkDiagnostics, .displayBrightness, .screenRecorder, .logs, .clipboard, .cacheCleaner] }
+    static var allCasesForPreferences: [DashboardWindow.Module] { [.menuBarOrganizer, .files, .uninstaller, .processes, .network, .networkDiagnostics, .displayBrightness, .screenRecorder, .logs, .clipboard, .cacheCleaner] }
 }
 
 struct ScreenTopologyView: View {
@@ -2360,105 +2218,6 @@ private final class InstalledAppDataSource: NSObject, NSTableViewDataSource, NST
     }
 }
 
-private final class StartupItemDataSource: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
-    var onRepair: ((StartupItem) -> Void)?
-    var onDelete: ((StartupItem) -> Void)?
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
-        guard let table, items.indices.contains(table.clickedRow) else { return }
-        let item = items[table.clickedRow]
-        let repair = NSMenuItem(title: L10n.text("修复建议…"), action: #selector(repairItem(_:)), keyEquivalent: "")
-        repair.target = self; repair.representedObject = item; menu.addItem(repair)
-        let entry = NSMenuItem(title: L10n.text("删除启动项…"), action: #selector(deleteItem(_:)), keyEquivalent: "")
-        entry.target = self
-        entry.representedObject = item
-        menu.addItem(entry)
-    }
-    @objc private func repairItem(_ sender: NSMenuItem) {
-        guard let item = sender.representedObject as? StartupItem else { return }
-        onRepair?(item)
-    }
-    @objc private func deleteItem(_ sender: NSMenuItem) {
-        guard let item = sender.representedObject as? StartupItem else { return }
-        onDelete?(item)
-    }
-    var items: [StartupItem]
-    private weak var table: NSTableView?
-    private var iconCache: [String: NSImage] = [:]
-    init(items: [StartupItem], table: NSTableView) { self.items = items; self.table = table }
-    func reload() { table?.reloadData() }
-    func numberOfRows(in tableView: NSTableView) -> Int { items.count }
-
-    private func icon(for item: StartupItem) -> NSImage? {
-        if let cached = iconCache[item.id] { return cached }
-
-        let programURL = URL(fileURLWithPath: item.program)
-        var icon: NSImage?
-        if item.program.hasPrefix("/"), let appURL = programURL.pathComponents
-            .enumerated()
-            .first(where: { $0.element.hasSuffix(".app") })
-            .map({ URL(fileURLWithPath: NSString.path(withComponents: Array(programURL.pathComponents.prefix($0.offset + 1)))) }),
-           FileManager.default.fileExists(atPath: appURL.path) {
-            icon = NSWorkspace.shared.icon(forFile: appURL.path)
-        }
-
-        if icon == nil, !item.label.isEmpty,
-           let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: item.label) {
-            icon = NSWorkspace.shared.icon(forFile: appURL.path)
-        }
-        if icon == nil, item.program.hasPrefix("/"), FileManager.default.fileExists(atPath: item.program) {
-            icon = NSWorkspace.shared.icon(forFile: item.program)
-        }
-
-        if let icon { iconCache[item.id] = icon }
-        return icon
-    }
-
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard items.indices.contains(row), let column = tableColumn?.identifier.rawValue else { return nil }
-        let item = items[row]
-        if column == "label" {
-            let cell = NSTableCellView()
-            let imageView = NSImageView()
-            imageView.translatesAutoresizingMaskIntoConstraints = false
-            imageView.imageScaling = .scaleProportionallyDown
-            imageView.image = icon(for: item) ?? NSImage(named: NSImage.applicationIconName)
-            let text = NSTextField(labelWithString: item.label)
-            text.translatesAutoresizingMaskIntoConstraints = false
-            text.font = .systemFont(ofSize: 12)
-            text.lineBreakMode = .byTruncatingTail
-            text.usesSingleLineMode = true
-            cell.addSubview(imageView)
-            cell.addSubview(text)
-            cell.imageView = imageView
-            cell.textField = text
-            NSLayoutConstraint.activate([
-                imageView.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4),
-                imageView.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-                imageView.widthAnchor.constraint(equalToConstant: 28),
-                imageView.heightAnchor.constraint(equalToConstant: 28),
-                text.leadingAnchor.constraint(equalTo: imageView.trailingAnchor, constant: 6),
-                text.trailingAnchor.constraint(lessThanOrEqualTo: cell.trailingAnchor, constant: -4),
-                text.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
-            ])
-            return cell
-        }
-        let value: String
-        switch column {
-        case "kind": value = item.kind
-        case "enabled": value = L10n.statusList(item.startupStatus)
-        case "program": value = ["未知", "未验证"].contains(item.program) ? L10n.text(item.program) : item.program
-        default: return nil
-        }
-        let cell = NSTextField(labelWithString: column == "kind" || column == "enabled" ? L10n.text(value) : value); cell.font = .systemFont(ofSize: 12); cell.lineBreakMode = .byTruncatingMiddle
-        return cell
-    }
-}
-
-
-
-
-
 private struct CommandPaletteCommand: Identifiable {
     enum Action { case scanLargeFiles }
     let title: String
@@ -2471,7 +2230,6 @@ private struct CommandPaletteCommand: Identifiable {
         .init(title: L10n.text("打开 AI 活动"), keywords: "AI security file activity 文件", module: .files, action: nil),
         .init(title: L10n.text("打开系统健康检查"), keywords: "health cache 清理 缓存", module: .cacheCleaner, action: nil),
         .init(title: L10n.text("打开应用卸载"), keywords: "uninstall app 卸载 应用", module: .uninstaller, action: nil),
-        .init(title: L10n.text("打开启动项检查"), keywords: "startup login background 后台 登录项", module: .launchItems, action: nil),
         .init(title: L10n.text("打开网络诊断"), keywords: "speed dns ping route 网络测速 诊断", module: .networkDiagnostics, action: nil),
         .init(title: L10n.text("打开录屏工具"), keywords: "screen record capture 录屏 屏幕录制", module: .screenRecorder, action: nil),
         .init(title: L10n.text("打开网络活动"), keywords: "network connection 网络 连接", module: .network, action: nil),
@@ -3148,7 +2906,7 @@ private struct MacHealthView: View {
                                 Label(item.label, systemImage: "exclamationmark.triangle.fill").font(.caption).lineLimit(1)
                             }.buttonStyle(.bordered).help(L10n.statusList(item.startupStatus))
                         }
-                        Button(L10n.text("查看启动配置")) { _ = DashboardWindow.open(.launchItems) }.buttonStyle(.bordered)
+                        Button(L10n.text("系统登录项设置")) { SMAppService.openSystemSettingsLoginItems() }.buttonStyle(.bordered)
                     }
                     panel("磁盘缓存", symbol: "externaldrive.badge.minus", color: .teal) {
                         Text(size(userCacheBytes + systemCacheBytes)).font(.title2.weight(.semibold))
@@ -3984,7 +3742,7 @@ final class QuickActionWindowController: NSWindowController, NSTextFieldDelegate
         ("AI 活动", "AI security files audit", .files), ("AI 进程", "AI process 进程管理", .processes),
         ("网络活动", "network", .network), ("网络诊断", "speed dns ping route 网络测速", .networkDiagnostics), ("录屏工具", "screen recording", .screenRecorder), ("应用日志", "logs", .logs),
         ("系统健康检查", "cache clean", .cacheCleaner), ("应用卸载", "uninstall", .uninstaller),
-        ("启动项检查", "startup", .launchItems), ("设置", "settings preferences", .preferences)
+        ("设置", "settings preferences", .preferences)
     ]
     private enum Target { case item(SearchResult), operation(DashboardWindow.Module), website(URL), command(String), diskAccess, status }
     private struct Entry { let id: String; let title: String; let detail: String; let symbol: String; var image: NSImage? = nil; let target: Target }

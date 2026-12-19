@@ -20,7 +20,7 @@ enum ModuleCatalog {
             .cacheCleaner, .processes, .network, .networkDiagnostics
         ]),
         ModuleGroup(id: "tools", title: "工具", modules: [
-            .files, .clipboard, .uninstaller, .launchItems, .logs
+            .files, .clipboard, .uninstaller, .logs
         ]),
         ModuleGroup(id: "screen", title: "屏幕", modules: [
             .screenRecorder, .displayBrightness, .dockLock, .menuBarOrganizer
@@ -42,7 +42,6 @@ enum ModuleCatalog {
         case .files:              return "AI 活动"
         case .clipboard:          return "剪贴板"
         case .uninstaller:        return "卸载与清理"
-        case .launchItems:        return "启动项"
         case .logs:               return "应用日志"
         case .screenRecorder:     return "录屏"
         case .displayBrightness:  return "显示器"
@@ -63,7 +62,6 @@ enum ModuleCatalog {
         case .files:              return "sparkles.rectangle.stack"
         case .clipboard:          return "doc.on.clipboard"
         case .uninstaller:        return "shippingbox"
-        case .launchItems:        return "bolt.badge.clock"
         case .logs:               return "list.bullet.rectangle"
         case .screenRecorder:     return "record.circle"
         case .displayBrightness:  return "sun.max"
@@ -85,7 +83,6 @@ enum ModuleCatalog {
         case .files:              return "FILE-05"
         case .clipboard:          return "CLP-06"
         case .uninstaller:        return "UNI-07"
-        case .launchItems:        return "STA-08"
         case .logs:               return "LOG-09"
         case .screenRecorder:     return "REC-10"
         case .displayBrightness:  return "DIS-11"
@@ -111,7 +108,6 @@ enum ModuleCatalog {
         case .files:              return "AI Activity"
         case .clipboard:          return "Clipboard"
         case .uninstaller:        return "Uninstaller"
-        case .launchItems:        return "Startup Items"
         case .logs:               return "Application Log"
         case .screenRecorder:     return "Screen Recorder"
         case .displayBrightness:  return "Displays"

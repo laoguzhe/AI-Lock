@@ -393,7 +393,6 @@
 				"SWIFT_OPTIMIZATION_LEVEL" = "-O";
 				"INFOPLIST_KEY_CFBundleDisplayName" = "AI Lock";
 				"INFOPLIST_KEY_NSSystemExtensionUsageDescription" = "When enabled, AI Lock audits file operations in selected directories and filters connections.";
-				"INFOPLIST_KEY_NSAppleEventsUsageDescription" = "When a startup item cannot be removed due to system permissions, AI Lock asks Finder to move the startup item you confirmed to Trash.";
 				"CODE_SIGN_STYLE" = "Automatic";
 				"SDKROOT" = "macosx";
 				"ARCHS" = "arm64";
@@ -461,7 +460,6 @@
 				"SWIFT_OPTIMIZATION_LEVEL" = "-Onone";
 				"INFOPLIST_KEY_CFBundleDisplayName" = "AI Lock";
 				"INFOPLIST_KEY_NSSystemExtensionUsageDescription" = "When enabled, AI Lock audits file operations in selected directories and filters connections.";
-				"INFOPLIST_KEY_NSAppleEventsUsageDescription" = "When a startup item cannot be removed due to system permissions, AI Lock asks Finder to move the startup item you confirmed to Trash.";
 				"CODE_SIGN_STYLE" = "Automatic";
 				"SDKROOT" = "macosx";
 				"ARCHS" = "arm64";

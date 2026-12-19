@@ -200,50 +200,7 @@ struct StartupItem: Identifiable {
     let program: String
     let kind: String
     let startupStatus: String
-    var repairData: Data? = nil
-    var repairAdvice: String = "建议重新安装所属应用或联系开发者检查配置；不要猜测程序路径或修改执行权限。"
     var id: String { url.path }
-}
-
-enum StartupItemRepair {
-    static func quarantine(_ item: StartupItem, backupRoot: URL? = nil, userLaunchRoot: URL? = nil) throws -> URL {
-        let fm = FileManager.default
-        let allowedRoot = userLaunchRoot ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/LaunchAgents")
-        guard item.url.deletingLastPathComponent().standardizedFileURL == allowedRoot.standardizedFileURL,
-              allowedRoot.resolvingSymlinksInPath() == allowedRoot.standardizedFileURL,
-              let expected = item.repairData,
-              try fm.attributesOfItem(atPath: item.url.path)[.type] as? FileAttributeType == .typeRegular,
-              try Data(contentsOf: item.url) == expected else {
-            throw NSError(domain: "StartupItemRepair", code: 1, userInfo: [NSLocalizedDescriptionKey: "配置已变化或不支持自动处理，请重新扫描。"])
-        }
-        if let plist = (try? PropertyListSerialization.propertyList(from: expected, format: nil)) as? [String: Any] {
-            let program = plist["Program"] as? String ?? (plist["ProgramArguments"] as? [String])?.first ?? ""
-            let executable = program.hasPrefix("/") ? program : ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
-                .map { $0 + "/" + program }.first { fm.isExecutableFile(atPath: $0) } ?? program
-            let hasInvalidLabel = (plist["Label"] as? String)?.isEmpty != false
-            let hasInvalidExecutable = program.isEmpty
-                || !fm.fileExists(atPath: executable)
-                || !fm.isExecutableFile(atPath: executable)
-            guard hasInvalidLabel || hasInvalidExecutable else {
-                throw NSError(domain: "StartupItemRepair", code: 3, userInfo: [NSLocalizedDescriptionKey: "启动配置已恢复正常，请重新扫描。"])
-            }
-        }
-        let root = backupRoot ?? fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("AILock/StartupItemBackups", isDirectory: true)
-        let folder = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let backup = folder.appendingPathComponent(item.url.lastPathComponent)
-        try expected.write(to: backup, options: .withoutOverwriting)
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backup.path)
-        try Data(item.url.path.utf8).write(to: folder.appendingPathComponent("original-path.txt"))
-        // Recheck immediately before removal; keep the backup on any failure.
-        guard try fm.attributesOfItem(atPath: item.url.path)[.type] as? FileAttributeType == .typeRegular,
-              try Data(contentsOf: item.url) == expected else {
-            throw NSError(domain: "StartupItemRepair", code: 2, userInfo: [NSLocalizedDescriptionKey: "配置在备份期间发生变化，原文件保留。备份：\(backup.path)"])
-        }
-        try fm.removeItem(at: item.url)
-        return backup
-    }
 }
 
 enum ApplicationUninstaller {
@@ -379,13 +336,7 @@ enum StartupItemInspector {
                     result.append(StartupItem(url: file, label: fallback, program: "未验证", kind: kind, startupStatus: "符号链接配置，未读取 · 运行状态未知")); continue
                 }
                 guard let data = try? Data(contentsOf: file), let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
-                    var item = StartupItem(url: file, label: fallback, program: "未知", kind: kind, startupStatus: "配置无法解析 · 运行状态未知")
-                    if root.standardizedFileURL == home.appendingPathComponent("Library/LaunchAgents").standardizedFileURL,
-                       let data = try? Data(contentsOf: file) {
-                        item.repairData = data
-                        item.repairAdvice = "配置无法解析，可备份后移走；如需恢复，将备份复制回原路径，并通过所属应用重新启用。"
-                    } else { item.repairAdvice = "配置无法读取或解析，请通过所属应用修复；系统配置需管理员处理。" }
-                    result.append(item); continue
+                    result.append(StartupItem(url: file, label: fallback, program: "未知", kind: kind, startupStatus: "配置无法解析 · 运行状态未知")); continue
                 }
                 let args = plist["ProgramArguments"] as? [String] ?? []
                 let label = plist["Label"] as? String ?? fallback
@@ -405,17 +356,7 @@ enum StartupItemInspector {
                 else if plist["MachServices"] != nil || plist["KeepAlive"] is [String: Any] || plist["WatchPaths"] != nil || plist["QueueDirectories"] != nil { trigger = "按需触发" }
                 else { trigger = "手动/其他触发" }
                 let status = ([trigger] + problems + ["运行状态未知"]).joined(separator: " · ")
-                var item = StartupItem(url: file, label: label, program: executable.isEmpty ? "未知" : executable, kind: kind, startupStatus: status)
-                if problems.isEmpty { item.repairAdvice = "未发现配置异常，无需修复。运行状态尚未验证。" }
-                else {
-                    item.repairAdvice = "配置存在异常。确认不再需要时，可一键备份后移走；系统配置请通过所属应用或管理员处理。"
-                    // 自动清理仅支持当前用户的 LaunchAgent；系统级项目仍需人工处理。
-                    if root.standardizedFileURL == home.appendingPathComponent("Library/LaunchAgents").standardizedFileURL
-                        || kind == "当前用户 LaunchAgent" {
-                        item.repairData = data
-                    }
-                }
-                result.append(item)
+                result.append(StartupItem(url: file, label: label, program: executable.isEmpty ? "未知" : executable, kind: kind, startupStatus: status))
             }
         }
         return result.sorted { $0.kind == $1.kind ? $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending : $0.kind < $1.kind }

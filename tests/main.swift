@@ -485,46 +485,8 @@ let startup = StartupItemInspector.scan(roots: [(startupRoot, "当前用户 Laun
 expect(startup.count == 3 && startup.contains { $0.startupStatus.contains("无法解析") }, "startup inspector keeps malformed configuration visible")
 expect(startup.contains { $0.startupStatus.contains("程序不存在") } && startup.allSatisfy { $0.startupStatus.contains("运行状态未知") }, "startup configuration diagnostics do not claim verified running status")
 let incompleteStartup = startup.first { $0.url.lastPathComponent == "incomplete.plist" }!
-expect(incompleteStartup.startupStatus.contains("缺少有效 Label") && incompleteStartup.startupStatus.contains("缺少执行程序") && incompleteStartup.repairData != nil,
-       "incomplete current-user startup entries are enabled for backed-up cleanup")
-let repairBackups = root.appendingPathComponent("startup-backups")
-let incompleteBackup = try StartupItemRepair.quarantine(incompleteStartup, backupRoot: repairBackups, userLaunchRoot: startupRoot)
-let incompleteBackupBytes = try Data(contentsOf: incompleteBackup)
-let expectedIncompleteBackup = try PropertyListSerialization.data(fromPropertyList: incompleteStartupPlist, format: .xml, options: 0)
-expect(incompleteBackupBytes == expectedIncompleteBackup, "one-click cleanup backs up an incomplete startup entry")
-expect(!FileManager.default.fileExists(atPath: incompleteStartup.url.path), "one-click cleanup removes the incomplete entry only after backup")
-
-var repairItem = startup.first { $0.url.lastPathComponent == "broken.plist" }!
-repairItem.repairData = try Data(contentsOf: repairItem.url)
-let saved = try StartupItemRepair.quarantine(repairItem, backupRoot: repairBackups, userLaunchRoot: startupRoot)
-let backupBytes = try Data(contentsOf: saved)
-expect(backupBytes == repairItem.repairData!, "startup repair preserves exact configuration backup")
-expect(!FileManager.default.fileExists(atPath: repairItem.url.path), "startup repair removes original only after backup")
-let restorationPath = try String(contentsOf: saved.deletingLastPathComponent().appendingPathComponent("original-path.txt"))
-expect(restorationPath == repairItem.url.path, "startup repair records restoration path")
-try Data("changed".utf8).write(to: repairItem.url)
-do {
-    _ = try StartupItemRepair.quarantine(repairItem, backupRoot: repairBackups, userLaunchRoot: startupRoot)
-    expect(false, "changed configuration must not be removed")
-} catch { expect(FileManager.default.fileExists(atPath: repairItem.url.path), "startup repair refuses changed configuration") }
-try FileManager.default.removeItem(at: repairItem.url)
-try FileManager.default.createSymbolicLink(at: repairItem.url, withDestinationURL: saved)
-do {
-    _ = try StartupItemRepair.quarantine(repairItem, backupRoot: repairBackups, userLaunchRoot: startupRoot)
-    expect(false, "symlink configuration must not be removed")
-} catch { expect(FileManager.default.fileExists(atPath: saved.path), "startup repair refuses symlink configuration") }
-
-let recoveredProgram = root.appendingPathComponent("recovered-program")
-try Data("restored".utf8).write(to: recoveredProgram)
-try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: recoveredProgram.path)
-let recoveredConfig = startupRoot.appendingPathComponent("recovered.plist")
-let recoveredBytes = try PropertyListSerialization.data(fromPropertyList: ["Label": "test.recovered", "Program": recoveredProgram.path], format: .xml, options: 0)
-try recoveredBytes.write(to: recoveredConfig)
-let recoveredItem = StartupItem(url: recoveredConfig, label: "test.recovered", program: recoveredProgram.path, kind: "测试", startupStatus: "程序不存在", repairData: recoveredBytes)
-do {
-    _ = try StartupItemRepair.quarantine(recoveredItem, backupRoot: repairBackups, userLaunchRoot: startupRoot)
-    expect(false, "recovered executable must cancel cleanup")
-} catch { expect(FileManager.default.fileExists(atPath: recoveredConfig.path), "startup repair preserves configuration when executable recovers") }
+expect(incompleteStartup.startupStatus.contains("缺少有效 Label") && incompleteStartup.startupStatus.contains("缺少执行程序"),
+       "startup inspector reports missing label and program")
 
 expect(DirectoryActivityMonitor.classify(UInt32(kFSEventStreamEventFlagKernelDropped)).needsRescan, "dropped directory events explicitly require a rescan")
 expect(DirectoryActivityMonitor.classify(UInt32(kFSEventStreamEventFlagItemCreated)).kind == "创建", "directory events classify creation without claiming content reads")

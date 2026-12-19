@@ -24,7 +24,7 @@ if CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "feature-fixes
                                  width: 1120, height: 740), display: true)
         RunLoop.main.run(until: Date().addingTimeInterval(0.1))
         let expected = original.frame
-        for module in [DashboardWindow.Module.screenRecorder, .settings, .launchItems, .networkDiagnostics, .displayBrightness] {
+        for module in [DashboardWindow.Module.screenRecorder, .settings, .networkDiagnostics, .displayBrightness] {
             let next = DashboardWindow.open(module).window!
             RunLoop.main.run(until: Date().addingTimeInterval(0.1))
             precondition(next.frame == expected, "Module switching must preserve location and size: " + module.rawValue + " expected \(expected) got \(next.frame)")
@@ -186,7 +186,7 @@ if CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "appearance" {
         else { defaults.removeObject(forKey: "appearance.mode") }
     }
     defaults.set("dark", forKey: "appearance.mode")
-    let modules: [DashboardWindow.Module] = [.files, .processes, .network, .clipboard, .logs, .settings, .search, .launcher, .cacheCleaner, .uninstaller, .launchItems]
+    let modules: [DashboardWindow.Module] = [.files, .processes, .network, .clipboard, .logs, .settings, .search, .launcher, .cacheCleaner, .uninstaller]
     let controllers = modules.map { DashboardWindow(module: $0, registerServices: false, clipboardHistory: history) }
     let originalViews = controllers.map { $0.window!.contentView! }
     for mode in ["light", "dark", "light", "system"] {
