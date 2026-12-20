@@ -16,7 +16,7 @@ defaults.set(false, forKey: keys[0])
 let label = LocalizedLabel(labelWithString: "监控预警")
 let button = LocalizedButton(checkboxWithTitle: "暂停采集", target: nil, action: nil)
 let help = DelayedHelpButton(title: "刷新", target: nil, action: nil)
-let modules: [DashboardWindow.Module] = [.menuBarOrganizer, .files, .network, .networkDiagnostics, .preferences, .dockLock, .search, .launcher]
+let modules: [DashboardWindow.Module] = [.files, .network, .networkDiagnostics, .preferences, .search, .launcher]
 let controllers = modules.map { DashboardWindow(module: $0, registerServices: false) }
 let originalViews = controllers.map { $0.window!.contentView! }
 func accessibleStrings(_ element: Any, depth: Int = 0) -> [String] {
@@ -49,7 +49,7 @@ for english in [true, false, true] {
     NotificationCenter.default.post(name: L10n.changed, object: nil)
     RunLoop.main.run(until: Date().addingTimeInterval(0.1))
     precondition(L10n.text("程序坞锁定") == (english ? "Dock Lock" : "程序坞锁定"))
-    precondition(L10n.format("已遮罩 %{0} / %{1} 块", arguments: ["1", "2"]) == (english ? "1 of 2 displays covered" : "已遮罩 1 / 2 块"))
+    precondition(L10n.text("快捷工具") == (english ? "Quick Tools" : "快捷工具"))
     precondition(L10n.text("中文用户内容保持原样") == "中文用户内容保持原样", "Unknown user content must not be translated")
     let quickSearch = editableField(quickActions.window!.contentView!)!
     quickSearch.stringValue = "https://example.com"

@@ -30,7 +30,7 @@ struct LumenPreferencesView: View {
     private static let groups: [(String, [String])] = [
         ("常规", ["通用", "快捷键", "首页图标"]),
         ("监控", ["预警阈值", "AI 活动", "系统扩展"]),
-        ("桌面", ["程序坞锁定", "菜单栏收纳"]),
+        ("快捷工具", ["程序坞锁定", "菜单栏收纳"]),
         ("系统", ["关于"])
     ]
 
@@ -143,7 +143,7 @@ struct LumenPreferencesView: View {
         case "AI 活动": LumenAIAuditSettingsView()
         case "系统扩展": ExtensionSettingsView()
         case "程序坞锁定": dockLockSection
-        case "菜单栏收纳": LumenMenuBarOrganizerView()
+        case "菜单栏收纳": menuBarSection
         case "关于": aboutSection
         default: generalSection
         }
@@ -400,10 +400,20 @@ struct LumenPreferencesView: View {
         LumenAlertsThresholdsView()
     }
 
-    // ---------------------------------------------------------------- DockLock
+    // ---------------------------------------------------------------- 快捷工具
 
     private var dockLockSection: some View {
-        LumenDockLockView()
+        VStack(alignment: .leading, spacing: 0) {
+            sectionTitle("程序坞锁定", "多显示器时把程序坞固定在选定的屏幕上，避免它跟着指针跑到别的屏幕。")
+            LumenDockLockView()
+        }
+    }
+
+    private var menuBarSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            sectionTitle("菜单栏收纳", "把不常用的菜单栏图标折叠到箭头左侧，让菜单栏保持整洁。")
+            LumenMenuBarOrganizerView()
+        }
     }
 
     // ---------------------------------------------------------------- 关于

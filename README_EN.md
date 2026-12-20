@@ -67,15 +67,16 @@ The screenshot shows File Activity before Endpoint Security is connected and Age
 
 File activity requires the relevant permissions. See the [extension notes](extensions/README.md) for extension status and limitations.
 
-### Dock, menu bar, and displays
+### Quick tools
+
+Configure these in Settings › Quick Tools, or switch them on and off from the menu bar popover.
 
 - **DockLock:** On multi-display setups, restrict the pointer from crossing an edge away from the target display and return the pointer to the Dock on that display when idle. Real mouse movement cancels a return in progress. Accessibility permission is required.
 - **Menu bar organizer:** Fold less-used menu bar icons to the left of an arrow and expand them on demand. Configure automatic collapse after expansion.
-- **Screen mask:** Show a black visual mask on selected displays while keeping at least one display visible. Press `⌘⌃⇧Esc` to remove all masks. A mask does not turn off a display or prevent macOS or other apps from reading its contents.
 
 | DockLock | Menu bar organizer |
 | --- | --- |
-| ![DockLock and screen mask controls](screenshots/docklock.png) | ![Menu bar organizer module](screenshots/menu-bar.png) |
+| ![DockLock settings](screenshots/docklock.png) | ![Menu bar organizer settings](screenshots/menu-bar.png) |
 
 ## Permissions and privacy
 

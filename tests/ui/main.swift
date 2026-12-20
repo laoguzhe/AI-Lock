@@ -16,14 +16,14 @@ let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 if CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "feature-fixes" {
     try MainActor.assumeIsolated {
-        let controller = DashboardWindow.open(.dockLock)
+        let controller = DashboardWindow.open(.files)
         let original = controller.window!
         let screen = NSScreen.screens.last!
         original.setFrame(NSRect(x: screen.visibleFrame.minX + 40, y: screen.visibleFrame.minY + 40,
                                  width: 1120, height: 740), display: true)
         RunLoop.main.run(until: Date().addingTimeInterval(0.1))
         let expected = original.frame
-        for module in [DashboardWindow.Module.preferences, .networkDiagnostics, .dockLock] {
+        for module in [DashboardWindow.Module.preferences, .networkDiagnostics, .network] {
             let next = DashboardWindow.open(module).window!
             RunLoop.main.run(until: Date().addingTimeInterval(0.1))
             precondition(next.frame == expected, "Module switching must preserve location and size: " + module.rawValue + " expected \(expected) got \(next.frame)")
@@ -169,7 +169,7 @@ if CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "appearance" {
         else { defaults.removeObject(forKey: "appearance.mode") }
     }
     defaults.set("dark", forKey: "appearance.mode")
-    let modules: [DashboardWindow.Module] = [.files, .network, .preferences, .search, .launcher, .dockLock]
+    let modules: [DashboardWindow.Module] = [.files, .network, .preferences, .search, .launcher]
     let controllers = modules.map { DashboardWindow(module: $0, registerServices: false) }
     let originalViews = controllers.map { $0.window!.contentView! }
     for mode in ["light", "dark", "light", "system"] {
@@ -197,19 +197,12 @@ let controller = DashboardWindow(module: requestedModule, registerServices: fals
 guard let window = controller.window else { fatalError("Missing window") }
 let dockMode = CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "dock"
 if dockMode {
-    let screen = DockLock.ScreenChoice(id: 999, name: "测试显示器", isBuiltin: true, size: "1440×900", bounds: CGRect(x: 0, y: 0, width: 1440, height: 900))
-    window.contentViewController = NSHostingController(rootView: VStack(alignment: .leading, spacing: 18) {
-        Text("DockLock").font(.title2)
-        Text("锁定程序坞在你选择的显示器上。")
-        ScreenTopologyView(screens: [screen], covered: [], toggle: { _ in })
-        Spacer()
-    }.padding(28))
-    let cover = DisplayPrivacyCoverView(frame: CGRect(x: 0, y: 0, width: 200, height: 100))
-    var restored = false; cover.restore = { restored = true }
-    let click = NSEvent.mouseEvent(with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
-    precondition(cover.acceptsFirstMouse(for: click), "Black cover must accept the first restoring click")
-    cover.mouseDown(with: click)
-    precondition(restored, "Clicking the black cover must invoke restoration")
+    window.contentViewController = NSHostingController(rootView: ScrollView {
+        VStack(alignment: .leading, spacing: 18) {
+            LumenDockLockView()
+            LumenMenuBarOrganizerView()
+        }.padding(28)
+    })
 }
 let extensionMode = CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "extensions"
 if extensionMode { window.contentViewController = NSHostingController(rootView: ScrollView { ExtensionSettingsView().padding(28) }) }
@@ -242,4 +235,4 @@ rendered.unlockFocus()
 let finalBitmap = NSBitmapImageRep(data: rendered.tiffRepresentation!)!
 try finalBitmap.representation(using: .png, properties: [:])!.write(to: output)
 window.close()
-print("Rendered \(extensionMode ? "系统扩展" : requestedModule.rawValue) page at 980x680")
+print("Rendered \(extensionMode ? "系统扩展" : dockMode ? "快捷工具" : requestedModule.rawValue) page at 980x680")

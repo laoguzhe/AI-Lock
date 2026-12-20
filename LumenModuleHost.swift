@@ -73,11 +73,7 @@ struct LumenModuleContent: View {
             LumenNetworkView()
         case .files:
             LumenFileActivityView()
-        case .dockLock:
-            LumenDockLockView()
-        case .menuBarOrganizer:
-            LumenMenuBarOrganizerView()
-        case .preferences:
+        case .preferences, .dockLock, .menuBarOrganizer:
             LumenPreferencesView()
         case .search, .launcher:
             LumenLauncherPage()

@@ -19,15 +19,15 @@ enum ModuleCatalog {
         ModuleGroup(id: "security", title: "AI 安全", modules: [
             .files, .network
         ]),
-        ModuleGroup(id: "desktop", title: "桌面", modules: [
-            .dockLock, .menuBarOrganizer
-        ]),
         ModuleGroup(id: "system", title: "系统", modules: [
             .preferences
         ])
     ]
 
-    static var all: [DashboardWindow.Module] { groups.flatMap(\.modules) }
+    /// 快捷工具不进侧栏，在「设置 › 快捷工具」里配置；首页弹窗仍以开关卡片出现。
+    static let quickTools: [DashboardWindow.Module] = [.dockLock, .menuBarOrganizer]
+
+    static var all: [DashboardWindow.Module] { groups.flatMap(\.modules) + quickTools }
 
     /// 模块的短标题（侧栏用）
     static func shortTitle(_ module: DashboardWindow.Module) -> String {
@@ -128,7 +128,6 @@ enum AILockLogo {
 
 struct LumenSidebar: View {
     @Binding var selection: DashboardWindow.Module
-    @ObservedObject private var organizer = MenuBarOrganizer.shared
     @ObservedObject private var badgeCenter = ModuleBadgeCenter.shared
 
     var body: some View {
@@ -157,8 +156,7 @@ struct LumenSidebar: View {
                             SidebarItem(
                                 module: module,
                                 selected: module == selection || (module == .network && selection == .networkDiagnostics),
-                                badge: badgeCenter.badges[module.rawValue],
-                                trailingDot: trailingDot(for: module)
+                                badge: badgeCenter.badges[module.rawValue]
                             ) {
                                 selection = module
                             }
@@ -192,25 +190,12 @@ struct LumenSidebar: View {
             }
         }
     }
-
-    /// 常驻状态指示：只在"某个开关正开着"时点亮
-    private func trailingDot(for module: DashboardWindow.Module) -> PillTone? {
-        switch module {
-        case .dockLock:
-            return DashboardWindow.dockLockEnabled ? .active : nil
-        case .menuBarOrganizer:
-            return organizer.enabled ? .active : nil
-        default:
-            return nil
-        }
-    }
 }
 
 private struct SidebarItem: View {
     let module: DashboardWindow.Module
     let selected: Bool
     let badge: String?
-    let trailingDot: PillTone?
     let action: () -> Void
 
     @State private var hovering = false
@@ -230,9 +215,6 @@ private struct SidebarItem: View {
 
                 Spacer(minLength: Lumen.Metrics.s1)
 
-                if let trailingDot {
-                    StatusDot(tone: trailingDot, size: 5)
-                }
                 if let badge {
                     MonoText(text: badge, size: 10, color: selected ? Lumen.Palette.activeInk : Lumen.Palette.textFaint)
                 }
