@@ -3,15 +3,17 @@ import SwiftUI
 
 // ============================================================================
 //  菜单栏总览弹窗
-//  打开即读数：文件审计 + 紧凑资源 + 模块入口。信息密度优先，不做装饰。
+//  按杀毒软件的思路：先给防护结论和今日战果，再列最近的危险操作，然后是功能开关和搜索。
+//  资源读数只留底部一行小字，超过预警阈值时变色。
 // ============================================================================
 
 struct LumenOverviewView: View {
     @ObservedObject private var localizationState = LumenLanguageState.shared
-    @ObservedObject private var language = LumenLanguageState.shared
     @ObservedObject private var monitoring = MonitoringService.shared
     @ObservedObject private var organizer = MenuBarOrganizer.shared
     @ObservedObject private var badgeCenter = ModuleBadgeCenter.shared
+    @ObservedObject private var audit = AuditExtensionClient.shared
+    @ObservedObject private var extensions = SystemExtensionController.shared
 
     @AppStorage("overview.fontScale.v1") private var fontSize = 1.0
     @AppStorage("overview.language") private var selectedEnglish = false
@@ -22,9 +24,7 @@ struct LumenOverviewView: View {
     @State private var searchResults: [SearchResult] = []
     @State private var needsDiskAccess = false
     @State private var dockLockEnabled = DashboardWindow.dockLockEnabled
-    @State private var editing = false
     @State private var dragging: String?
-    @FocusState private var searchFocused: Bool
 
     private var snapshot: SystemSnapshot { monitoring.snapshot }
     private let search = QuickSearch.shared
@@ -32,13 +32,27 @@ struct LumenOverviewView: View {
 
     var body: some View {
         let _ = localizationState.revision
-        let _ = language.revision
-        VStack(alignment: .leading, spacing: 0) {
-            topBar
-            AuditSummaryCard().padding(.horizontal, 15).padding(.top, 9)
-            resourceMeters
-            moduleGrid
-            bottomBar
+        let stats = AuditThreatStats(audit.incidents)
+        let verdict = AIProtectionVerdict.current(stats, audit: audit, extensions: extensions)
+        VStack(spacing: 0) {
+            VStack(spacing: 0) {
+                topBar
+                hero(verdict)
+            }
+            .background(LinearGradient(colors: [verdict.colors.wash, verdict.colors.wash.opacity(0)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing))
+            .hairlineBottom()
+
+            VStack(alignment: .leading, spacing: 12) {
+                statsPanel(stats)
+                recentSection
+                if !featureModules.isEmpty { featureSection }
+                footer
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+            .padding(.bottom, 10)
+            .background(Lumen.Palette.sunken)
         }
         .frame(width: 392)
         .background(Lumen.Palette.raised)
@@ -53,12 +67,20 @@ struct LumenOverviewView: View {
         CGFloat(fontSize > 3 ? fontSize / 13 : fontSize)
     }
 
+    private func open(_ module: DashboardWindow.Module) {
+        _ = DashboardWindow.open(module)
+    }
+
     // ---------------------------------------------------------------- 顶栏
 
     private var topBar: some View {
-        HStack(spacing: 9) {
-            StatusDot(tone: alertLevel, size: 6)
-            MicroText(alertLevel == .active ? "总览 · 实时" : alertSummary)
+        HStack(spacing: 7) {
+            Image(systemName: "lock.shield.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Lumen.Palette.active)
+            Text("AI Lock")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Lumen.Palette.text)
             Spacer(minLength: 0)
             Button {
                 followSystemLanguage = false
@@ -88,35 +110,257 @@ struct LumenOverviewView: View {
         }
         .padding(.horizontal, 15)
         .frame(height: 40)
-        .hairlineBottom()
     }
 
-    private var alertLevel: PillTone {
-        let active = alerts.evaluate(snapshot)
-        if active.isEmpty { return .active }
-        if active.contains(.disk) || active.contains(.cpu) { return .danger }
-        return .caution
+    // ---------------------------------------------------------------- 防护结论
+
+    private func hero(_ verdict: AIProtectionVerdict) -> some View {
+        HStack(alignment: .center, spacing: 14) {
+            ShieldBadge(symbol: verdict.symbol, ink: verdict.colors.ink)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verdict.title)
+                    .font(.system(size: 16 * Lumen.scale, weight: .semibold))
+                    .foregroundStyle(Lumen.Palette.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(verdict.detail)
+                    .font(.system(size: 11 * Lumen.scale))
+                    .foregroundStyle(Lumen.Palette.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 10) {
+                    if let action = verdict.action {
+                        Button(action.title, action: action.run)
+                            .lumenButton(.primary, compact: true)
+                            .disabled(extensions.busy)
+                    } else {
+                        Button(L10n.text("查看详情")) { open(.files) }
+                            .lumenButton(.secondary, compact: true)
+                    }
+                    if audit.active && audit.protection.mode != .off {
+                        Text(L10n.format("防护方式：%{0}", arguments: [L10n.text(audit.protection.mode.title)]))
+                            .font(.system(size: 10.5 * Lumen.scale))
+                            .foregroundStyle(Lumen.Palette.textFaint)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.top, 4)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 4)
+        .padding(.bottom, 16)
     }
 
-    private var alertSummary: String {
-        let active = alerts.evaluate(snapshot)
-        let names = active.map { metric -> String in
-            switch metric {
-            case .cpu: return L10n.text("处理器")
-            case .memory: return L10n.text("内存")
-            case .disk: return L10n.text("磁盘")
-            case .network: return L10n.text("网络")
-            case .swap: return L10n.text("交换空间")
-            case .battery: return L10n.text("电池")
-            case .thermal: return L10n.text("温度")
-            case .camera: return L10n.text("摄像头")
-            case .microphone: return L10n.text("麦克风")
+    // ---------------------------------------------------------------- 今日统计
+
+    private func statsPanel(_ stats: AuditThreatStats) -> some View {
+        Button { open(.files) } label: {
+            HStack(spacing: 0) {
+                statCell("今日危险操作", stats.today.total, symbol: "exclamationmark.triangle.fill", tint: Lumen.Palette.danger, ink: Lumen.Palette.dangerInk)
+                statDivider
+                statCell("今日已拦截", stats.today.blocked, symbol: "hand.raised.fill", tint: Lumen.Palette.active, ink: Lumen.Palette.activeInk)
+                statDivider
+                statCell("今日已放行", stats.today.allowed, symbol: "arrow.right.circle.fill", tint: Lumen.Palette.caution, ink: Lumen.Palette.cautionInk)
+                statDivider
+                statCell("近 7 天", stats.week.total, symbol: "calendar", tint: Lumen.Palette.textFaint, ink: Lumen.Palette.text)
+            }
+            .padding(.vertical, 11)
+            .lumenPanel(radius: 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var statDivider: some View {
+        Rectangle().fill(Lumen.Palette.hairlineSoft).frame(width: 1, height: 30)
+    }
+
+    private func statCell(_ label: String, _ value: Int, symbol: String, tint: Color, ink: Color) -> some View {
+        VStack(spacing: 4) {
+            Text(String(value))
+                .font(.system(size: 20 * Lumen.scale, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(value > 0 ? ink : Lumen.Palette.text)
+            HStack(spacing: 3) {
+                Image(systemName: symbol)
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(tint)
+                Text(L10n.text(label))
+                    .foregroundStyle(Lumen.Palette.textMuted)
+            }
+            .font(.system(size: 10 * Lumen.scale))
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 4)
+    }
+
+    // ---------------------------------------------------------------- 最近的危险操作
+
+    private var recentSection: some View {
+        let recent = Array(audit.incidents.prefix(3))
+        return VStack(alignment: .leading, spacing: 6) {
+            sectionHeader("最近的危险操作") {
+                Button { open(.files) } label: {
+                    HStack(spacing: 2) {
+                        Text(L10n.text("全部记录"))
+                        Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
+                    }
+                    .font(.system(size: 10.5 * Lumen.scale))
+                    .foregroundStyle(Lumen.Palette.textMuted)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            VStack(spacing: 0) {
+                if recent.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.shield.fill")
+                            .foregroundStyle(Lumen.Palette.active)
+                        Text(L10n.text("近 7 天没有发现 AI 危险操作"))
+                            .foregroundStyle(Lumen.Palette.textMuted)
+                        Spacer(minLength: 0)
+                    }
+                    .font(.system(size: 11.5 * Lumen.scale))
+                    .padding(.horizontal, 12)
+                    .frame(height: 40)
+                } else {
+                    ForEach(Array(recent.enumerated()), id: \.element.id) { index, incident in
+                        OverviewIncidentRow(incident: incident) { open(.files) }
+                            .overlay(alignment: .top) {
+                                if index > 0 {
+                                    Rectangle().fill(Lumen.Palette.hairlineSoft).frame(height: 1).padding(.leading, 34)
+                                }
+                            }
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .lumenPanel(radius: 10)
+        }
+    }
+
+    private func sectionHeader<Trailing: View>(_ title: String, @ViewBuilder trailing: () -> Trailing) -> some View {
+        HStack {
+            Text(L10n.text(title))
+                .font(.system(size: 11.5 * Lumen.scale, weight: .semibold))
+                .foregroundStyle(Lumen.Palette.text)
+            Spacer(minLength: 0)
+            trailing()
+        }
+        .padding(.horizontal, 2)
+    }
+
+    // ---------------------------------------------------------------- 功能
+
+    private var featureSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            sectionHeader("功能") { EmptyView() }
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 2), spacing: 8) {
+                ForEach(featureModules, id: \.rawValue) { module in
+                    FeatureCard(
+                        module: module,
+                        status: featureStatus(module),
+                        isOn: switchState(module),
+                        badge: module == .files ? nil : badgeCenter.badges[module.rawValue],
+                        action: { handleTap(module) }
+                    )
+                    .onDrag {
+                        dragging = module.rawValue
+                        return NSItemProvider(object: module.rawValue as NSString)
+                    }
+                    .onDrop(of: [.text], delegate: ModuleDropDelegate(
+                        target: module.rawValue,
+                        dragging: $dragging,
+                        order: orderedModuleIDs,
+                        commit: { AppSettings.shared.orderedModuleIDs = $0 }
+                    ))
+                }
             }
         }
-        return names.isEmpty ? L10n.text("总览 · 实时") : L10n.text("留意：") + names.joined(separator: L10n.isEnglish ? ", " : "、")
     }
 
-    // ---------------------------------------------------------------- 搜索
+    private func handleTap(_ module: DashboardWindow.Module) {
+        switch module {
+        case .dockLock:
+            dockLockEnabled = DashboardWindow.toggleDockLock()
+        case .menuBarOrganizer:
+            organizer.toggleEnabled()
+        default:
+            open(module)
+        }
+    }
+
+    private func switchState(_ module: DashboardWindow.Module) -> Bool? {
+        switch module {
+        case .dockLock: return dockLockEnabled
+        case .menuBarOrganizer: return organizer.enabled
+        default: return nil
+        }
+    }
+
+    private func featureStatus(_ module: DashboardWindow.Module) -> (text: String, tone: PillTone) {
+        switch module {
+        case .files:
+            if !audit.active { return ("未运行", .danger) }
+            return audit.protection.mode == .off ? ("防护已关闭", .caution) : ("防护中", .active)
+        case .network:
+            return NetworkActivityRecorder.shared.paused ? ("已暂停记录", .caution) : ("正在记录", .active)
+        case .dockLock:
+            return dockLockEnabled ? ("已开启", .active) : ("未开启", .neutral)
+        case .menuBarOrganizer:
+            return organizer.enabled ? ("已开启", .active) : ("未开启", .neutral)
+        default:
+            return ("", .neutral)
+        }
+    }
+
+    private var orderedModuleIDs: [String] {
+        let known = Set(ModuleCatalog.all.map(\.rawValue))
+        var result = AppSettings.shared.orderedModuleIDs.filter { known.contains($0) }
+        for module in ModuleCatalog.all where !result.contains(module.rawValue) {
+            result.append(module.rawValue)
+        }
+        return result
+    }
+
+    /// 设置已在顶栏，不再占一张卡片。
+    private var featureModules: [DashboardWindow.Module] {
+        // nil = 用户从未配置（默认全显）；空数组 = 用户明确隐藏全部。
+        let visible = Set(AppSettings.shared.visibleModuleIDs ?? ModuleCatalog.all.map(\.rawValue))
+        let byID = Dictionary(uniqueKeysWithValues: ModuleCatalog.all.map { ($0.rawValue, $0) })
+        return orderedModuleIDs.compactMap { visible.contains($0) ? byID[$0] : nil }.filter { $0 != .preferences }
+    }
+
+    // ---------------------------------------------------------------- 搜索与资源
+
+    private var footer: some View {
+        VStack(spacing: 8) {
+            if !query.isEmpty { searchResultsSection }
+            HStack(spacing: 7) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Lumen.Palette.textFaint)
+                TextField(L10n.text("搜索应用、文件或快捷操作"), text: $query)
+                    .textFieldStyle(.plain)
+                    .font(Lumen.Typo.dense())
+                    .onChange(of: query) { _, value in
+                        search.search(value) { results in
+                            searchResults = results
+                            needsDiskAccess = search.requiresFullDiskAccess
+                        }
+                    }
+                    .onSubmit {
+                        if let first = searchResults.first { search.open(first); query = ""; searchResults = [] }
+                    }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .lumenPanel(radius: 8)
+            resourceLine
+        }
+    }
 
     private var searchResultsSection: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -156,38 +400,61 @@ struct LumenOverviewView: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 11)
-        .padding(.bottom, 6)
+        .padding(4)
+        .lumenPanel(radius: 8)
     }
 
-    // ---------------------------------------------------------------- 资源
-
-    private var resourceMeters: some View {
-        HStack(spacing: 9) {
-            metric("处理器", symbol: "cpu", value: String(format: "%.0f%%", snapshot.cpuUsage * 100), warning: snapshot.cpuUsage * 100 >= alerts.threshold(for: .cpu))
-            metric("内存", symbol: "memorychip", value: String(format: "%.0f%%", memoryFraction * 100), warning: memoryAlert)
-            metric("磁盘", symbol: "internaldrive", value: String(format: "%.0f%%", diskFraction * 100), warning: diskLow)
-            networkMetric
+    private var resourceLine: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 10) {
+                metric("处理器", String(format: "%.0f%%", snapshot.cpuUsage * 100), warning: snapshot.cpuUsage * 100 >= alerts.threshold(for: .cpu))
+                metric("内存", String(format: "%.0f%%", memoryFraction * 100), warning: memoryAlert)
+                metric("磁盘", String(format: "%.0f%%", diskFraction * 100), warning: diskLow)
+                networkMetric
+                Spacer(minLength: 0)
+            }
+            if let otherAlerts {
+                Text(otherAlerts).foregroundStyle(Lumen.Palette.cautionInk)
+            }
         }
-        .padding(.horizontal, 15)
-        .padding(.vertical, 7)
-    }
-
-    private func metric(_ title: String, symbol: String, value: String, warning: Bool) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: symbol)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(warning ? Lumen.Palette.danger : Lumen.Palette.textMuted)
-            Text(L10n.text(title))
-                .foregroundStyle(Lumen.Palette.textMuted)
-            Text(value)
-                .monospacedDigit()
-                .foregroundStyle(warning ? Lumen.Palette.danger : Lumen.Palette.text)
-        }
-        .font(.system(size: 11, weight: .medium))
+        .font(.system(size: 10, weight: .medium))
         .lineLimit(1)
-        .minimumScaleFactor(0.75)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .minimumScaleFactor(0.8)
+        .padding(.horizontal, 2)
+    }
+
+    private func metric(_ title: String, _ value: String, warning: Bool) -> some View {
+        HStack(spacing: 3) {
+            Text(L10n.text(title)).foregroundStyle(Lumen.Palette.textFaint)
+            Text(value).monospacedDigit().foregroundStyle(warning ? Lumen.Palette.danger : Lumen.Palette.textMuted)
+        }
+    }
+
+    private var networkMetric: some View {
+        let down = UnitFormat.rateParts(Double(snapshot.networkDownload))
+        let up = UnitFormat.rateParts(Double(snapshot.networkUpload))
+        let warning = Double(max(snapshot.networkDownload, snapshot.networkUpload)) >= alerts.threshold(for: .network) * 1_000_000
+        return HStack(spacing: 3) {
+            Text(L10n.text("网络")).foregroundStyle(Lumen.Palette.textFaint)
+            Text("↓\(down.value) \(down.unit) ↑\(up.value) \(up.unit)")
+                .monospacedDigit()
+                .foregroundStyle(warning ? Lumen.Palette.danger : Lumen.Palette.textMuted)
+        }
+    }
+
+    /// 底部读数之外的预警（摄像头、麦克风、电池等）。
+    private var otherAlerts: String? {
+        let names = alerts.evaluate(snapshot).compactMap { metric -> String? in
+            switch metric {
+            case .swap: return L10n.text("交换空间")
+            case .battery: return L10n.text("电池")
+            case .thermal: return L10n.text("温度")
+            case .camera: return L10n.text("摄像头")
+            case .microphone: return L10n.text("麦克风")
+            case .cpu, .memory, .disk, .network: return nil
+            }
+        }
+        return names.isEmpty ? nil : L10n.text("留意：") + names.joined(separator: L10n.isEnglish ? ", " : "、")
     }
 
     private var memoryFraction: Double {
@@ -204,206 +471,165 @@ struct LumenOverviewView: View {
         guard snapshot.diskTotal > 0 else { return false }
         return Double(free) / Double(snapshot.diskTotal) * 100 <= alerts.threshold(for: .diskFreePercent)
     }
+}
 
-    private var networkMetric: some View {
-        let down = UnitFormat.rateParts(Double(snapshot.networkDownload))
-        let up = UnitFormat.rateParts(Double(snapshot.networkUpload))
-        let warning = Double(max(snapshot.networkDownload, snapshot.networkUpload)) >= alerts.threshold(for: .network) * 1_000_000
-        return HStack(spacing: 4) {
-            Image(systemName: "network")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(warning ? Lumen.Palette.danger : Lumen.Palette.textMuted)
-            Text("↓ \(down.value) \(down.unit)  ↑ \(up.value) \(up.unit)")
-                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                .monospacedDigit()
-                .foregroundStyle(warning ? Lumen.Palette.danger : Lumen.Palette.text)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
+// ============================================================================
+// MARK: - 盾牌徽章
+// ============================================================================
+
+private struct ShieldBadge: View {
+    let symbol: String
+    let ink: Color
+
+    var body: some View {
+        ZStack {
+            Circle().fill(ink.opacity(0.08)).frame(width: 78, height: 78)
+            Circle().fill(ink.opacity(0.14)).frame(width: 64, height: 64)
+            Circle()
+                .fill(LinearGradient(colors: [ink.opacity(0.78), ink], startPoint: .top, endPoint: .bottom))
+                .frame(width: 50, height: 50)
+                .shadow(color: ink.opacity(0.35), radius: 6, y: 2)
+            Image(systemName: symbol)
+                .font(.system(size: 23, weight: .semibold))
+                .foregroundStyle(.white)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    // ---------------------------------------------------------------- 模块
-
-    private var moduleGrid: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 3), count: 4), spacing: 3) {
-            ForEach(visibleModules, id: \.rawValue) { module in
-                ModuleTile(
-                    module: module,
-                    editing: editing,
-                    badge: module == .files ? nil : badgeCenter.badges[module.rawValue],
-                    dot: moduleDot(module),
-                    action: { handleTap(module) },
-                    onHide: { hideModule(module) }
-                )
-                .onDrag {
-                    dragging = module.rawValue
-                    return NSItemProvider(object: module.rawValue as NSString)
-                }
-                .onDrop(of: [.text], delegate: ModuleDropDelegate(
-                    target: module.rawValue,
-                    dragging: $dragging,
-                    order: orderedModuleIDs,
-                    commit: { commitOrder($0) }
-                ))
-            }
-        }
-        .padding(.horizontal, 11)
-        .padding(.bottom, 12)
-    }
-
-    private func handleTap(_ module: DashboardWindow.Module) {
-        if editing { return }
-        switch module {
-        case .dockLock:
-            dockLockEnabled = DashboardWindow.toggleDockLock()
-        case .menuBarOrganizer:
-            organizer.toggleEnabled()
-        case .preferences:
-            DashboardWindow.openPreferences()
-        default:
-            _ = DashboardWindow.open(module)
-        }
-    }
-
-    private func moduleDot(_ module: DashboardWindow.Module) -> PillTone? {
-        switch module {
-        case .dockLock: return dockLockEnabled ? .active : nil
-        case .menuBarOrganizer: return organizer.enabled ? .active : nil
-        default: return nil
-        }
-    }
-
-    // ---------------------------------------------------------------- 数据
-
-    private var orderedModuleIDs: [String] {
-        let settings = AppSettings.shared
-        let known = Set(ModuleCatalog.all.map(\.rawValue))
-        var result = settings.orderedModuleIDs.filter { known.contains($0) }
-        for module in ModuleCatalog.all where !result.contains(module.rawValue) {
-            result.append(module.rawValue)
-        }
-        return result
-    }
-
-    private var visibleModules: [DashboardWindow.Module] {
-        let visible: Set<String>
-        if let configured = AppSettings.shared.visibleModuleIDs {
-            // nil = 用户从未配置（默认全显）；空数组 = 用户明确隐藏全部。
-            visible = Set(configured)
-        } else {
-            visible = Set(ModuleCatalog.all.map(\.rawValue))
-        }
-        let byID = Dictionary(uniqueKeysWithValues: ModuleCatalog.all.map { ($0.rawValue, $0) })
-        return orderedModuleIDs.compactMap { visible.contains($0) ? byID[$0] : nil }
-    }
-
-    private func commitOrder(_ ids: [String]) {
-        AppSettings.shared.orderedModuleIDs = ids
-    }
-
-    private func hideModule(_ module: DashboardWindow.Module) {
-        AppSettings.shared.visibleModuleIDs = visibleModules
-            .filter { $0 != module }
-            .map(\.rawValue)
-    }
-
-    // ---------------------------------------------------------------- 底栏
-
-    private var bottomBar: some View {
-        VStack(spacing: 8) {
-            if !query.isEmpty { searchResultsSection }
-            HStack(spacing: 8) {
-                HStack(spacing: 7) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Lumen.Palette.textFaint)
-                    TextField(L10n.text("搜索应用、文件或快捷操作"), text: $query)
-                        .textFieldStyle(.plain)
-                        .font(Lumen.Typo.dense())
-                        .focused($searchFocused)
-                        .onChange(of: query) { _, value in
-                            search.search(value) { results in
-                                searchResults = results
-                                needsDiskAccess = search.requiresFullDiskAccess
-                            }
-                        }
-                        .onSubmit {
-                            if let first = searchResults.first { search.open(first); query = ""; searchResults = [] }
-                        }
-                }
-                .padding(.horizontal, 9)
-                .frame(height: 28)
-                .lumenPanel(radius: 6)
-
-                Button { searchFocused = true } label: {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 12, weight: .semibold))
-                }
-                .lumenButton(.secondary, compact: true)
-                .frame(width: 40)
-                .help(L10n.text("搜索"))
-            }
-        }
-        .padding(.horizontal, 15)
-        .padding(.bottom, 13)
+        .frame(width: 78, height: 78)
     }
 }
 
 // ============================================================================
-// MARK: - 模块磁贴
+// MARK: - 最近危险操作行
 // ============================================================================
 
-private struct ModuleTile: View {
-    let module: DashboardWindow.Module
-    let editing: Bool
-    let badge: String?
-    let dot: PillTone?
+private struct OverviewIncidentRow: View {
+    let incident: AuditThreatIncident
     let action: () -> Void
-    let onHide: () -> Void
+    @State private var hovering = false
+
+    private var time: String {
+        let locale = Locale(identifier: L10n.isEnglish ? "en_US" : "zh_CN")
+        return Calendar.current.isDateInToday(incident.date)
+            ? incident.date.formatted(.dateTime.hour().minute().locale(locale))
+            : incident.date.formatted(.dateTime.month(.defaultDigits).day().locale(locale))
+    }
+
+    var body: some View {
+        let high = incident.threat.level == .high
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: high ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(high ? Lumen.Palette.danger : Lumen.Palette.caution)
+                    .frame(width: 16)
+                HStack(spacing: 4) {
+                    Text(incident.tool)
+                        .fontWeight(.semibold)
+                        .fixedSize()
+                    Text(L10n.text(incident.threat.title))
+                        .truncationMode(.tail)
+                }
+                .font(.system(size: 11.5 * Lumen.scale))
+                .foregroundStyle(Lumen.Palette.text)
+                .lineLimit(1)
+                Spacer(minLength: 4)
+                Pill(incident.records[0].outcomeTitle, tone: incident.outcomeTone)
+                Text(time)
+                    .font(Lumen.Typo.mono(10))
+                    .foregroundStyle(Lumen.Palette.textFaint)
+                    .fixedSize()
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 34)
+            .background(hovering ? Lumen.Palette.fill : .clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help(L10n.text(incident.threat.risk))
+    }
+}
+
+// ============================================================================
+// MARK: - 功能卡片
+// ============================================================================
+
+private struct FeatureCard: View {
+    let module: DashboardWindow.Module
+    let status: (text: String, tone: PillTone)
+    /// 非 nil 时卡片是开关，点一下切换；nil 时点一下打开对应页面。
+    let isOn: Bool?
+    let badge: String?
+    let action: () -> Void
 
     @State private var hovering = false
 
+    private var colors: (ink: Color, wash: Color) {
+        switch status.tone {
+        case .active: return (Lumen.Palette.activeInk, Lumen.Palette.activeWash)
+        case .caution: return (Lumen.Palette.cautionInk, Lumen.Palette.cautionWash)
+        case .danger: return (Lumen.Palette.dangerInk, Lumen.Palette.dangerWash)
+        case .neutral: return (Lumen.Palette.textMuted, Lumen.Palette.fill)
+        }
+    }
+
     var body: some View {
         Button(action: action) {
-            ZStack(alignment: .topTrailing) {
-                VStack(spacing: 7) {
-                    Image(systemName: ModuleCatalog.symbol(module))
-                        .font(.system(size: 17, weight: .regular))
-                        .foregroundStyle(hovering ? Lumen.Palette.activeInk : Lumen.Palette.textMuted)
-                        .frame(height: 20)
+            HStack(spacing: 9) {
+                Image(systemName: ModuleCatalog.symbol(module))
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(colors.ink)
+                    .frame(width: 30, height: 30)
+                    .background(colors.wash, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
                     Text(L10n.text(ModuleCatalog.shortTitle(module)))
-                        .font(.system(size: 10.5 * Lumen.scale))
-                        .foregroundStyle(Lumen.Palette.textMuted)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
+                        .font(.system(size: 12 * Lumen.scale, weight: .medium))
+                        .foregroundStyle(Lumen.Palette.text)
+                    Text(L10n.text(status.text))
+                        .font(.system(size: 10 * Lumen.scale))
+                        .foregroundStyle(status.tone == .neutral ? Lumen.Palette.textFaint : colors.ink)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 11)
-                .padding(.horizontal, 2)
-                .background(hovering ? Lumen.Palette.activeWash : .clear,
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .contentShape(Rectangle())
-
-                if editing {
-                    Image(systemName: "minus.circle.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Lumen.Palette.danger)
-                        .padding(4)
-                        .onTapGesture { onHide() }
-                } else if let dot {
-                    StatusDot(tone: dot, size: 5)
-                        .overlay(Circle().stroke(Lumen.Palette.raised, lineWidth: 1.5).frame(width: 8, height: 8))
-                        .padding(9)
-                } else if let badge {
-                    MonoText(text: badge, size: 8.5, color: Lumen.Palette.textGhost)
-                        .padding(8)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                Spacer(minLength: 0)
+                if let isOn {
+                    MiniSwitch(isOn: isOn)
+                } else {
+                    if let badge {
+                        MonoText(text: badge, size: 9, color: Lumen.Palette.textFaint)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Lumen.Palette.textGhost)
                 }
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
+            .background(hovering ? Lumen.Palette.fill : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .lumenPanel(radius: 10)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .help(L10n.text(module.displayTitle))
+    }
+}
+
+/// 只做显示的小开关；点击由整张卡片处理，避免开关和卡片各响应一次。
+private struct MiniSwitch: View {
+    let isOn: Bool
+
+    var body: some View {
+        Capsule()
+            .fill(isOn ? Lumen.Palette.active : Lumen.Palette.hairlineHard)
+            .frame(width: 26, height: 15)
+            .overlay(alignment: isOn ? .trailing : .leading) {
+                Circle()
+                    .fill(.white)
+                    .frame(width: 11, height: 11)
+                    .shadow(color: .black.opacity(0.18), radius: 1, y: 0.5)
+                    .padding(2)
+            }
+            .animation(.easeOut(duration: 0.15), value: isOn)
     }
 }
 

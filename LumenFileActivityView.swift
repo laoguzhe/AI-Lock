@@ -44,6 +44,86 @@ struct LumenFileActivityView: View {
 /// Dates follow the app's language choice, which can differ from the system locale.
 private var appLocale: Locale { Locale(identifier: L10n.isEnglish ? "en_US" : "zh_CN") }
 
+extension AuditThreatIncident {
+    var outcomeTone: PillTone {
+        switch outcome {
+        case .blocked: return .active
+        case .allowed: return .caution
+        case .recorded: return .neutral
+        }
+    }
+
+    var outcomeSymbol: String {
+        switch outcome {
+        case .blocked: return "hand.raised.fill"
+        case .allowed: return "arrow.right"
+        case .recorded: return "doc.text"
+        }
+    }
+}
+
+/// 防护状态的大白话结论。AI 活动首页和菜单栏弹窗共用，两处说法保持一致。
+struct AIProtectionVerdict {
+    let tone: PillTone
+    let symbol: String
+    let title: String
+    let detail: String
+    var action: (title: String, run: () -> Void)?
+
+    var colors: (ink: Color, wash: Color) {
+        switch tone {
+        case .active: return (Lumen.Palette.active, Lumen.Palette.activeWash)
+        case .caution: return (Lumen.Palette.caution, Lumen.Palette.cautionWash)
+        case .danger: return (Lumen.Palette.danger, Lumen.Palette.dangerWash)
+        case .neutral: return (Lumen.Palette.textMuted, Lumen.Palette.fill)
+        }
+    }
+
+    static func current(_ stats: AuditThreatStats, audit: AuditExtensionClient = .shared,
+                        extensions: SystemExtensionController = .shared) -> AIProtectionVerdict {
+        if !audit.active {
+            if audit.busy || audit.status.contains("自动重连") {
+                return AIProtectionVerdict(tone: .neutral, symbol: "shield.lefthalf.filled", title: L10n.text("正在启动 AI 防护…"),
+                                           detail: L10n.text("正在连接审计扩展，通常几秒内完成。"))
+            }
+            if audit.status.contains("完全磁盘访问") {
+                return AIProtectionVerdict(tone: .danger, symbol: "xmark.shield.fill", title: L10n.text("AI 防护未运行"),
+                                           detail: L10n.text("需要在系统设置中为「AI Lock 审计扩展」开启完全磁盘访问。"),
+                                           action: (L10n.text("打开完全磁盘访问设置"), openFullDiskAccess))
+            }
+            if audit.status.contains("团队签名") {
+                return AIProtectionVerdict(tone: .danger, symbol: "xmark.shield.fill", title: L10n.text("AI 防护未运行"),
+                                           detail: L10n.text("当前构建没有有效签名，无法连接审计扩展。"))
+            }
+            return AIProtectionVerdict(tone: .danger, symbol: "xmark.shield.fill", title: L10n.text("AI 防护未运行"),
+                                       detail: L10n.text("审计扩展还没有安装，或还没有在系统设置中批准。"),
+                                       action: (L10n.text("立即修复"), { extensions.activateAudit() }))
+        }
+        if audit.protection.mode == .off {
+            return AIProtectionVerdict(tone: .caution, symbol: "exclamationmark.shield.fill", title: L10n.text("AI 防护已关闭"),
+                                       detail: L10n.text("AI 的危险操作只会记录在下方，不会询问你，也不会拦截。"),
+                                       action: (L10n.text("开启防护"), {
+                                           var settings = audit.protection
+                                           settings.mode = .ask
+                                           audit.updateProtection(settings)
+                                       }))
+        }
+        if stats.unblockedHighToday > 0 {
+            return AIProtectionVerdict(tone: .caution, symbol: "exclamationmark.shield.fill",
+                                       title: L10n.format("今天有 %{0} 次高危操作没有被拦截", arguments: [String(stats.unblockedHighToday)]),
+                                       detail: L10n.text("可以在下方查看是哪个 AI 做的，以及当时的处理结果。"))
+        }
+        let detail = stats.today.total == 0
+            ? L10n.text("今天没有发现 AI 危险操作。")
+            : L10n.format("今天发现 %{0} 次危险操作，已拦截 %{1} 次。", arguments: [String(stats.today.total), String(stats.today.blocked)])
+        return AIProtectionVerdict(tone: .active, symbol: "checkmark.shield.fill", title: L10n.text("AI 防护运行中"), detail: detail)
+    }
+
+    private static func openFullDiskAccess() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") { NSWorkspace.shared.open(url) }
+    }
+}
+
 private struct AIProtectionDashboard: View {
     let onAdvanced: () -> Void
     @ObservedObject private var localizationState = LumenLanguageState.shared
@@ -107,65 +187,9 @@ private struct AIProtectionDashboard: View {
 
     // ---------------------------------------------------------------- 状态横幅
 
-    private struct Hero {
-        let tone: PillTone
-        let symbol: String
-        let title: String
-        let detail: String
-        var action: (title: String, run: () -> Void)?
-    }
-
-    private func heroState(_ stats: AuditThreatStats) -> Hero {
-        if !audit.active {
-            if audit.busy || audit.status.contains("自动重连") {
-                return Hero(tone: .neutral, symbol: "shield.lefthalf.filled", title: L10n.text("正在启动 AI 防护…"),
-                            detail: L10n.text("正在连接审计扩展，通常几秒内完成。"))
-            }
-            if audit.status.contains("完全磁盘访问") {
-                return Hero(tone: .danger, symbol: "xmark.shield.fill", title: L10n.text("AI 防护未运行"),
-                            detail: L10n.text("需要在系统设置中为「AI Lock 审计扩展」开启完全磁盘访问。"),
-                            action: (L10n.text("打开完全磁盘访问设置"), Self.openFullDiskAccess))
-            }
-            if audit.status.contains("团队签名") {
-                return Hero(tone: .danger, symbol: "xmark.shield.fill", title: L10n.text("AI 防护未运行"),
-                            detail: L10n.text("当前构建没有有效签名，无法连接审计扩展。"))
-            }
-            return Hero(tone: .danger, symbol: "xmark.shield.fill", title: L10n.text("AI 防护未运行"),
-                        detail: L10n.text("审计扩展还没有安装，或还没有在系统设置中批准。"),
-                        action: (L10n.text("立即修复"), { extensions.activateAudit() }))
-        }
-        if audit.protection.mode == .off {
-            return Hero(tone: .caution, symbol: "exclamationmark.shield.fill", title: L10n.text("AI 防护已关闭"),
-                        detail: L10n.text("AI 的危险操作只会记录在下方，不会询问你，也不会拦截。"),
-                        action: (L10n.text("开启防护"), { setMode(.ask) }))
-        }
-        if stats.unblockedHighToday > 0 {
-            return Hero(tone: .caution, symbol: "exclamationmark.shield.fill",
-                        title: L10n.format("今天有 %{0} 次高危操作没有被拦截", arguments: [String(stats.unblockedHighToday)]),
-                        detail: L10n.text("可以在下方查看是哪个 AI 做的，以及当时的处理结果。"))
-        }
-        let detail = stats.today.total == 0
-            ? L10n.text("今天没有发现 AI 危险操作。")
-            : L10n.format("今天发现 %{0} 次危险操作，已拦截 %{1} 次。", arguments: [String(stats.today.total), String(stats.today.blocked)])
-        return Hero(tone: .active, symbol: "checkmark.shield.fill", title: L10n.text("AI 防护运行中"), detail: detail)
-    }
-
-    private static func colors(_ tone: PillTone) -> (ink: Color, wash: Color) {
-        switch tone {
-        case .active: return (Lumen.Palette.active, Lumen.Palette.activeWash)
-        case .caution: return (Lumen.Palette.caution, Lumen.Palette.cautionWash)
-        case .danger: return (Lumen.Palette.danger, Lumen.Palette.dangerWash)
-        case .neutral: return (Lumen.Palette.textMuted, Lumen.Palette.fill)
-        }
-    }
-
-    private static func openFullDiskAccess() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") { NSWorkspace.shared.open(url) }
-    }
-
     private func hero(_ stats: AuditThreatStats) -> some View {
-        let state = heroState(stats)
-        let colors = Self.colors(state.tone)
+        let state = AIProtectionVerdict.current(stats)
+        let colors = state.colors
         return HStack(alignment: .center, spacing: 18) {
             Image(systemName: state.symbol)
                 .font(.system(size: 34, weight: .semibold))
@@ -524,20 +548,6 @@ private struct ThreatIncidentRow: View {
     let onToggle: () -> Void
 
     private var high: Bool { incident.threat.level == .high }
-    private var outcomeTone: PillTone {
-        switch incident.outcome {
-        case .blocked: return .active
-        case .allowed: return .caution
-        case .recorded: return .neutral
-        }
-    }
-    private var outcomeSymbol: String {
-        switch incident.outcome {
-        case .blocked: return "hand.raised.fill"
-        case .allowed: return "arrow.right"
-        case .recorded: return "doc.text"
-        }
-    }
     private var time: String {
         Calendar.current.isDateInToday(incident.date)
             ? incident.date.formatted(date: .omitted, time: .shortened)
@@ -573,7 +583,7 @@ private struct ThreatIncidentRow: View {
                         .lineLimit(expanded ? nil : 1)
                 }
                 Spacer(minLength: Lumen.Metrics.s2)
-                Pill(incident.records[0].outcomeTitle, tone: outcomeTone, symbol: outcomeSymbol)
+                Pill(incident.records[0].outcomeTitle, tone: incident.outcomeTone, symbol: incident.outcomeSymbol)
                 Text(time)
                     .font(Lumen.Typo.mono(10.5))
                     .foregroundStyle(Lumen.Palette.textFaint)

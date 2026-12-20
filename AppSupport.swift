@@ -1,7 +1,34 @@
 import AppKit
 import Carbon
 import Darwin
+import OSLog
 import Security
+
+// MARK: - 日志
+
+let logURL = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Logs/AILock.log")
+private let logFmt: DateFormatter = {
+    let f = DateFormatter(); f.dateFormat = "HH:mm:ss.SSS"; return f
+}()
+
+private let appLogger = Logger(subsystem: "com.laogu.ailock", category: "application")
+private let logQueue = DispatchQueue(label: "com.laogu.ailock.file-log", qos: .utility)
+
+func log(_ msg: String) {
+    appLogger.notice("\(msg, privacy: .public)")
+    logQueue.async {
+        let line = "[\(logFmt.string(from: Date()))] \(msg)\n"
+        let manager = FileManager.default
+        if let size = (try? manager.attributesOfItem(atPath: logURL.path)[.size]) as? NSNumber, size.intValue > 1_048_576 {
+            let archive = logURL.appendingPathExtension("1")
+            try? manager.removeItem(at: archive)
+            try? manager.moveItem(at: logURL, to: archive)
+        }
+        if let handle = try? FileHandle(forWritingTo: logURL) {
+            handle.seekToEndOfFile(); handle.write(Data(line.utf8)); try? handle.close()
+        } else { try? line.write(to: logURL, atomically: true, encoding: .utf8) }
+    }
+}
 
 /// Resolve application artwork before asking Finder for a generic executable icon.
 enum ApplicationArtwork {
