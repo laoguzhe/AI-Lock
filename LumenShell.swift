@@ -15,12 +15,10 @@ struct ModuleGroup: Identifiable {
 
 enum ModuleCatalog {
     /// 侧栏顺序。这里同时是"模块在界面上的自然顺序"的唯一定义。
+    /// 设置不是独立模块项：它的各分节直接接在后面（见 LumenPreferencesView.groups）。
     static let groups: [ModuleGroup] = [
         ModuleGroup(id: "security", title: "AI 安全", modules: [
             .files, .network
-        ]),
-        ModuleGroup(id: "system", title: "系统", modules: [
-            .preferences
         ])
     ]
 
@@ -129,6 +127,7 @@ enum AILockLogo {
 struct LumenSidebar: View {
     @Binding var selection: DashboardWindow.Module
     @ObservedObject private var badgeCenter = ModuleBadgeCenter.shared
+    @AppStorage(LumenPreferencesView.sectionKey) private var storedSection = "通用"
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -147,18 +146,32 @@ struct LumenSidebar: View {
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(ModuleCatalog.groups) { group in
-                        MicroText(group.title)
-                            .padding(.horizontal, 16)
-                            .padding(.top, 14)
-                            .padding(.bottom, 6)
-
+                        groupTitle(group.title)
                         ForEach(group.modules, id: \.rawValue) { module in
                             SidebarItem(
-                                module: module,
+                                title: ModuleCatalog.shortTitle(module),
+                                symbol: ModuleCatalog.symbol(module),
+                                help: module.displayTitle,
                                 selected: module == selection || (module == .network && selection == .networkDiagnostics),
                                 badge: badgeCenter.badges[module.rawValue]
                             ) {
                                 selection = module
+                            }
+                        }
+                    }
+
+                    ForEach(Array(LumenPreferencesView.groups.enumerated()), id: \.offset) { _, group in
+                        groupTitle(group.0)
+                        ForEach(group.1, id: \.self) { section in
+                            SidebarItem(
+                                title: section,
+                                symbol: LumenPreferencesView.symbol(section),
+                                help: section,
+                                selected: selection == .preferences && LumenPreferencesView.normalized(storedSection) == section,
+                                badge: nil
+                            ) {
+                                storedSection = section
+                                selection = .preferences
                             }
                         }
                     }
@@ -172,6 +185,13 @@ struct LumenSidebar: View {
         .overlay(alignment: .trailing) {
             Rectangle().fill(Lumen.Palette.hairline).frame(width: 1)
         }
+    }
+
+    private func groupTitle(_ title: String) -> some View {
+        MicroText(title)
+            .padding(.horizontal, 16)
+            .padding(.top, 14)
+            .padding(.bottom, 6)
     }
 
     /// 常驻状态指示：只在"某个开关正开着"时点亮
@@ -193,7 +213,9 @@ struct LumenSidebar: View {
 }
 
 private struct SidebarItem: View {
-    let module: DashboardWindow.Module
+    let title: String
+    let symbol: String
+    let help: String
     let selected: Bool
     let badge: String?
     let action: () -> Void
@@ -203,12 +225,12 @@ private struct SidebarItem: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 9) {
-                Image(systemName: ModuleCatalog.symbol(module))
+                Image(systemName: symbol)
                     .font(.system(size: 13, weight: selected ? .semibold : .regular))
                     .foregroundStyle(selected ? Lumen.Palette.activeInk : Lumen.Palette.textFaint)
                     .frame(width: 16)
 
-                Text(L10n.text(ModuleCatalog.shortTitle(module)))
+                Text(L10n.text(title))
                     .font(.system(size: 12 * Lumen.scale, weight: selected ? .semibold : .regular))
                     .foregroundStyle(selected ? Lumen.Palette.text : Lumen.Palette.textMuted)
                     .lineLimit(1)
@@ -233,7 +255,7 @@ private struct SidebarItem: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .help(L10n.text(module.displayTitle))
+        .help(L10n.text(help))
     }
 
     private var background: Color {

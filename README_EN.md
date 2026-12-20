@@ -69,7 +69,7 @@ File activity requires the relevant permissions. See the [extension notes](exten
 
 ### Quick tools
 
-Configure these in Settings › Quick Tools, or switch them on and off from the menu bar popover.
+Configure these under Quick Tools in the main window sidebar, or switch them on and off from the menu bar popover.
 
 - **DockLock:** On multi-display setups, restrict the pointer from crossing an edge away from the target display and return the pointer to the Dock on that display when idle. Real mouse movement cancels a return in progress. Accessibility permission is required.
 - **Menu bar organizer:** Fold less-used menu bar icons to the left of an arrow and expand them on demand. Configure automatic collapse after expansion.

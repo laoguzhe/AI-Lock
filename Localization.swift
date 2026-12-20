@@ -1777,6 +1777,7 @@ enum L10n {
         "正在把程序坞锁定到目标显示器。": "Keeping the Dock on the target display.",
         "程序坞锁定已关闭。": "Dock Lock is off.",
         "快捷工具": "Quick Tools",
+        "AI 防护": "AI Protection",
         "多显示器时把程序坞固定在选定的屏幕上，避免它跟着指针跑到别的屏幕。": "On multi-display setups, keep the Dock on the display you choose so it does not follow the pointer to another screen.",
         "把不常用的菜单栏图标折叠到箭头左侧，让菜单栏保持整洁。": "Fold less-used menu bar icons to the left of an arrow to keep the menu bar tidy.",
         "程序坞锁定需要辅助功能权限。系统设置中授权后需要重新开启锁定。": "Dock Lock requires Accessibility permission. Turn locking on again after granting access in System Settings.",

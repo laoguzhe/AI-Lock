@@ -12,7 +12,7 @@ import SwiftUI
 struct LumenPreferencesView: View {
     @ObservedObject private var localizationState = LumenLanguageState.shared
     @ObservedObject private var language = LumenLanguageState.shared
-    @AppStorage("preferences.selectedSection") private var storedSection = "通用"
+    @AppStorage(LumenPreferencesView.sectionKey) private var storedSection = "通用"
     @AppStorage("overview.language") private var selectedEnglish = false
     @AppStorage("overview.followSystemLanguage") private var followSystemLanguage = true
     @AppStorage("appearance.mode") private var appearanceMode = "system"
@@ -24,12 +24,12 @@ struct LumenPreferencesView: View {
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var loginMessage: String?
 
-    private static let sections = ["通用", "快捷键", "首页图标", "预警阈值", "AI 活动", "系统扩展", "程序坞锁定", "菜单栏收纳", "关于"]
+    static let sectionKey = "preferences.selectedSection"
 
-    /// 侧栏分组。设置项很多，按用途归类比一长条列表好扫。
-    private static let groups: [(String, [String])] = [
+    /// 设置分节直接列在主窗口侧栏里，排在 AI 安全模块之后。
+    static let groups: [(String, [String])] = [
         ("常规", ["通用", "快捷键", "首页图标"]),
-        ("监控", ["预警阈值", "AI 活动", "系统扩展"]),
+        ("监控", ["预警阈值", "AI 防护", "系统扩展"]),
         ("快捷工具", ["程序坞锁定", "菜单栏收纳"]),
         ("系统", ["关于"])
     ]
@@ -38,98 +38,47 @@ struct LumenPreferencesView: View {
     private static let legacyNames: [String: String] = [
         "通用设置": "通用",
         "监控预警": "预警阈值",
+        "AI 活动": "AI 防护",
         "DockLock": "程序坞锁定",
         "帮助/关于": "关于"
     ]
 
-    private var selection: String {
-        get {
-            let normalized = Self.legacyNames[storedSection] ?? storedSection
-            return Self.sections.contains(normalized) ? normalized : "通用"
-        }
-        nonmutating set { storedSection = newValue }
+    static func normalized(_ stored: String) -> String {
+        let name = legacyNames[stored] ?? stored
+        return groups.contains { $0.1.contains(name) } ? name : "通用"
     }
+
+    static func symbol(_ section: String) -> String {
+        switch section {
+        case "快捷键": return "command"
+        case "首页图标": return "square.grid.2x2"
+        case "预警阈值": return "bell.badge"
+        case "AI 防护": return "shield.lefthalf.filled"
+        case "系统扩展": return "puzzlepiece.extension"
+        case "程序坞锁定": return "dock.rectangle"
+        case "菜单栏收纳": return "menubar.rectangle"
+        case "关于": return "info.circle"
+        default: return "gearshape"
+        }
+    }
+
+    private var selection: String { Self.normalized(storedSection) }
 
     var body: some View {
         let _ = localizationState.revision
         let _ = language.revision
-        HStack(spacing: 0) {
-            sidebar
-            VStack(spacing: 0) {
-                ScrollView(.vertical, showsIndicators: true) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        sectionContent
-                    }
-                    .padding(.horizontal, Lumen.Metrics.s6)
-                    .padding(.top, Lumen.Metrics.s5)
-                    .padding(.bottom, Lumen.Metrics.s8)
-                    .frame(maxWidth: 760, alignment: .leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .scrollContentBackground(.hidden)
+        ScrollView(.vertical, showsIndicators: true) {
+            VStack(alignment: .leading, spacing: 0) {
+                sectionContent
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Lumen.Palette.canvas)
+            .padding(.horizontal, Lumen.Metrics.s6)
+            .padding(.top, Lumen.Metrics.s5)
+            .padding(.bottom, Lumen.Metrics.s8)
+            .frame(maxWidth: 760, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(minWidth: 720, minHeight: 520)
+        .scrollContentBackground(.hidden)
         .background(Lumen.Palette.canvas)
-        .preferredColorScheme(DashboardWindow.preferredColorScheme)
-    }
-
-    // ---------------------------------------------------------------- 侧栏
-
-    private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: Lumen.Metrics.s2) {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Lumen.Palette.active)
-                Text(L10n.text("设置"))
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(Lumen.Palette.text)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 14)
-            .frame(height: Lumen.Metrics.hToolbar + 2)
-            .hairlineBottom()
-
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(Self.groups.enumerated()), id: \.offset) { _, group in
-                        MicroText(group.0)
-                            .padding(.horizontal, 16)
-                            .padding(.top, 14)
-                            .padding(.bottom, 6)
-                        ForEach(group.1, id: \.self) { item in
-                            sectionItem(item)
-                        }
-                    }
-                }
-                .padding(.bottom, Lumen.Metrics.s4)
-            }
-        }
-        .frame(width: 186)
-        .frame(maxHeight: .infinity)
-        .background(Lumen.Palette.rail)
-        .overlay(alignment: .trailing) {
-            Rectangle().fill(Lumen.Palette.hairline).frame(width: 1)
-        }
-    }
-
-    private func sectionItem(_ item: String) -> some View {
-        Button { selection = item } label: {
-            Text(L10n.text(item))
-                .font(.system(size: 12 * Lumen.scale, weight: selection == item ? .semibold : .regular))
-                .foregroundStyle(selection == item ? Lumen.Palette.text : Lumen.Palette.textMuted)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 9)
-                .frame(height: 30)
-                .background(selection == item ? Lumen.Palette.raised : .clear,
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .padding(.horizontal, 6)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
     }
 
     // ---------------------------------------------------------------- 内容
@@ -140,7 +89,7 @@ struct LumenPreferencesView: View {
         case "快捷键": hotkeySection
         case "首页图标": homeIconsSection
         case "预警阈值": thresholdsSection
-        case "AI 活动": LumenAIAuditSettingsView()
+        case "AI 防护": LumenAIAuditSettingsView()
         case "系统扩展": ExtensionSettingsView()
         case "程序坞锁定": dockLockSection
         case "菜单栏收纳": menuBarSection

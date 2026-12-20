@@ -42,7 +42,6 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
     static func setDockLockTarget(_ value: String) { lockController?.setTarget(value) }
     private static weak var lockController: DockLock?
     private static var moduleWindows: [Module: DashboardWindow] = [:]
-    private static var preferencesWindow: PreferencesWindowController?
     private static var functionalFrame: NSRect?
     static var onWillShowFunctionalWindow: (() -> Void)?
 
@@ -55,15 +54,11 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
             }
         }
         if let window = launcherWindow?.window, window !== target { window.orderOut(nil) }
-        if let window = preferencesWindow?.window, window !== target {
-            window.orderOut(nil)
-        }
     }
 
     private static func presentFunctionalWindow(_ controller: NSWindowController) {
-        if controller is DashboardWindow || controller is PreferencesWindowController {
+        if controller is DashboardWindow {
             let visible = moduleWindows.values.compactMap(\.window).first { $0.isVisible && $0 !== controller.window }
-                ?? preferencesWindow?.window.flatMap { $0.isVisible && $0 !== controller.window ? $0 : nil }
             if let visible { functionalFrame = visible.frame }
             if let frame = functionalFrame { controller.window?.setFrame(frame, display: true) }
         }
@@ -75,7 +70,7 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
         }
         controller.showWindow(nil)
         controller.window?.makeKeyAndOrderFront(nil)
-        if controller is DashboardWindow || controller is PreferencesWindowController {
+        if controller is DashboardWindow {
             functionalFrame = controller.window?.frame
         }
         (controller as? DashboardWindow)?.resumePageSampling()
@@ -228,10 +223,8 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
     }
 
     static func openPreferences(section: String? = nil) {
-        if let section { UserDefaults.standard.set(section, forKey: "preferences.selectedSection") }
-        let controller = preferencesWindow ?? PreferencesWindowController()
-        preferencesWindow = controller
-        presentFunctionalWindow(controller)
+        if let section { UserDefaults.standard.set(section, forKey: LumenPreferencesView.sectionKey) }
+        _ = open(.preferences)
     }
 
     static func openCommandPalette() {
@@ -583,36 +576,6 @@ final class QuickActionShortcutCaptureButton: NSButton {
         isCapturing = false
         onCapture?(event.keyCode, modifiers)
     }
-}
-
-private final class PreferencesWindowController: NSWindowController {
-    init() {
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: LumenWindowMetrics.size(for: .preferences)),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                              backing: .buffered, defer: false)
-        window.title = L10n.text("设置")
-        window.minSize = LumenWindowMetrics.minimumSize(for: .preferences)
-        window.backgroundColor = canvas
-        window.appearance = DashboardWindow.preferredAppearance
-        window.contentViewController = NSHostingController(rootView: LumenPreferencesView())
-        super.init(window: window)
-        NotificationCenter.default.addObserver(self, selector: #selector(refreshLanguage), name: L10n.changed, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(refreshAppearance),
-                                              name: .appearanceModeChanged, object: nil)
-        window.center()
-    }
-
-    @objc private func refreshLanguage() {
-        if let window { NativeLocalization.refresh(window); window.title = L10n.text("设置") }
-    }
-
-    @objc private func refreshAppearance() {
-        window?.appearance = DashboardWindow.preferredAppearance
-    }
-
-    deinit { NotificationCenter.default.removeObserver(self) }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
 extension Notification.Name {
