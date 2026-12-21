@@ -42,7 +42,7 @@ NOTIFY 客户端订阅 OPEN/CLOSE/CREATE/WRITE/UNLINK/RENAME 和 EXEC/FORK/EXIT�
 
 ### 敏感目录保护（AUTH）
 
-默认关闭。开启后创建独立的 AUTH 客户端，用反向目标路径静音只接收受保护位置的事件，避免全机 open 都等待决策。订阅 AUTH_OPEN/CREATE/RENAME/LINK/CLONE/COPYFILE/EXCHANGEDATA/UNLINK/TRUNCATE，覆盖经复制、克隆和硬链接绕开路径规则的方式。归属到 AI 进程树、路径命中所选位置且可执行文件不在例外列表时：拦截模式拒绝，演练模式放行并记录。所有回应都不缓存，因为 ES 缓存键是文件而判断取决于进程。处理器总是立即回应；扩展退出或主应用断开后 AUTH 客户端随之删除，系统回到放行。
+默认开启，防护方式默认为「询问我」（见下文「询问模式」）。开启后创建独立的 AUTH 客户端，用反向目标路径静音只接收受保护位置的事件，避免全机 open 都等待决策。订阅 AUTH_OPEN/CREATE/RENAME/LINK/CLONE/COPYFILE/EXCHANGEDATA/UNLINK/TRUNCATE，覆盖经复制、克隆和硬链接绕开路径规则的方式。归属到 AI 进程树、路径命中所选位置且可执行文件不在例外列表时：「自动拦截」拒绝，「只记录」放行并记为「演练：本应拦截」，「询问我」挂起后询问。所有回应都不缓存，因为 ES 缓存键是文件而判断取决于进程。处理器总是立即回应；扩展退出或主应用断开后 AUTH 客户端随之删除，系统回到放行。
 
 可选位置：SSH（默认）、AWS/Azure/GCloud（默认）、.git-credentials/.netrc（默认）、GPG、Docker/Kubernetes、.npmrc/.pypirc。默认例外 `/usr/bin/ssh`。目录规则要求至少三级绝对路径。按文件名判断的规则（如任意目录的 `.env`）和浏览器、钥匙串数据库只记录不拦截：这些路径的系统进程访问频繁，放进 AUTH 会拖慢系统。通过其他应用间接打开文件（访达、文本编辑等由 LaunchServices 启动的应用）不在归属范围内。
 
@@ -72,7 +72,7 @@ CLI 模式仍需显式绝对目录（`/` 为全机模式），向 stdout 输出 
 2. 开始文件审计：状态应为“全机审计已开始”。未授权时应显示具体原因（完全磁盘访问、签名能力等）。
 3. 在 Claude Code / Codex 等 Agent 中执行 `cat ~/.ssh/ailock-test-key`（预先创建的虚构文件）：事件应标为“AI 子进程”，归属链包含 Agent → shell → cat。在普通终端执行同一命令：不应归属到 AI。
 4. 让 Agent 执行 `curl https://example.com`：相关敏感事件详情应出现“访问后联网”。
-5. 保护选演练：Agent 再读虚构文件应成功，并记录“演练拦截”；切到拦截：应收到 Operation not permitted，并记录“已拦截”；`cp`、`ln`、`mv` 同一文件同样被拒；普通终端不受影响；`ssh -T git@github.com` 在默认例外下仍可用。
+5. 防护方式选「只记录」：Agent 再读虚构文件应成功，并记录“演练：本应拦截”；切到「自动拦截」：应收到 Operation not permitted，并记录“已拦截”；`cp`、`ln`、`mv` 同一文件同样被拒；普通终端不受影响；`ssh -T git@github.com` 在默认例外下仍可用。
 6. 停止审计后拦截应立即解除；大量编译期间检查交付遗漏和序列缺口提示是否可见。
 
 ### 2026-12-18 ES 能力扩展
@@ -91,11 +91,11 @@ CLI 模式仍需显式绝对目录（`/` 为全机模式），向 stdout 输出 
 
 **系统安全事件（全机，不限 AI）**：BTM_LAUNCH_ITEM_ADD / REMOVE（归属到 instigator 或注册应用，含类型、legacy、MDM、uid、可执行路径）、SUDO / SU、MOUNT / UNMOUNT、KEXTLOAD、AUTHENTICATION、LOGIN_LOGIN / LOGOUT、LW_SESSION_*、SCREENSHARING_ATTACH / DETACH、OPENSSH_LOGIN / LOGOUT、PROFILE_ADD / REMOVE、OD_*（用户、用户组、密码、启停用）、XP_MALWARE_DETECTED / REMEDIATED；macOS 15 起 GATEKEEPER_USER_OVERRIDE，15.4 起 TCC_MODIFY，这两项单独 `es_subscribe` 并做运行时版本判断。事件带 `category: security`，同时投递给文件审计会话和遥测会话；主应用合并去重后保存在 `security-timeline.json`（7 天、3000 条）。
 
-**遥测模式**：IPC 新增 `configureTelemetry(_:)`、`processSnapshot`、`connectionSnapshot`。开启遥测的会话让 NOTIFY 客户端常驻，但只订阅 EXEC / FORK / EXIT、行为与系统事件；文件事件只在有审计根目录时通过 `es_subscribe` 追加，最后一个根目录停止时 `es_unsubscribe`。`processSnapshot` 以 root 枚举全部进程：pid、ppid、uid、启动时间、可执行路径、前 16 个参数（每个截 256 字符）、签名 ID / Team ID / 平台标记 / 签名标志（ES 在 exec 时记录的优先，早于客户端的进程通过 Security 框架按运行代码读取并缓存，每次快照最多 40 次查询）、AI 归属与派生链、cwd / tty、监听端口（每 10 秒重扫）。快照 1 秒内复用；`connectionSnapshot` 枚举全部进程的 TCP / UDP socket（含 LISTEN 与未连接 UDP），2 秒内复用。主应用进程页与网络活动页在扩展可用时改用这两个快照，不可用时回退到 libproc / lsof，失败后 60 秒再试。
+**遥测模式**：IPC 新增 `configureTelemetry(_:)`、`processSnapshot`、`connectionSnapshot`。开启遥测的会话让 NOTIFY 客户端常驻，但只订阅 EXEC / FORK / EXIT、行为与系统事件；文件事件只在有审计根目录时通过 `es_subscribe` 追加，最后一个根目录停止时 `es_unsubscribe`。`processSnapshot` 以 root 枚举全部进程：pid、ppid、uid、启动时间、可执行路径、前 16 个参数（每个截 256 字符）、签名 ID / Team ID / 平台标记 / 签名标志（ES 在 exec 时记录的优先，早于客户端的进程通过 Security 框架按运行代码读取并缓存，每次快照最多 40 次查询）、AI 归属与派生链、cwd / tty、监听端口（每 10 秒重扫）。快照 1 秒内复用；`connectionSnapshot` 枚举全部进程的 TCP / UDP socket（含 LISTEN 与未连接 UDP），2 秒内复用。主应用 AI 活动的「运行中的进程」与网络活动页在扩展可用时改用这两个快照，不可用时回退到 libproc / lsof，失败后 60 秒再试。
 
 **订阅保护**：核心生命周期事件订阅失败才算失败；行为、系统和版本化事件分别订阅，单个类型不被内核接受不影响其他。
 
-验收补充（只用虚构文件）：在 Agent 中执行 `ssh-add -l` 应出现 `socket` 事件，开启拦截后应被拒绝而 `ssh -T git@github.com` 仍可用；`sudo -n true` 应出现 `privilege` 事件并在受限命令拦截下被拒绝；向 `~/Library/LaunchAgents` 写入 plist 应被拒绝而 `ls` 该目录成功，系统设置里新增登录项应在安全活动中出现「新增启动项」；锁屏再解锁应在安全事件中出现会话事件；进程页应显示签名 Team ID 与 AI 归属，网络活动页状态应显示「审计扩展提供全机连接」。
+验收补充（只用虚构文件）：在 Agent 中执行 `ssh-add -l` 应出现 `socket` 事件，开启拦截后应被拒绝而 `ssh -T git@github.com` 仍可用；`sudo -n true` 应出现 `privilege` 事件并在受限命令拦截下被拒绝；向 `~/Library/LaunchAgents` 写入 plist 应被拒绝而 `ls` 该目录成功，系统设置里新增登录项应在「AI 活动 › 全部记录 › 安全时间线」中出现「新增启动项」；锁屏再解锁应在安全时间线中出现会话事件；「运行中的进程」应显示签名 Team ID 与 AI 归属，网络活动页状态应显示「审计扩展提供全机连接」。
 
 ### 2026-12-19 询问模式、自我防护、行为链与新增事件
 

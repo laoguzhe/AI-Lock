@@ -4,9 +4,13 @@
 
 # AI Lock
 
-AI Lock is a free, native Swift/AppKit utility for macOS. It is primarily designed to monitor AI tools and ensure they don't misbehave. (Apple has approved the Endpoint Security capability; system-wide file auditing and sensitive-location blocking require the audit extension embedded in a signed build.) It also integrates system monitoring, network diagnostics, quick launch, Dock locking during multi-display collaboration, menu bar icon crowding solutions, and multi-display assistance features. It requires macOS 14 or later. Only Apple Silicon Macs (M-series chips, arm64) are supported.
+AI Lock is a free, native macOS app that keeps watch over the AI tools on your Mac, such as Claude Code, Codex, Cursor, ChatGPT and Devin. When an AI tries to read your SSH keys or cloud credentials, write to startup items, escalate with sudo, or send files to another machine, AI Lock pauses it and asks whether to allow or block. Every risky action is logged in plain language. It also includes network activity records, network diagnostics, a quick action bar, and two small tools: Dock Lock and Menu Bar Organizer.
 
-Local files and app settings stay on your Mac. At launch, the app attempts to refresh the public speed-test node catalog from GitHub; other diagnostics and online lookups connect to external services when used.
+It requires macOS 14 or later. Only Apple Silicon Macs (M-series chips, arm64) are supported. Live auditing and blocking run in an Endpoint Security system extension. Apple has approved this capability, and the extension ships inside the release build.
+
+Records stay on your Mac. At launch, the app contacts GitHub to check for updates and to refresh the public speed-test node catalog. Network diagnostics connect to external services when you use them.
+
+Screenshots show the Chinese interface. The app has a full English interface; switch it in Settings › General › Language.
 
 # If you're interested in cross-model permanent memory, check out my other project [DAOSHI](https://daoshi.me)
 
@@ -15,89 +19,187 @@ Local files and app settings stay on your Mac. At launch, the app attempts to re
 - [Download the latest DMG from GitHub Releases](https://github.com/laoguzhe/AI-Lock/releases/latest)
 - [Download AI Lock DMG directly](https://github.com/laoguzhe/AI-Lock/releases/latest/download/AILock.dmg)
 
-AI Lock is free and has no subscription or in-app purchases. Open the downloaded DMG, drag `AI Lock.app` to Applications, then launch it from Launchpad or Finder. macOS may ask for permissions when you first use file search or DockLock.
+AI Lock is free and has no subscription or in-app purchases. Open the downloaded DMG, drag `AILock.app` to Applications, then launch it from Launchpad or Finder.
 
-> The repository must be Public for these links and in-app updates to work without GitHub credentials.
+On first launch, AI Lock installs its audit extension automatically. Approve the extension when macOS asks, then turn on AI Lock Audit Extension under Privacy & Security › Full Disk Access. From then on, monitoring starts automatically and reconnects after the extension updates or restarts.
 
-## Features
+## Menu bar: the verdict at a glance
 
-![AI Lock menu bar overview with live metrics, feature modules, and quick search](screenshots/features-overview.png)
+<p align="center"><img src="screenshots/menubar-popover.png" alt="Menu bar popover with today's blocked and unblocked high-risk actions, AI tools on this Mac, feature switches and search" width="380"></p>
 
-The overview brings CPU, memory, disk, and network status together with the module shortcuts and search. Metrics shown are live values from the capture.
+Click the AI Lock icon in the menu bar. The top of the popover shows today's verdict: how many high-risk actions were blocked and how many were not, with the matching records listed below. Click a record to jump straight to its details in AI Activity.
 
-### System monitoring and maintenance
+Further down, in order:
 
-- **Resource overview and alerts:** Samples CPU, memory, disk, network, swap, battery, and thermal status. Configure thresholds and notifications. Alerts can continue in the background while the overview window is closed, with a cooldown for repeated alerts of the same type.
+- the AI tools installed on this Mac;
+- the status of AI Activity and Network Activity;
+- switches for Dock Lock and Menu Bar Organizer;
+- a search field;
+- a bottom row with CPU, memory, disk and network readings.
 
-### Network activity and diagnostics
+Choose which feature cards appear in the popover, and in what order, under Settings › Home Icons.
 
-- **Network activity:** While the app runs, it records every program's network use in the background: one row per program (an app's helper processes count as the app), each address listed once with a connection count. Rows show last activity, number of addresses, network scope and total upload and download; open one to see every address it used. Search, filter (online now, today, all; scope; AI-related only) and export CSV. Records stay on this Mac for 7 days. With the audit extension the extension reads system-wide sockets every 5 seconds with system privileges (including other users' processes, full executable paths and AI attribution); otherwise lsof is used every 15 seconds. Polling misses very short connections, but traffic comes from nettop and still counts toward the totals. When a program started by an AI uploads more than 20 MB within a minute, a prompt offers Block (ends the program at once; data already sent cannot be recalled), Allow or Always Allow; large uploads by other programs are only marked in the list.
-- **Network diagnostics:** Run speed tests, compare endpoints and interfaces, query DNS, trace routes with ICMP, measure ping loss and jitter, test TCP ports and IPv6 connectivity, and inspect local IP, gateway, routes, and proxy settings. Copy or export a report.
-- **Automatic speed-test fallback:** If macOS `networkQuality` does not return a valid result, AI Lock tries the selected backup nodes, preferring Shanghai Telecom and Cloudflare. It reports a successful download separately when upload is unavailable or fails rather than presenting a one-way result as a complete test. At launch, it attempts to update China Telecom, Unicom, and Mobile node metadata from public GitHub CSV files. If that request fails, it keeps the last successful catalog and built-in nodes.
-- **Network filtering preparation:** The project includes Network Extension content-filtering code and prototype configuration. System-wide filtering requires a signed extension, the relevant Apple capability, user approval, and testing on a real Mac. The default release does not claim to provide an enabled system-wide filter.
+## AI Activity
 
-![Network activity summary with connection counts, rates, and filters](screenshots/network-activity.png)
+![AI Activity overview with status banner, today's counts, running AI, 7-day trend and per-tool breakdown](screenshots/ai-activity.png)
 
-Connection rows are cropped from the screenshot to protect privacy.
+AI Activity is the first page of the main window. It gives the verdict first, then the details:
 
-![Network diagnostics dashboard with latency, speed, DNS, ping, route, and local-configuration panels](screenshots/network-diagnostics.png)
+- **Status banner:** whether any high-risk action went unblocked today. You can switch the protection mode right from the banner.
+- **Today's counts:** risky, blocked and allowed actions today, plus the 7-day total.
+- **Running AI:** how many programs each AI tool has started and how much CPU and memory they use. Expand a tool to see which programs.
+- **Trend and breakdown:**
+  - 7-day trend;
+  - counts by AI tool;
+  - counts by risk type: Keys & Privacy, Files Leaving, Startup Items, Admin Rights, Download & Run, Tampering and Other.
+- **Recent risky actions:** plain-language notes on which AI did what, what it could lead to, and whether it was blocked, allowed or only logged. Click Details for the process chain, paths and other technical information.
+- **All Records:** for deeper digging, with five tabs: File Events, Running Processes, AI Calls, Security Timeline, and Apps & Network. Filter by program, app, operation and time.
 
-This screenshot shows the idle dashboard before diagnostics have run; it contains no local addresses or test results.
+AI Lock sends a notification in two cases: programs an AI started are still running after the AI quits, or a program started by AI stays above 80% CPU for 2 minutes. From the notification you can end the program or stop further reminders.
 
-Network diagnostics connect to the selected test endpoints. The launch-time GitHub request updates only public speed-test catalog metadata. Each fallback node downloads at most a 4 MiB sample; nodes that support upload testing receive a 2 MiB test payload. These tests do not upload user files. The transport protocol depends on the selected node; some backup nodes use unencrypted HTTP and can observe connection metadata and test payloads. CDN or VPN routing can affect the apparent location of a node, and an unresponsive probe does not always indicate a network failure.
+### Protection mode: ask, block or just log
 
-### Files and AI tool activity
+![Settings › AI Protection with protection mode, always-allowed actions and protection scope](screenshots/ai-protection.png)
 
-The supplemental local index includes hidden files and folders. The quick-action window is 95% opaque and uses a thin divider between input and results.
+The local path under Always Allowed is blurred in this screenshot.
 
-- **Unified floating search:** Search local apps, files and folders indexed by Spotlight, and AI Lock actions. Open a result or reveal it in Finder. The app also keeps a bounded local name cache for common folders.
-- **Quick action bar:** Double-press Command to open it. Search apps, files, and actions; navigate with the keyboard and sort by recent use. Enter `> command` to explicitly choose running a command in Terminal. Ordinary search text is never executed automatically.
-- **File activity audit and sensitive-location protection:** The Endpoint Security audit extension tracks process launches and spawns live, so shells, scripts and commands started by an AI program join one AI process tree (falling back to the environment variable names AI tools set for their children when name rules do not match); system-wide mode keeps sensitive-path access plus file modifications and behaviour of AI process trees; ordinary file reads by AI trees are not recorded. It records open, create, write, close, delete, move, clone, copy, hard-link, exchange-data and truncate events, plus behavioural clues from AI trees: running notable system commands (command path and first sub-command only), connecting to local sockets such as ssh-agent, gpg-agent or Docker, sudo / su / switching to root, signalling processes outside the tree, obtaining task ports or attaching debuggers, removing quarantine attributes and mounting volumes. Event details list new connections from the same AI tree within 2 minutes after an access, as timing only. The optional protection policy denies or logs, by mode, AI process-tree access to SSH and cloud credential locations, connections to key agent or container sockets, execution of selected restricted commands, sending files or data to another machine with curl, wget, scp, sftp, rsync, rclone or nc (judged from the command line before it runs; downloads and requests to this Mac do not count), and writes to startup item folders (reads stay allowed); it offers a dry-run mode and exception programs and is off by default. OPEN does not prove the content was read and CLOSE.modified does not mean every write was captured. Requires installing the audit extension, approving it in System Settings and granting it Full Disk Access; **only release builds packaged with the approved profile include the extension**.
-- **Security events:** While the audit extension runs or the Security Activity page is open, system-wide security events are recorded: logins and logouts, screen lock and unlock, authentication, SSH remote logins, screen sharing connections, sudo / su, startup item registrations, profile installs, kernel extension loads, account and group changes, volume mounts, and XProtect detections and remediations; macOS 15 adds user Gatekeeper overrides and 15.4 adds privacy permission grants and revocations. Not limited to AI processes; events started by an AI process tree carry an AI tag. Metadata only, kept locally for 7 days.
-- **Running AI and process alerts:** The AI Activity overview lists the AI tools that are running, with how many programs each started and their CPU and memory use. All Records › Running Processes lists only AI process trees and unsigned or ad-hoc signed programs, with signing ID, Team ID, lineage, command line, working directory and listening ports. A background sample runs every 5 seconds and sends a notification when programs an AI started are still running a minute after the AI quit, or when a program started by AI (not the AI tool itself) stays above 80% CPU for 2 minutes; the notification can end the program or stop further reminders. AI Lock rechecks the PID, start time and path before ending anything, asks the program to quit, and force-ends it only if it is still running 3 seconds later. Requires the audit extension; use the built-in Activity Monitor for ordinary processes.
-- **Agent Hooks:** Configure hooks for Claude Code, Codex, and Cursor to record sessions, tools, paths or commands, and completion, failure, or block status for calls that pass through those hooks. Rules can block some writes to sensitive paths or dangerous command patterns. Event metadata and rules stay on the Mac; file contents and tool output are not stored. Hooks cover only calls that trigger the configured hooks and are not a full-machine monitor.
+Protection applies only to AI tools and the commands they start; other programs are unaffected. There are four modes, switchable from the AI Activity overview or Settings › AI Protection:
 
-![Quick action bar showing Network Activity and Network Diagnostics for the “network” query](screenshots/quick-search.png)
-
-The screenshot shows suggestions only; it does not open a module or run a command.
-
-![Security Activity view with File Activity status and Agent Hooks connections](screenshots/file-activity.png)
-
-The screenshot shows File Activity before Endpoint Security is connected and Agent Hooks connection status; event details are omitted.
-
-File activity requires the relevant permissions. See the [extension notes](extensions/README.md) for extension status and limitations.
-
-### Quick tools
-
-Configure these under Quick Tools in the main window sidebar, or switch them on and off from the menu bar popover.
-
-- **DockLock:** On multi-display setups, restrict the pointer from crossing an edge away from the target display and return the pointer to the Dock on that display when idle. Real mouse movement cancels a return in progress. Accessibility permission is required.
-- **Menu bar organizer:** Fold less-used menu bar icons to the left of an arrow and expand them on demand. Configure automatic collapse after expansion.
-
-| DockLock | Menu bar organizer |
+| Mode | What happens |
 | --- | --- |
-| ![DockLock settings](screenshots/docklock.png) | ![Menu bar organizer settings](screenshots/menu-bar.png) |
+| **Ask Me** (default) | When an AI touches a protected location, AI Lock pauses it and shows a prompt in the top-right corner: Block (Recommended), Allow or Always Allow. "Don't ask again for this kind of action while it runs" is checked by default. If you don't answer before the system deadline (usually a little over ten seconds), the action is allowed and logged. |
+| **Auto-Block** | Blocks without asking. |
+| **Log Only** | Logs without interrupting you or blocking. |
+| **Off** | Neither asks nor blocks; risky actions only appear in the records. |
 
-## Permissions and privacy
+These locations and actions are protected by default:
 
-Most AI Lock data stays on the Mac. Agent Hooks events are not uploaded by default. Network diagnostics connect to the test servers selected or configured by the user. Some features need explicit authorization:
+- the SSH key folder;
+- cloud credentials (AWS / Azure / GCloud);
+- Git and network credential files (.git-credentials / .netrc);
+- startup item folders (writes only; reads stay allowed);
+- key agent sockets (ssh-agent / gpg-agent / 1Password);
+- privilege and account commands (sudo / su / dscl / sysadminctl);
+- sending files to another machine with curl, wget, scp, sftp, rsync, rclone or nc (downloads and requests to this Mac don't count).
 
-- **Accessibility:** Required for DockLock and some global shortcut actions.
-- **Input Monitoring:** Required for some global shortcut listeners. Open the authorization page from the shortcut settings in the app.
-- **Full Disk Access:** Extends file search. App and action search remain available without it.
-- **Endpoint Security / Network Extension:** Needed only for system-wide auditing, blocking or filtering. Extensions must be signed with a provisioning profile that carries the capability, embedded, and approved by the system; ordinary privacy permissions alone cannot enable them.
+These are off by default and can be turned on under Protection Scope (Advanced):
 
-AI Lock does not represent an unauthorized feature as successfully collecting data. File activity history and Agent Hooks data can be deleted from their respective modules. Review each feature's description and choose an appropriate collection scope and retention period.
+- GPG keys;
+- Docker / Kubernetes credentials;
+- package manager tokens;
+- the Docker socket;
+- keychain commands;
+- system configuration and automation commands;
+- preventing AI from quitting or tampering with AI Lock.
 
-Save Thresholds is gray until a setting changes, disabled while saving, and disabled again after saving. Switching modules reuses the same window and preserves its position and size.
+Actions you chose Always Allow for are listed under Always Allowed, and you can switch any of them back to asking at any time. `/usr/bin/ssh` is an exception by default, so git push started by an AI still works.
 
-## Shortcuts and settings
+<details>
+<summary>What the audit extension records (technical details)</summary>
 
-Configure `⌘⌃1–9` to open modules. The quick action bar supports double-pressing Command or `⌘⌃⌥Space`. Unified floating search defaults to `⌥Space`. Settings include module visibility and order, alert thresholds, startup behavior, and shortcuts.
+- **File auditing:** the audit extension tracks process launches and spawns live, so shells, scripts and commands started by an AI program join one AI process tree. When name rules don't match, it falls back to the environment variable names AI tools set for their child processes.
+  - System-wide mode keeps sensitive-path access plus file modifications and behaviour of AI process trees. Ordinary file reads by AI trees are not recorded.
+  - Recorded file events: open, create, write, close, delete, move, clone, copy, hard link, exchange data and truncate.
+  - Behavioural clues from AI trees: running notable system commands (command path and first sub-command only), connecting to local sockets such as ssh-agent, gpg-agent or Docker, sudo / su / switching to root, signalling processes outside the tree, obtaining task ports or attaching debuggers, removing quarantine attributes, and mounting volumes.
+  - Event details list new connections from the same AI tree within 2 minutes after an access. This shows timing only.
+  - OPEN does not prove the content was read, and CLOSE.modified does not mean every write was captured.
+- **Security Timeline:** while the audit extension runs, it records system-wide security events:
+  - logins and logouts, screen lock and unlock, authentication, SSH remote logins, screen sharing connections;
+  - sudo / su, startup item registrations, profile installs, kernel extension loads, account and group changes, volume mounts;
+  - XProtect detections and remediations;
+  - user Gatekeeper overrides from macOS 15, and privacy permission grants and revocations from macOS 15.4.
 
-![Settings page with appearance, text size, language, and login options](screenshots/settings.png)
+  These events are not limited to AI processes; events started by an AI process tree carry an AI tag. Metadata only, kept on this Mac for 7 days.
+- **Running Processes:** lists only AI process trees and unsigned or ad-hoc signed programs, with signing ID, Team ID, lineage, command line, working directory and listening ports. A background sample runs every 5 seconds. Before ending a program, AI Lock rechecks its PID, start time and path, asks it to quit, and force-ends it only if it is still running 3 seconds later. Use the built-in Activity Monitor for ordinary processes.
+- **AI Calls (Agent Hooks):** under Settings › AI Protection › AI Call Monitoring, you can install hooks for Claude Code, Codex, Cursor, Windsurf, Gemini CLI and OpenCode.
+  - Records sessions, tools, paths or commands, and completion, failure or block status for calls that pass through the hooks.
+  - Rules can block some writes to sensitive paths or dangerous commands.
+  - Event metadata and rules stay on the Mac; file contents and tool output are not stored.
+  - Hooks cover only calls that trigger them; they are not a system-wide monitor.
+- Requires installing the audit extension, approving it in System Settings and giving it Full Disk Access. **Only release builds packaged with the approved profile include the extension.** See the [extension notes](extensions/README.md) for status and limitations.
 
-The screenshot illustrates the settings layout; specific options and values reflect each user's preferences.
+</details>
+
+## Network Activity
+
+![Network Activity with programs online today, online now, AI-related programs, large uploads today and live speed](screenshots/network-activity.png)
+
+To protect privacy, the screenshot keeps only the summary and filter area; the program list is cropped out.
+
+AI Lock records every program's network use in the background, one row per program (an app's helper processes count as the app). The top of the page shows the number of programs online today, programs online now, AI-related programs, large uploads today, and live speed.
+
+When a program started by an AI uploads more than 20 MB within a minute, a prompt asks what to do:
+
+- Block: ends the program at once; data already sent cannot be recalled;
+- Allow;
+- Always Allow.
+
+Large uploads by other programs are only marked in the list.
+
+Search and filter the list (online now, today, all; network scope; AI-related only), export CSV, or pause or clear recording. Records stay on this Mac for 7 days.
+
+<details>
+<summary>How it collects (technical details)</summary>
+
+- Each address is listed once with a connection count; open a program to see every address it used.
+- With the audit extension, the extension reads system-wide sockets every 5 seconds with system privileges, including other users' processes, full executable paths and AI attribution. Otherwise, lsof is used every 15 seconds.
+- Polling misses very short connections, but traffic is measured with nettop and still counts toward the totals.
+- The project includes Network Extension content-filtering code and prototype configuration. System-wide filtering requires a signed extension, the relevant Apple capability, user approval and testing on a real Mac; the default release does not provide an enabled system-wide filter.
+
+</details>
+
+### Network Diagnostics
+
+![Network Diagnostics with regional latency map, speed test, DNS, latency and loss, route path and local configuration](screenshots/network-diagnostics.png)
+
+Local addresses, the public IP, the ISP and route addresses are blurred in this screenshot.
+
+Open it with the Network Diagnostics button at the top right of Network Activity. It can:
+
+- run speed tests and compare endpoints and interfaces;
+- query DNS and trace routes with ICMP;
+- measure ping loss and jitter;
+- test TCP ports and IPv6 connectivity;
+- show local IP, gateway, routes and proxy settings.
+
+You can copy or export a report.
+
+<details>
+<summary>Speed-test nodes and privacy</summary>
+
+- **Automatic fallback:** if macOS `networkQuality` does not return a valid result, AI Lock tries the selected backup nodes, preferring Shanghai Telecom and Cloudflare. A successful download is reported separately when upload is unavailable or fails, rather than presenting a one-way result as a complete test.
+- **Node catalog:** at launch, the app tries to update China Telecom, Unicom and Mobile node metadata from public GitHub CSV files. If that fails, it keeps the last successful catalog and the built-in nodes.
+- **Data volume:** each fallback node downloads at most a 4 MiB sample; nodes that support upload testing receive a 2 MiB test payload. These tests do not upload user files.
+- **Protocol and privacy:** the transport depends on the node. Some backup nodes use unencrypted HTTP and can see connection metadata and test payloads.
+- **Reading results:** CDN or VPN routing can change a node's apparent location, and an unresponsive probe does not always mean a network failure.
+
+</details>
+
+## Quick action bar
+
+![Quick action bar showing Network Activity and Network Diagnostics for the “网络” (network) query](screenshots/quick-search.png)
+
+Double-press ⌘ to open it, or set another shortcut under Settings › Keyboard Shortcuts. With the quick action bar you can:
+
+- search local apps, files and folders indexed by Spotlight, and AI Lock pages;
+- navigate with the keyboard; results are sorted by recent use;
+- enter `> command` to explicitly choose running a command in Terminal;
+- enter a URL to open it in the browser.
+
+Ordinary search text is never executed automatically.
+
+The supplemental local index includes hidden files and folders, and the app keeps a bounded name cache for common folders. The menu bar popover has the same search field at the bottom.
+
+## Quick tools
+
+Configure these in the Quick Tools group of the main window sidebar, or switch them on and off from the menu bar popover.
+
+- **Dock Lock (DockLock):** on multi-display setups, keeps the Dock on the display you choose. It stops the pointer from entering the target display across an edge from another display, and returns the pointer to the target display when idle. Real mouse movement cancels a return in progress. Requires Accessibility permission.
+- **Menu Bar Organizer:** folds less-used menu bar icons to the left of an arrow and expands them on demand, with optional automatic collapse after expanding.
+
+| Dock Lock | Menu Bar Organizer |
+| --- | --- |
+| ![Dock Lock settings](screenshots/docklock.png) | ![Menu Bar Organizer settings](screenshots/menu-bar.png) |
 
 DockLock also supports preferences for edge margin and target display, for example:
 
@@ -107,7 +209,45 @@ defaults write com.laogu.ailock autoSnap -bool true
 defaults write com.laogu.ailock targetDisplay -string builtin # builtin | main | display ID
 ```
 
-Settings normally reload within a few seconds. The app log is at `~/Library/Logs/AILock.log`.
+Settings normally reload within a few seconds.
+
+## Settings
+
+![Settings › General with theme, text size, language, menu bar metrics and launch at login](screenshots/settings.png)
+
+Settings no longer open in a separate window; each section is listed directly in the main window sidebar:
+
+- **General:**
+  - General: theme, text size, language, menu bar metrics, launch at login;
+  - Keyboard Shortcuts: the global shortcut for the quick action bar;
+  - Home Icons: which feature cards the menu bar popover shows, and their order.
+- **Monitoring:**
+  - Alert Thresholds;
+  - AI Protection: protection mode, always-allowed actions, protection scope and AI Call Monitoring;
+  - System Extensions: install and run status of the audit extension.
+- **Quick Tools:** Dock Lock, Menu Bar Organizer.
+- **System:** About.
+
+Alert Thresholds has two parts:
+
+- **AI risk alerts:** one switch that sends system notifications when an AI's risky action is detected or blocked, when an AI leaves programs running after it quits, or when a program started by AI keeps the CPU busy for a long time.
+- **Resource thresholds:** CPU, memory, free disk space, network rate, battery level and temperature, with a notification when a threshold is crossed. Camera and microphone use reminders are here too, off by default.
+
+Readings you tick under General › Menu Bar Metrics appear in the menu bar and turn red when they cross a threshold.
+
+The app log is at `~/Library/Logs/AILock.log`.
+
+## Permissions and privacy
+
+AI Lock's records stay on your Mac and are not uploaded. Some features need your explicit permission:
+
+- **Audit extension (Endpoint Security):** required for AI Activity, blocking and system-wide network records. It installs on first launch; approve it in System Settings and give AI Lock Audit Extension Full Disk Access. The extension must be signed with a provisioning profile that carries the capability and embedded in the app; ordinary privacy permissions alone cannot enable it.
+- **Accessibility:** required for DockLock and some global shortcut actions.
+- **Input Monitoring:** required for some global shortcut listeners. Open the system authorization page from Settings › Keyboard Shortcuts.
+- **Full Disk Access (main app):** extends file search. App and action search remain available without it.
+- **Network Extension:** needed only for system-wide network filtering, which the default release does not enable.
+
+AI Lock does not present an unauthorized feature as successfully collecting data. Local records can be deleted from the relevant pages. Before enabling collection, review each feature's description and choose a scope and retention period that suit you.
 
 ## Build and create a DMG
 
@@ -117,13 +257,19 @@ Install Xcode Command Line Tools. Build the development app with:
 ./build.sh
 ```
 
-With a Developer ID Application certificate and configured `notarytool` profile, `release.sh` creates a signed, notarized DMG that passes Gatekeeper validation:
+With a Developer ID Application certificate and a configured `notarytool` profile, `release.sh` creates a signed, notarized DMG that passes Gatekeeper validation:
 
 ```bash
 VERSION="$(cat VERSION)" BUILD_NUM="$(cat BUILD_NUM)" ./release.sh
 ```
 
-This script creates a local DMG and does not create a GitHub Release. Public releases commit and push the source before building, notarizing, and uploading the DMG, SHA-256 checksum, and `AILock-update.json` manifest. The repository must be public so the app can check for and download updates without GitHub credentials. At launch, the app checks the update manifest; when a newer version is available, it prompts the user, verifies the downloaded file, installs the update, and relaunches.
+This script creates a local DMG and does not create a GitHub Release. Public releases go in this order:
+
+1. commit and push the source;
+2. build and notarize;
+3. upload the DMG, SHA-256 checksum and `AILock-update.json` manifest.
+
+The repository must be public so the app can check for and download updates without GitHub credentials. At launch, the app checks the update manifest. When a newer version is available, it prompts the user, verifies the download, installs the update and relaunches.
 
 The repository does not include the automated publishing script; maintainers manage release credentials and publishing locally.
 
@@ -131,7 +277,7 @@ Other development checks are listed in [`tests/`](tests/). Packaging the audit e
 
 ## License and attribution
 
-This project uses a **modified MIT license with source attribution**. It permits free use, copying, modification, and redistribution, including commercial use. Redistributions must retain the license and credit AI Lock as the source. Modified versions must also describe their changes. This is not the unmodified standard MIT license; see [LICENSE](LICENSE) for the complete terms.
+This project uses a **modified MIT license with source attribution**. It permits free use, copying, modification and redistribution, including commercial use. Redistributions must retain the license and credit AI Lock as the source, and modified versions must describe their changes. This is not the unmodified standard MIT license; see [LICENSE](LICENSE) for the complete terms.
 
 Attribution example:
 
@@ -139,4 +285,4 @@ Attribution example:
 
 A modified version can add: `Modified by <name>; changes: <summary>.`
 
-The code is primarily written in Swift and uses AppKit, SwiftUI, and macOS system frameworks. See [`extensions/README.md`](extensions/README.md) for extension implementation limits.
+The code is primarily written in Swift and uses AppKit, SwiftUI and macOS system frameworks. See [`extensions/README.md`](extensions/README.md) for extension implementation limits.
