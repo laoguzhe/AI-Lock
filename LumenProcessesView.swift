@@ -12,12 +12,22 @@ import UserNotifications
 
 extension Notification.Name {
     static let showAIProcesses = Notification.Name("ailock.ai-activity.show-processes")
+    static let showAIIncident = Notification.Name("ailock.ai-activity.show-incident")
 }
 
 enum AIActivityNavigation {
+    /// Kept until the AI 活动 page reads it: a page created by this open appears after the notification is posted.
+    static var pendingIncident: UUID?
+
     static func showProcesses() {
         _ = DashboardWindow.open(.files)
         NotificationCenter.default.post(name: .showAIProcesses, object: nil)
+    }
+
+    static func showIncident(_ id: UUID) {
+        pendingIncident = id
+        _ = DashboardWindow.open(.files)
+        NotificationCenter.default.post(name: .showAIIncident, object: nil)
     }
 }
 
@@ -74,7 +84,10 @@ final class AIProcessWatcher: ObservableObject {
 
     static func icon(_ rootExecutable: String?) -> NSImage? {
         guard let root = rootExecutable, let range = root.range(of: ".app/") else { return nil }
-        let bundle = String(root[..<range.lowerBound]) + ".app"
+        return icon(bundle: String(root[..<range.lowerBound]) + ".app")
+    }
+
+    static func icon(bundle: String) -> NSImage {
         if let cached = icons[bundle] { return cached }
         let image = NSWorkspace.shared.icon(forFile: bundle)
         icons[bundle] = image

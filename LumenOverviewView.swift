@@ -3,7 +3,7 @@ import SwiftUI
 
 // ============================================================================
 //  菜单栏总览弹窗
-//  按杀毒软件的思路：先给防护结论和今日战果，再列最近的危险操作，然后是功能开关和搜索。
+//  按杀毒软件的思路：先给今天拦住和没拦住的数量，紧跟着列出对应的操作，然后是本机 AI 工具、功能开关和搜索。
 //  资源读数只留底部一行小字，超过预警阈值时变色。
 // ============================================================================
 
@@ -14,6 +14,7 @@ struct LumenOverviewView: View {
     @ObservedObject private var badgeCenter = ModuleBadgeCenter.shared
     @ObservedObject private var audit = AuditExtensionClient.shared
     @ObservedObject private var extensions = SystemExtensionController.shared
+    @ObservedObject private var aiProcesses = AIProcessWatcher.shared
 
     @AppStorage("overview.fontScale.v1") private var fontSize = 1.0
     @AppStorage("overview.language") private var selectedEnglish = false
@@ -25,6 +26,7 @@ struct LumenOverviewView: View {
     @State private var needsDiskAccess = false
     @State private var dockLockEnabled = DashboardWindow.dockLockEnabled
     @State private var dragging: String?
+    @State private var installedAIApps: [(name: String, path: String)] = []
 
     private var snapshot: SystemSnapshot { monitoring.snapshot }
     private let search = QuickSearch.shared
@@ -37,15 +39,14 @@ struct LumenOverviewView: View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
                 topBar
-                hero(verdict)
+                hero(verdict, stats)
             }
             .background(LinearGradient(colors: [verdict.colors.wash, verdict.colors.wash.opacity(0)],
                                        startPoint: .topLeading, endPoint: .bottomTrailing))
             .hairlineBottom()
 
             VStack(alignment: .leading, spacing: 12) {
-                statsPanel(stats)
-                recentSection
+                aiToolsSection(stats)
                 if !featureModules.isEmpty { featureSection }
                 footer
             }
@@ -57,7 +58,14 @@ struct LumenOverviewView: View {
         .frame(width: 392)
         .background(Lumen.Palette.raised)
         .preferredColorScheme(DashboardWindow.preferredColorScheme)
-        .onAppear { Lumen.scale = resolvedScale }
+        .onAppear {
+            Lumen.scale = resolvedScale
+            installedAIApps = Self.findInstalledAIApps()
+            ApplicationCatalog.shared.refreshIfNeeded()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ApplicationCatalog.didUpdate)) { _ in
+            installedAIApps = Self.findInstalledAIApps()
+        }
         .onChange(of: fontSize) { _, value in
             Lumen.scale = CGFloat(value > 3 ? value / 13 : value)
         }
@@ -101,12 +109,6 @@ struct LumenOverviewView: View {
                 NSApp.appearance = DashboardWindow.preferredAppearance
                 NotificationCenter.default.post(name: .appearanceModeChanged, object: nil)
             }
-            IconAction(symbol: "slider.horizontal.3", help: "设置") {
-                DashboardWindow.openPreferences()
-            }
-            IconAction(symbol: "power", help: "退出 AI Lock") {
-                NSApplication.shared.terminate(nil)
-            }
         }
         .padding(.horizontal, 15)
         .frame(height: 40)
@@ -114,130 +116,167 @@ struct LumenOverviewView: View {
 
     // ---------------------------------------------------------------- 防护结论
 
-    private func hero(_ verdict: AIProtectionVerdict) -> some View {
-        HStack(alignment: .center, spacing: 14) {
-            ShieldBadge(symbol: verdict.symbol, ink: verdict.colors.ink)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(verdict.title)
-                    .font(.system(size: 16 * Lumen.scale, weight: .semibold))
-                    .foregroundStyle(Lumen.Palette.text)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(verdict.detail)
-                    .font(.system(size: 11 * Lumen.scale))
-                    .foregroundStyle(Lumen.Palette.textMuted)
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 10) {
-                    if let action = verdict.action {
-                        Button(action.title, action: action.run)
-                            .lumenButton(.primary, compact: true)
-                            .disabled(extensions.busy)
-                    } else {
-                        Button(L10n.text("查看详情")) { open(.files) }
-                            .lumenButton(.secondary, compact: true)
+    /// 防护在运行时只给今天的两个数字和对应记录；没在运行时照旧说明原因并给修复按钮。
+    private func hero(_ verdict: AIProtectionVerdict, _ stats: AuditThreatStats) -> some View {
+        let protecting = audit.active && audit.protection.mode != .off
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 14) {
+                ShieldBadge(symbol: verdict.symbol, ink: verdict.colors.ink)
+                if protecting {
+                    HStack(alignment: .top, spacing: 26) {
+                        heroCount("已拦截", stats.today.blocked, ink: Lumen.Palette.activeInk)
+                        heroCount("未拦截", stats.unblockedHighToday, ink: Lumen.Palette.cautionInk)
                     }
-                    if audit.active && audit.protection.mode != .off {
-                        Text(L10n.format("防护方式：%{0}", arguments: [L10n.text(audit.protection.mode.title)]))
-                            .font(.system(size: 10.5 * Lumen.scale))
-                            .foregroundStyle(Lumen.Palette.textFaint)
-                            .lineLimit(1)
+                } else {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(verdict.title)
+                            .font(.system(size: 16 * Lumen.scale, weight: .semibold))
+                            .foregroundStyle(Lumen.Palette.text)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(verdict.detail)
+                            .font(.system(size: 11 * Lumen.scale))
+                            .foregroundStyle(Lumen.Palette.textMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let action = verdict.action {
+                            Button(action.title, action: action.run)
+                                .lumenButton(.primary, compact: true)
+                                .disabled(extensions.busy)
+                                .padding(.top, 4)
+                        }
                     }
                 }
-                .padding(.top, 4)
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
+            if audit.active { heroRecords }
         }
         .padding(.horizontal, 16)
         .padding(.top, 4)
-        .padding(.bottom, 16)
+        .padding(.bottom, 14)
     }
 
-    // ---------------------------------------------------------------- 今日统计
-
-    private func statsPanel(_ stats: AuditThreatStats) -> some View {
-        Button { open(.files) } label: {
-            HStack(spacing: 0) {
-                statCell("今日危险操作", stats.today.total, symbol: "exclamationmark.triangle.fill", tint: Lumen.Palette.danger, ink: Lumen.Palette.dangerInk)
-                statDivider
-                statCell("今日已拦截", stats.today.blocked, symbol: "hand.raised.fill", tint: Lumen.Palette.active, ink: Lumen.Palette.activeInk)
-                statDivider
-                statCell("今日已放行", stats.today.allowed, symbol: "arrow.right.circle.fill", tint: Lumen.Palette.caution, ink: Lumen.Palette.cautionInk)
-                statDivider
-                statCell("近 7 天", stats.week.total, symbol: "calendar", tint: Lumen.Palette.textFaint, ink: Lumen.Palette.text)
-            }
-            .padding(.vertical, 11)
-            .lumenPanel(radius: 10)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var statDivider: some View {
-        Rectangle().fill(Lumen.Palette.hairlineSoft).frame(width: 1, height: 30)
-    }
-
-    private func statCell(_ label: String, _ value: Int, symbol: String, tint: Color, ink: Color) -> some View {
-        VStack(spacing: 4) {
+    private func heroCount(_ label: String, _ value: Int, ink: Color) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
             Text(String(value))
-                .font(.system(size: 20 * Lumen.scale, weight: .semibold, design: .rounded))
+                .font(.system(size: 28 * Lumen.scale, weight: .semibold, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(value > 0 ? ink : Lumen.Palette.text)
-            HStack(spacing: 3) {
-                Image(systemName: symbol)
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .foregroundStyle(tint)
-                Text(L10n.text(label))
-                    .foregroundStyle(Lumen.Palette.textMuted)
-            }
-            .font(.system(size: 10 * Lumen.scale))
-            .lineLimit(1)
-            .minimumScaleFactor(0.7)
+            Text(L10n.text(label))
+                .font(.system(size: 11.5 * Lumen.scale))
+                .foregroundStyle(Lumen.Palette.textMuted)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 4)
     }
 
-    // ---------------------------------------------------------------- 最近的危险操作
+    /// 正好是上面两个数字所数的记录：今天被拦下的，加上今天没拦住的高危操作。
+    private var heroRecords: some View {
+        let counted = audit.incidents.filter {
+            Calendar.current.isDateInToday($0.date) && ($0.outcome == .blocked || $0.threat.level == .high)
+        }
+        let shown = Array(counted.prefix(3))
+        return VStack(spacing: 0) {
+            if shown.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.shield.fill")
+                        .foregroundStyle(Lumen.Palette.active)
+                    Text(L10n.text("今天没有高危操作"))
+                        .foregroundStyle(Lumen.Palette.textMuted)
+                    Spacer(minLength: 0)
+                }
+                .font(.system(size: 11.5 * Lumen.scale))
+                .padding(.horizontal, 12)
+                .frame(height: 36)
+            } else {
+                ForEach(Array(shown.enumerated()), id: \.element.id) { index, incident in
+                    OverviewIncidentRow(incident: incident) { AIActivityNavigation.showIncident(incident.id) }
+                        .overlay(alignment: .top) { if index > 0 { rowDivider } }
+                }
+                if counted.count > shown.count {
+                    Button { open(.files) } label: {
+                        HStack(spacing: 2) {
+                            Text(L10n.format("还有 %{0} 条", arguments: [String(counted.count - shown.count)]))
+                            Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
+                            Spacer(minLength: 0)
+                        }
+                        .font(.system(size: 10.5 * Lumen.scale))
+                        .foregroundStyle(Lumen.Palette.textMuted)
+                        .padding(.leading, 34)
+                        .frame(height: 28)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .overlay(alignment: .top) { rowDivider }
+                }
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .lumenPanel(radius: 10)
+    }
 
-    private var recentSection: some View {
-        let recent = Array(audit.incidents.prefix(3))
+    private var rowDivider: some View {
+        Rectangle().fill(Lumen.Palette.hairlineSoft).frame(height: 1).padding(.leading, 34)
+    }
+
+    // ---------------------------------------------------------------- 本机 AI 工具
+
+    private func aiToolsSection(_ stats: AuditThreatStats) -> some View {
+        let tools = localAITools(stats)
         return VStack(alignment: .leading, spacing: 6) {
-            sectionHeader("最近的危险操作") {
-                Button { open(.files) } label: {
-                    HStack(spacing: 2) {
-                        Text(L10n.text("全部记录"))
-                        Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
-                    }
-                    .font(.system(size: 10.5 * Lumen.scale))
-                    .foregroundStyle(Lumen.Palette.textMuted)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-            VStack(spacing: 0) {
-                if recent.isEmpty {
-                    HStack(spacing: 8) {
-                        Image(systemName: "checkmark.shield.fill")
-                            .foregroundStyle(Lumen.Palette.active)
-                        Text(L10n.text("近 7 天没有发现 AI 危险操作"))
-                            .foregroundStyle(Lumen.Palette.textMuted)
-                        Spacer(minLength: 0)
-                    }
-                    .font(.system(size: 11.5 * Lumen.scale))
-                    .padding(.horizontal, 12)
-                    .frame(height: 40)
+            sectionHeader("本机 AI 工具") { EmptyView() }
+            Group {
+                if tools.isEmpty {
+                    Text(L10n.text("还没有发现本机的 AI 工具"))
+                        .font(.system(size: 11.5 * Lumen.scale))
+                        .foregroundStyle(Lumen.Palette.textMuted)
+                        .padding(.horizontal, 4)
+                        .frame(height: 24)
                 } else {
-                    ForEach(Array(recent.enumerated()), id: \.element.id) { index, incident in
-                        OverviewIncidentRow(incident: incident) { open(.files) }
-                            .overlay(alignment: .top) {
-                                if index > 0 {
-                                    Rectangle().fill(Lumen.Palette.hairlineSoft).frame(height: 1).padding(.leading, 34)
-                                }
-                            }
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 62), spacing: 4)], spacing: 4) {
+                        ForEach(tools, id: \.name) { tool in
+                            AIToolTile(name: tool.name, icon: tool.icon) { open(.files) }
+                        }
                     }
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(6)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .lumenPanel(radius: 10)
+        }
+    }
+
+    /// 装在本机的 AI 应用，加上近 7 天有记录或正在运行的 AI（命令行工具没有应用包，只能这样发现）。
+    private func localAITools(_ stats: AuditThreatStats) -> [(name: String, icon: NSImage?)] {
+        var icons: [String: NSImage] = [:]
+        var names = Set<String>()
+        for app in installedAIApps {
+            names.insert(app.name)
+            icons[app.name] = icons[app.name] ?? AIProcessWatcher.icon(bundle: app.path)
+        }
+        for group in aiProcesses.groups {
+            names.insert(group.tool)
+            icons[group.tool] = icons[group.tool] ?? Self.toolIcon(group.tool, root: group.processes.first?.identity?.aiRootExecutable)
+        }
+        for tool in stats.tools {
+            names.insert(tool.name)
+            let root = audit.incidents.first { $0.tool == tool.name }?.records.first?.attribution?.rootExecutable
+            icons[tool.name] = icons[tool.name] ?? Self.toolIcon(tool.name, root: root)
+        }
+        return names.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }.map { (name: $0, icon: icons[$0]) }
+    }
+
+    /// 命令行 AI 的归属根可能是启动它的终端或编辑器（比如在 Devin 里跑 Claude Code），名字对得上才用这个应用的图标。
+    private static func toolIcon(_ name: String, root: String?) -> NSImage? {
+        guard let root, let range = root.range(of: ".app/") else { return nil }
+        let bundle = String(root[..<range.lowerBound]) + ".app"
+        guard URL(fileURLWithPath: bundle).deletingPathExtension().lastPathComponent == name else { return nil }
+        return AIProcessWatcher.icon(bundle: bundle)
+    }
+
+    /// 按应用包名匹配，和 AI 活动里显示的工具名一致。纯后台的辅助程序（如 Claude Code URL Handler）不算。
+    private static func findInstalledAIApps() -> [(name: String, path: String)] {
+        ApplicationCatalog.shared.entries.compactMap { entry in
+            let name = entry.url.deletingPathExtension().lastPathComponent
+            guard AuditAIRules.matches(name),
+                  Bundle(url: entry.url)?.object(forInfoDictionaryKey: "LSBackgroundOnly") as? Bool != true else { return nil }
+            return (name: name, path: entry.url.path)
         }
     }
 
@@ -546,6 +585,40 @@ private struct OverviewIncidentRow: View {
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .help(L10n.text(incident.threat.risk))
+    }
+}
+
+// ============================================================================
+// MARK: - 本机 AI 工具
+// ============================================================================
+
+private struct AIToolTile: View {
+    let name: String
+    /// 命令行工具没有应用图标，用名字首字母代替。
+    let icon: NSImage?
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                AppGlyph(name: name, image: icon, size: 30)
+                Text(name)
+                    .font(.system(size: 10 * Lumen.scale))
+                    .foregroundStyle(Lumen.Palette.textMuted)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .truncationMode(.tail)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .padding(.horizontal, 2)
+            .background(hovering ? Lumen.Palette.fill : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help(name)
     }
 }
 

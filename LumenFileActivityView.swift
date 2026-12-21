@@ -29,6 +29,7 @@ struct LumenFileActivityView: View {
             section = .processes
             advanced = true
         }
+        .onReceive(NotificationCenter.default.publisher(for: .showAIIncident)) { _ in advanced = false }
     }
 
     /// The sidebar badge counts today's risky AI actions, not raw events.
@@ -140,27 +141,31 @@ private struct AIProtectionDashboard: View {
         let _ = localizationState.revision
         let stats = AuditThreatStats(audit.incidents)
         ModulePage(module: .files, subtitle: "实时监视 AI 的危险操作，必要时由你决定放行还是拦截", trailing: { headerActions }) {
-            ScrollView(.vertical, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: Lumen.Metrics.s3) {
-                    hero(stats)
-                    tiles(stats)
-                    AIRunningPanel()
-                    HStack(alignment: .top, spacing: Lumen.Metrics.s3) {
-                        trendPanel(stats).frame(maxWidth: .infinity)
-                        toolPanel(stats).frame(width: 300)
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: Lumen.Metrics.s3) {
+                        hero(stats)
+                        tiles(stats)
+                        AIRunningPanel()
+                        HStack(alignment: .top, spacing: Lumen.Metrics.s3) {
+                            trendPanel(stats).frame(maxWidth: .infinity)
+                            toolPanel(stats).frame(width: 300)
+                        }
+                        categoryPanel(stats)
+                        recentPanel
+                        Text(L10n.text("危险程度和说明按规则推断，帮你快速判断；需要核实时点「详情」或「全部记录」。"))
+                            .font(Lumen.Typo.caption())
+                            .foregroundStyle(Lumen.Palette.textFaint)
+                            .padding(.horizontal, 2)
                     }
-                    categoryPanel(stats)
-                    recentPanel
-                    Text(L10n.text("危险程度和说明按规则推断，帮你快速判断；需要核实时点「详情」或「全部记录」。"))
-                        .font(Lumen.Typo.caption())
-                        .foregroundStyle(Lumen.Palette.textFaint)
-                        .padding(.horizontal, 2)
+                    .padding(.horizontal, Lumen.Metrics.pageInset)
+                    .padding(.bottom, Lumen.Metrics.s5)
                 }
-                .padding(.horizontal, Lumen.Metrics.pageInset)
-                .padding(.bottom, Lumen.Metrics.s5)
+                .scrollContentBackground(.hidden)
+                .background(Lumen.Palette.canvas)
+                .onAppear { focusPendingIncident(proxy) }
+                .onReceive(NotificationCenter.default.publisher(for: .showAIIncident)) { _ in focusPendingIncident(proxy) }
             }
-            .scrollContentBackground(.hidden)
-            .background(Lumen.Palette.canvas)
         }
         .alert(L10n.text("开启自动拦截？"), isPresented: $confirmEnforce) {
             Button(L10n.text("取消"), role: .cancel) {}
@@ -183,6 +188,19 @@ private struct AIProtectionDashboard: View {
         var settings = audit.protection
         settings.mode = mode
         audit.updateProtection(settings)
+    }
+
+    /// Opened from a record in the menu bar popover: clear filters, expand that record and bring it into view.
+    private func focusPendingIncident(_ proxy: ScrollViewProxy) {
+        guard let id = AIActivityNavigation.pendingIncident else { return }
+        AIActivityNavigation.pendingIncident = nil
+        guard let index = audit.incidents.firstIndex(where: { $0.id == id }) else { return }
+        toolFilter = nil
+        categoryFilter = nil
+        visibleLimit = max(visibleLimit, index + 1)
+        expanded = id
+        // Wait one pass so the expanded row is laid out before scrolling to it.
+        DispatchQueue.main.async { withAnimation { proxy.scrollTo(id, anchor: .top) } }
     }
 
     // ---------------------------------------------------------------- 状态横幅
@@ -500,6 +518,7 @@ private struct AIProtectionDashboard: View {
                         ThreatIncidentRow(incident: incident, expanded: expanded == incident.id) {
                             expanded = expanded == incident.id ? nil : incident.id
                         }
+                        .id(incident.id)
                         if incident.id != filtered.prefix(visibleLimit).last?.id {
                             Divider().overlay(Lumen.Palette.hairlineSoft)
                         }
