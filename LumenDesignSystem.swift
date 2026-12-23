@@ -673,6 +673,45 @@ struct GridRow<Content: View>: View {
 // MARK: - 输入控件
 // ============================================================================
 
+/// 选项为纯文字的 Picker。SwiftUI 每重绘一次绑定 @State 的 Picker 就泄漏一份内部标签表，这里只在选中值或选项变化时重建 Picker。
+struct StablePicker<Value: Hashable>: View {
+    let title: String
+    let selection: Binding<Value>
+    let options: [StablePickerOption<Value>]
+
+    init(_ title: String = "", selection: Binding<Value>, options: [(value: Value, label: String)]) {
+        self.title = title
+        self.selection = selection
+        self.options = options.map { StablePickerOption(value: $0.value, label: $0.label) }
+    }
+
+    var body: some View {
+        StablePickerContent(title: title, selection: selection, current: selection.wrappedValue, options: options).equatable()
+    }
+}
+
+struct StablePickerOption<Value: Hashable>: Equatable {
+    let value: Value
+    let label: String
+}
+
+private struct StablePickerContent<Value: Hashable>: View, Equatable {
+    let title: String
+    let selection: Binding<Value>
+    let current: Value
+    let options: [StablePickerOption<Value>]
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.current == rhs.current && lhs.title == rhs.title && lhs.options == rhs.options
+    }
+
+    var body: some View {
+        Picker(title, selection: selection) {
+            ForEach(options, id: \.value) { Text($0.label).tag($0.value) }
+        }
+    }
+}
+
 /// 带放大镜的搜索框。
 struct SearchBox: View {
     let placeholder: String

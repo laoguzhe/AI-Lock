@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import SQLite3
 
 /// System-wide security events (logins, sudo, screen sharing, profiles, startup items, XProtect…) merged from
 /// every extension session and kept on disk for 7 days. Not tied to the AI focus of the file audit.
@@ -233,6 +234,177 @@ struct AuditAllowRule: Codable, Equatable, Identifiable {
     var id: String { tool + "\n" + rule + "\n" + title }
 }
 
+/// File and network audit history in SQLite. A save writes only the rows added or dropped since the last save.
+private final class AuditHistoryStore {
+    struct Snapshot {
+        var events: [FileAuditRecord]
+        var network: [NetworkAuditRecord]
+        var gaps: [String]
+        var reviewed: Set<UUID>
+        var clearedAt: Date?
+        /// Read from the JSON file of earlier versions; it is removed once a save has copied it into the database.
+        var legacy = false
+    }
+    enum Failure: Error { case tooLarge }
+    private struct Meta: Codable, Equatable { let gaps: [String]; let reviewed: Set<UUID>; let clearedAt: Date? }
+    private struct LegacyHistory: Codable { let events: [FileAuditRecord]; let gaps: [String]; let reviewed: Set<UUID>; let clearedAt: Date?; let network: [NetworkAuditRecord]? }
+    private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+    private let url: URL
+    private var legacyURL: URL { url.deletingPathExtension().appendingPathExtension("json") }
+    private var db: OpaquePointer?
+    private var storedFiles = Set<UUID>(), storedNetwork = Set<UUID>()
+    private var storedMeta: Data?
+
+    init(url: URL) { self.url = url }
+    deinit { if let db { sqlite3_close(db) } }
+
+    /// Nil when nothing has been recorded yet. A damaged database is moved aside so later saves start afresh.
+    func load() throws -> Snapshot? {
+        if FileManager.default.fileExists(atPath: url.path) {
+            do { return try loadDatabase() } catch let error as NSError where error.domain == "AILock.AuditHistory" && [SQLITE_CORRUPT, SQLITE_NOTADB].contains(Int32(error.code)) {
+                moveAside()
+                throw error
+            }
+        }
+        guard FileManager.default.fileExists(atPath: legacyURL.path) else { return nil }
+        let size = (try FileManager.default.attributesOfItem(atPath: legacyURL.path)[.size] as? NSNumber)?.intValue ?? 0
+        guard size <= 32 * 1024 * 1024 else { throw Failure.tooLarge }
+        let history = try JSONDecoder().decode(LegacyHistory.self, from: Data(contentsOf: legacyURL))
+        return Snapshot(events: history.events, network: history.network ?? [], gaps: history.gaps, reviewed: history.reviewed, clearedAt: history.clearedAt, legacy: true)
+    }
+
+    func save(_ snapshot: Snapshot) throws {
+        let db = try open()
+        let encoder = JSONEncoder()
+        let fileIDs = Set(snapshot.events.map(\.id)), networkIDs = Set(snapshot.network.map(\.id))
+        let meta = try encoder.encode(Meta(gaps: snapshot.gaps, reviewed: snapshot.reviewed, clearedAt: snapshot.clearedAt))
+        try Self.exec(db, "BEGIN IMMEDIATE")
+        do {
+            try Self.delete(db, from: "file_events", storedFiles.subtracting(fileIDs))
+            try Self.insert(db, into: "file_events", snapshot.events.filter { !storedFiles.contains($0.id) }.map { ($0.id, $0.date, try encoder.encode($0)) })
+            try Self.delete(db, from: "network_events", storedNetwork.subtracting(networkIDs))
+            try Self.insert(db, into: "network_events", snapshot.network.filter { !storedNetwork.contains($0.id) }.map { ($0.id, $0.date, try encoder.encode($0)) })
+            if meta != storedMeta {
+                let statement = try Self.prepare(db, "INSERT OR REPLACE INTO history_meta (key, value) VALUES ('state', ?)")
+                defer { sqlite3_finalize(statement) }
+                _ = meta.withUnsafeBytes { sqlite3_bind_blob(statement, 1, $0.baseAddress, Int32($0.count), Self.transient) }
+                guard sqlite3_step(statement) == SQLITE_DONE else { throw Self.error(db) }
+            }
+            try Self.exec(db, "COMMIT")
+        } catch {
+            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            throw error
+        }
+        storedFiles = fileIDs; storedNetwork = networkIDs; storedMeta = meta
+        if FileManager.default.fileExists(atPath: legacyURL.path) { try? FileManager.default.removeItem(at: legacyURL) }
+    }
+
+    private func loadDatabase() throws -> Snapshot {
+        let db = try open()
+        let decoder = JSONDecoder()
+        let (fileIDs, events) = try Self.rows(db, from: "file_events", as: FileAuditRecord.self)
+        let (networkIDs, network) = try Self.rows(db, from: "network_events", as: NetworkAuditRecord.self)
+        var meta: Meta?, metaData: Data?
+        let statement = try Self.prepare(db, "SELECT value FROM history_meta WHERE key = 'state'")
+        defer { sqlite3_finalize(statement) }
+        if sqlite3_step(statement) == SQLITE_ROW, let bytes = sqlite3_column_blob(statement, 0) {
+            let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0)))
+            meta = try? decoder.decode(Meta.self, from: data); metaData = data
+        }
+        storedFiles = fileIDs; storedNetwork = networkIDs; storedMeta = metaData
+        return Snapshot(events: events, network: network, gaps: meta?.gaps ?? [], reviewed: meta?.reviewed ?? [], clearedAt: meta?.clearedAt)
+    }
+
+    private func open() throws -> OpaquePointer {
+        if let db { return db }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var pointer: OpaquePointer?
+        guard sqlite3_open_v2(url.path, &pointer, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK, let pointer else {
+            if let pointer { sqlite3_close(pointer) }
+            throw NSError(domain: "AILock.AuditHistory", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法打开历史数据库"])
+        }
+        // The WAL and shared-memory files take the database file's permissions when SQLite creates them.
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        sqlite3_busy_timeout(pointer, 3000)
+        do {
+            try Self.exec(pointer, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE IF NOT EXISTS file_events (id TEXT PRIMARY KEY, event_date REAL NOT NULL, record BLOB NOT NULL); CREATE TABLE IF NOT EXISTS network_events (id TEXT PRIMARY KEY, event_date REAL NOT NULL, record BLOB NOT NULL); CREATE TABLE IF NOT EXISTS history_meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);")
+        } catch {
+            sqlite3_close(pointer)
+            throw error
+        }
+        for path in [url.path + "-wal", url.path + "-shm"] where FileManager.default.fileExists(atPath: path) {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        }
+        db = pointer
+        return pointer
+    }
+
+    private func moveAside() {
+        if let db { sqlite3_close(db); self.db = nil }
+        for suffix in ["", "-wal", "-shm"] {
+            let source = URL(fileURLWithPath: url.path + suffix), target = URL(fileURLWithPath: url.path + suffix + ".broken")
+            try? FileManager.default.removeItem(at: target)
+            try? FileManager.default.moveItem(at: source, to: target)
+        }
+    }
+
+    /// Rows that no longer decode are left out of the result but keep their IDs, so the next save deletes them.
+    private static func rows<T: Decodable>(_ db: OpaquePointer, from table: String, as type: T.Type) throws -> (Set<UUID>, [T]) {
+        let statement = try prepare(db, "SELECT id, record FROM \(table) ORDER BY event_date DESC")
+        defer { sqlite3_finalize(statement) }
+        let decoder = JSONDecoder()
+        var ids = Set<UUID>(), records: [T] = []
+        while true {
+            let step = sqlite3_step(statement)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW else { throw error(db) }
+            if let text = sqlite3_column_text(statement, 0), let id = UUID(uuidString: String(cString: text)) { ids.insert(id) }
+            guard let bytes = sqlite3_column_blob(statement, 1),
+                  let record = try? decoder.decode(T.self, from: Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 1)))) else { continue }
+            records.append(record)
+        }
+        return (ids, records)
+    }
+
+    private static func insert(_ db: OpaquePointer, into table: String, _ rows: [(UUID, Date, Data)]) throws {
+        guard !rows.isEmpty else { return }
+        let statement = try prepare(db, "INSERT OR REPLACE INTO \(table) (id, event_date, record) VALUES (?, ?, ?)")
+        defer { sqlite3_finalize(statement) }
+        for (id, date, record) in rows {
+            sqlite3_reset(statement)
+            sqlite3_bind_text(statement, 1, id.uuidString, -1, transient)
+            sqlite3_bind_double(statement, 2, date.timeIntervalSince1970)
+            _ = record.withUnsafeBytes { sqlite3_bind_blob(statement, 3, $0.baseAddress, Int32($0.count), transient) }
+            guard sqlite3_step(statement) == SQLITE_DONE else { throw error(db) }
+        }
+    }
+
+    private static func delete(_ db: OpaquePointer, from table: String, _ ids: Set<UUID>) throws {
+        guard !ids.isEmpty else { return }
+        let statement = try prepare(db, "DELETE FROM \(table) WHERE id = ?")
+        defer { sqlite3_finalize(statement) }
+        for id in ids {
+            sqlite3_reset(statement)
+            sqlite3_bind_text(statement, 1, id.uuidString, -1, transient)
+            guard sqlite3_step(statement) == SQLITE_DONE else { throw error(db) }
+        }
+    }
+
+    private static func prepare(_ db: OpaquePointer, _ sql: String) throws -> OpaquePointer {
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else { throw error(db) }
+        return statement
+    }
+
+    private static func exec(_ db: OpaquePointer, _ sql: String) throws {
+        guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw error(db) }
+    }
+
+    private static func error(_ db: OpaquePointer) -> NSError {
+        NSError(domain: "AILock.AuditHistory", code: Int(sqlite3_errcode(db)), userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(db))])
+    }
+}
+
 /// Connects only after an explicit UI action. Both peers require the same Team ID.
 final class AuditExtensionClient: ObservableObject {
     static let shared = AuditExtensionClient()
@@ -266,32 +438,31 @@ final class AuditExtensionClient: ObservableObject {
     private static let protectionKey = "audit.protection.v1"
     private static let alwaysAllowKey = "audit.alwaysAllow.v1"
     private let historyQueue = DispatchQueue(label: "com.laogu.ailock.audit-history")
-    private let historyURL: URL
+    /// Touched only on `historyQueue` once `init` has loaded it.
+    private let history: AuditHistoryStore
     private let defaults: UserDefaults
     private var clearedAt: Date?
     private var persistScheduled = false
-    private struct History: Codable { let events: [FileAuditRecord]; let gaps: [String]; let reviewed: Set<UUID>; let clearedAt: Date?; let network: [NetworkAuditRecord]? }
-    init(historyURL: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("AILock/file-audit-history.json"),
+    init(historyURL: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("AILock/file-audit-history.sqlite3"),
          defaults: UserDefaults = .standard) {
-        self.historyURL = historyURL
+        history = AuditHistoryStore(url: historyURL)
         self.defaults = defaults
         protection = defaults.data(forKey: Self.protectionKey).flatMap { try? JSONDecoder().decode(AuditProtectionSettings.self, from: $0) } ?? AuditProtectionSettings()
         alwaysAllowed = defaults.data(forKey: Self.alwaysAllowKey).flatMap { try? JSONDecoder().decode([AuditAllowRule].self, from: $0) } ?? []
         protectionStatus = protection.mode == .off ? "敏感目录保护未启用" : "文件审计未连接；保护未生效"
         do {
-            if FileManager.default.fileExists(atPath: historyURL.path) {
-                let size = (try FileManager.default.attributesOfItem(atPath: historyURL.path)[.size] as? NSNumber)?.intValue ?? 0
-                guard size <= 32 * 1024 * 1024 else { historyStatus = "本地历史超过大小限制，未加载"; return }
-                let history = try JSONDecoder().decode(History.self, from: Data(contentsOf: historyURL))
-                events = AuditRetention.trim(history.events, limit: Self.eventLimit)
-                network = Self.retainedNetwork(history.network ?? [])
-                clearedAt = history.clearedAt
-                gaps = Array(history.gaps.suffix(20)); reviewed = history.reviewed.intersection(Set(events.map(\.id)))
+            if let stored = try history.load() {
+                events = AuditRetention.trim(stored.events, limit: Self.eventLimit)
+                network = Self.retainedNetwork(stored.network)
+                clearedAt = stored.clearedAt
+                gaps = Array(stored.gaps.suffix(20)); reviewed = stored.reviewed.intersection(Set(events.map(\.id)))
                 correlated = AuditCorrelation.correlatedIDs(files: events, network: network)
                 summarize()
-                if events.count != history.events.count || network.count != (history.network ?? []).count || reviewed.count != history.reviewed.count { persist() }
+                if stored.legacy || events.count != stored.events.count || network.count != stored.network.count || reviewed.count != stored.reviewed.count { persist() }
             }
             historyStatus = "本地历史：最近 7 天，最多 10000 条"
+        } catch AuditHistoryStore.Failure.tooLarge {
+            historyStatus = "本地历史超过大小限制，未加载"
         } catch { historyStatus = "本地历史加载失败：" + error.localizedDescription }
         let retention = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
             guard let self else { return }
@@ -317,7 +488,7 @@ final class AuditExtensionClient: ObservableObject {
         if next != summary { summary = next }
         incidents = AuditThreatDigest.incidents(events)
     }
-    func clearHistory() { clearedAt = Date(); events = []; network = []; correlated = []; gaps = []; reviewed = []; filtered = 0; pendingFiltered = 0; summarize(); persist() }
+    func clearHistory() { clearedAt = Date(); events = []; network = []; pendingFiles = []; pendingNetwork = []; correlated = []; gaps = []; reviewed = []; filtered = 0; pendingFiltered = 0; summarize(); persist() }
     func markReviewed(_ record: FileAuditRecord) { reviewed.insert(record.id); summarize(); persist() }
     /// Bursts of extension events are written at most every few seconds instead of once per fetch.
     private func schedulePersist() {
@@ -326,17 +497,16 @@ final class AuditExtensionClient: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in self?.persistScheduled = false; self?.persist() }
     }
     private func persist() {
-        reviewed.formIntersection(Set(events.map(\.id)))
-        let history = History(events: events, gaps: gaps, reviewed: reviewed, clearedAt: clearedAt, network: network)
-        let url = historyURL
-        historyQueue.async { [weak self] in
+        let kept = reviewed.intersection(Set(events.map(\.id)))
+        if kept.count != reviewed.count { reviewed = kept }
+        let snapshot = AuditHistoryStore.Snapshot(events: events, network: network, gaps: gaps, reviewed: reviewed, clearedAt: clearedAt)
+        historyQueue.async { [weak self, history] in
+            let status: String
             do {
-                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                let data = try JSONEncoder().encode(history)
-                try data.write(to: url, options: [.atomic])
-                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-                DispatchQueue.main.async { self?.historyStatus = "本地历史：最近 7 天，最多 10000 条" }
-            } catch { DispatchQueue.main.async { self?.historyStatus = "本地历史保存失败：" + error.localizedDescription } }
+                try history.save(snapshot)
+                status = "本地历史：最近 7 天，最多 10000 条"
+            } catch { status = "本地历史保存失败：" + error.localizedDescription }
+            DispatchQueue.main.async { if let self, self.historyStatus != status { self.historyStatus = status } }
         }
     }
 
@@ -419,6 +589,13 @@ final class AuditExtensionClient: ObservableObject {
     private var generation = UUID()
     private var fetching = false
     private var pendingFiltered: UInt64 = 0
+    /// Deliveries held until the next `flush()`.
+    private var pendingFiles: [FileAuditRecord] = []
+    private var pendingNetwork: [NetworkAuditRecord] = []
+    private var pendingLines: [String] = []
+    private var pendingGapsChanged = false
+    private var flushScheduled = false
+    private static let publishInterval: TimeInterval = 3
     private var auditStartedAt = Date()
     /// The root the app wants audited. The page has no start button: the audit must survive the extension
     /// restarting (update, crash, reboot of sysextd) on its own, so failures reconnect until `stop()`.
@@ -433,6 +610,8 @@ final class AuditExtensionClient: ObservableObject {
     }
     private func connect(root: URL) {
         retryWork?.cancel(); retryWork = nil
+        // Held deliveries belong to the previous session and are notified against its start time.
+        flush()
         auditStartedAt = Date()
         disconnect(); lines = []; cursor = "0"
         // Unsigned development builds can never reach the extension; retrying would only repeat the message.
@@ -510,25 +689,22 @@ final class AuditExtensionClient: ObservableObject {
     private func apply(_ payload: [String: Any], events: [[String: Any]], cursor: String) {
         self.cursor = cursor
         var changed = false
-        if payload["reset"] as? Bool == true { lines.insert("扩展交付窗口已重置", at: 0); gaps.append("扩展交付窗口已重置"); changed = true }
-        if let gap = payload["deliveryGap"] as? String, gap != "0" { lines.insert("交付窗口遗漏 \(gap) 条；不是完整审计日志", at: 0); gaps.append("交付遗漏 \(gap) 条"); changed = true }
+        if payload["reset"] as? Bool == true { pendingLines.append("扩展交付窗口已重置"); gaps.append("扩展交付窗口已重置"); changed = true }
+        if let gap = payload["deliveryGap"] as? String, gap != "0" { pendingLines.append("交付窗口遗漏 \(gap) 条；不是完整审计日志"); gaps.append("交付遗漏 \(gap) 条"); changed = true }
         if let value = payload["filtered"] as? String, let count = UInt64(value) { pendingFiltered &+= count }
         let expired = prompts.filter { $0.respondBy < Date().addingTimeInterval(-5) }.map(\.id)
         if !expired.isEmpty { prompts.removeAll { expired.contains($0.id) } }
-        // An empty page must not publish anything: every published change re-renders the activity page.
         guard !events.isEmpty || changed else { return }
-        var knownFiles = Set(self.events.map(\.id)), knownNetwork = Set(network.map(\.id))
-        var newFiles: [FileAuditRecord] = [], newNetwork: [NetworkAuditRecord] = [], newLines: [String] = []
         let accepted: (Date) -> Bool = { [clearedAt] date in clearedAt.map { date > $0 } ?? true }
         for event in events {
             let kind = event["kind"] as? String ?? "未知事件"
             switch kind {
             case "kernel-events-dropped":
                 gaps.append("系统事件存在序列缺口"); changed = true
-                newLines.append("ES 客户端序列缺口：\(event["count"] ?? "未知")")
+                pendingLines.append("ES 客户端序列缺口：\(event["count"] ?? "未知")")
             case "network":
-                if let record = NetworkAuditRecord(event), accepted(record.date), knownNetwork.insert(record.id).inserted { newNetwork.append(record) }
-                newLines.append("network · PID \(event["pid"] ?? "?") · \(event["protocol"] ?? "") \(event["remote"] ?? "")")
+                if let record = NetworkAuditRecord(event), accepted(record.date) { pendingNetwork.append(record) }
+                pendingLines.append("network · PID \(event["pid"] ?? "?") · \(event["protocol"] ?? "") \(event["remote"] ?? "")")
             case "auth-prompt":
                 if let prompt = AuditPrompt(event), prompt.respondBy > Date(), !prompts.contains(where: { $0.id == prompt.id }) {
                     if allowsAlways(prompt) { answer(prompt, allow: true, remember: true) } else { prompts.append(prompt) }
@@ -536,21 +712,36 @@ final class AuditExtensionClient: ObservableObject {
             case "auth-prompt-closed":
                 if let id = event["promptID"] as? String, prompts.contains(where: { $0.id == id }) { prompts.removeAll { $0.id == id } }
             default:
-                if let record = FileAuditRecord(event), accepted(record.date), knownFiles.insert(record.id).inserted { newFiles.append(record) }
-                newLines.append("\(kind) · PID \(event["pid"] ?? "?") · \(event["path"] ?? "")" + (event["destinationPath"].map { " → \($0)" } ?? ""))
+                if let record = FileAuditRecord(event), accepted(record.date) { pendingFiles.append(record) }
+                pendingLines.append("\(kind) · PID \(event["pid"] ?? "?") · \(event["path"] ?? "")" + (event["destinationPath"].map { " → \($0)" } ?? ""))
             }
         }
-        if !newLines.isEmpty { lines = Array((newLines.reversed() + lines).prefix(500)) }
-        SecurityTimeline.shared.ingest(newFiles)
         if gaps.count > 20 { gaps = Array(gaps.suffix(20)) }
+        if changed { pendingGapsChanged = true }
+        scheduleFlush()
+    }
+    private func scheduleFlush() {
+        guard !flushScheduled else { return }
+        flushScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.publishInterval) { [weak self] in self?.flushScheduled = false; self?.flush() }
+    }
+    /// Publishes held deliveries together: every published change re-renders each page that shows the audit.
+    private func flush() {
+        guard !pendingFiles.isEmpty || !pendingNetwork.isEmpty || !pendingLines.isEmpty || pendingGapsChanged else { return }
+        var knownFiles = Set(events.map(\.id)), knownNetwork = Set(network.map(\.id))
+        let newFiles = pendingFiles.filter { knownFiles.insert($0.id).inserted }
+        let newNetwork = pendingNetwork.filter { knownNetwork.insert($0.id).inserted }
+        let newLines = pendingLines, gapsChanged = pendingGapsChanged
+        pendingFiles = []; pendingNetwork = []; pendingLines = []; pendingGapsChanged = false
+        if !newLines.isEmpty { lines = Array((newLines.reversed() + lines).prefix(500)) }
         if pendingFiltered > 0 { filtered &+= pendingFiltered; pendingFiltered = 0 }
-        if !newFiles.isEmpty {
-            self.events = AuditRetention.trim(newFiles.reversed() + self.events, limit: Self.eventLimit)
-            NotificationManager.shared.reportAudit(newFiles.filter { $0.date >= auditStartedAt })
-        }
+        SecurityTimeline.shared.ingest(newFiles)
+        if !newFiles.isEmpty { events = AuditRetention.trim(newFiles.reversed() + events, limit: Self.eventLimit) }
         if !newNetwork.isEmpty { network = Self.retainedNetwork(newNetwork.reversed() + network) }
-        if !newFiles.isEmpty || !newNetwork.isEmpty { correlated = AuditCorrelation.correlatedIDs(files: self.events, network: network); summarize(); changed = true }
-        if changed { schedulePersist() }
+        if !newFiles.isEmpty || !newNetwork.isEmpty { correlated = AuditCorrelation.correlatedIDs(files: events, network: network); summarize() }
+        // After the incidents are published, so a notification opens a record the page already has.
+        if !newFiles.isEmpty { NotificationManager.shared.reportAudit(newFiles.filter { $0.date >= auditStartedAt }) }
+        if !newFiles.isEmpty || !newNetwork.isEmpty || gapsChanged { schedulePersist() }
     }
     deinit { timer?.invalidate(); retentionTimer?.invalidate(); connection?.invalidate() }
 }

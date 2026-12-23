@@ -10,41 +10,48 @@ struct Fixture: Codable { let events: [FileAuditRecord]; let gaps: [String]; let
 let root = FileManager.default.temporaryDirectory.appendingPathComponent("ailock-audit-test-" + UUID().uuidString)
 try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 defer { try? FileManager.default.removeItem(at: root) }
-let url = root.appendingPathComponent("history.json")
+let url = root.appendingPathComponent("history.sqlite3")
+let legacyURL = root.appendingPathComponent("history.json")
 func record(_ age: Double) -> FileAuditRecord {
     FileAuditRecord(["eventID": UUID().uuidString, "kind": "open", "path": "/Users/test/.ssh/id_ed25519", "executable": "/Applications/Claude.app/Contents/MacOS/Claude", "receivedAt": Date().addingTimeInterval(-age).timeIntervalSince1970, "pid": 42])!
 }
-let recent = record(60), old = record(8 * 86400)
-try JSONEncoder().encode(Fixture(events: [recent, old], gaps: ["fixture gap"], reviewed: [old.id])).write(to: url)
-let client = AuditExtensionClient(historyURL: url)
-precondition(client.events.count == 1 && client.events[0].id == recent.id)
-precondition(client.reviewed.isEmpty && client.gaps == ["fixture gap"])
-client.markReviewed(recent)
 func waitFor(_ condition: () -> Bool) {
     // The security timeline batches its writes for 5 s, so the deadline must be longer than that.
     let deadline = Date().addingTimeInterval(10)
     while !condition() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
     precondition(condition())
 }
-waitFor { (try? JSONDecoder().decode(Fixture.self, from: Data(contentsOf: url)).reviewed.contains(recent.id)) == true }
+let recent = record(60), old = record(8 * 86400)
+try JSONEncoder().encode(Fixture(events: [recent, old], gaps: ["fixture gap"], reviewed: [old.id])).write(to: legacyURL)
+let client = AuditExtensionClient(historyURL: url)
+precondition(client.events.count == 1 && client.events[0].id == recent.id)
+precondition(client.reviewed.isEmpty && client.gaps == ["fixture gap"])
+waitFor { !FileManager.default.fileExists(atPath: legacyURL.path) }
+precondition(AuditExtensionClient(historyURL: url).events.map(\.id) == [recent.id], "The JSON history of earlier versions moves into the database")
+client.markReviewed(recent)
+waitFor { AuditExtensionClient(historyURL: url).reviewed.contains(recent.id) }
 let restored = AuditExtensionClient(historyURL: url)
-precondition(restored.reviewed.contains(recent.id) && restored.events[0].id == recent.id)
-let permissions = try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as! NSNumber
-precondition(permissions.intValue == 0o600)
+precondition(restored.reviewed.contains(recent.id) && restored.events[0].id == recent.id && restored.gaps == ["fixture gap"])
+for path in [url.path, url.path + "-wal", url.path + "-shm"] where FileManager.default.fileExists(atPath: path) {
+    let permissions = try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as! NSNumber
+    precondition(permissions.intValue == 0o600, "History files are private: " + path)
+}
 client.clearHistory()
-waitFor { (try? JSONDecoder().decode(Fixture.self, from: Data(contentsOf: url)).events.isEmpty) == true }
-precondition(AuditExtensionClient(historyURL: url).events.isEmpty)
-try Data("broken".utf8).write(to: url)
-precondition(AuditExtensionClient(historyURL: url).historyStatus.contains("加载失败"))
+waitFor { AuditExtensionClient(historyURL: url).events.isEmpty }
+let brokenURL = root.appendingPathComponent("broken.sqlite3")
+try Data("broken".utf8).write(to: brokenURL)
+precondition(AuditExtensionClient(historyURL: brokenURL).historyStatus.contains("加载失败"))
+precondition(FileManager.default.fileExists(atPath: brokenURL.path + ".broken") && AuditExtensionClient(historyURL: brokenURL).historyStatus == "本地历史：最近 7 天，最多 10000 条",
+             "An unreadable database is moved aside and history starts afresh")
 let impossible = root.appendingPathComponent("not-a-directory")
 try Data().write(to: impossible)
-let failure = AuditExtensionClient(historyURL: impossible.appendingPathComponent("history.json"))
+let failure = AuditExtensionClient(historyURL: impossible.appendingPathComponent("history.sqlite3"))
 failure.clearHistory()
 waitFor { failure.historyStatus.contains("保存失败") }
 let suite = "ailock-audit-test-" + UUID().uuidString
 let defaults = UserDefaults(suiteName: suite)!
 defer { defaults.removePersistentDomain(forName: suite) }
-let policyURL = root.appendingPathComponent("policy-history.json")
+let policyURL = root.appendingPathComponent("policy-history.sqlite3")
 let protected = AuditExtensionClient(historyURL: policyURL, defaults: defaults)
 precondition(protected.protection == AuditProtectionSettings() && protected.protection.mode == .ask, "New installs ask before protected access")
 precondition(protected.protectionStatus == "文件审计未连接；保护未生效")
@@ -56,7 +63,7 @@ settings.exceptions = ["/usr/bin/ssh"]
 protected.updateProtection(settings)
 precondition(protected.protectionStatus == "保护策略已保存；开始文件审计后生效")
 precondition(AuditExtensionClient(historyURL: policyURL, defaults: defaults).protection.mode == .observe)
-print("PASS: retention, review restore, private permissions, clear history, corrupt data, write failure and protection settings")
+print("PASS: retention, JSON migration, review restore, private permissions, clear history, corrupt data, write failure and protection settings")
 
 // Security timeline: merges security records from any session, deduplicates by event ID, persists, trims to 7 days.
 let timelineURL = root.appendingPathComponent("security-timeline.json")

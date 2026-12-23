@@ -13,15 +13,20 @@ struct LumenFileActivityView: View {
     private let audit = AuditExtensionClient.shared
     @State private var advanced = false
     @State private var section: AIActivitySection = .files
+    @State private var suspended = false
 
     var body: some View {
         Group {
-            if advanced {
+            // A hidden page keeps its hosting view; dropping the pages here stops them re-rendering on every audit delivery.
+            if suspended {
+                Color.clear
+            } else if advanced {
                 AIActivityAdvancedView(section: $section, onBack: { advanced = false })
             } else {
                 AIProtectionDashboard(onAdvanced: { advanced = true })
             }
         }
+        .moduleActivity(module: .files, onResume: { suspended = false }, onSuspend: { suspended = true })
         .onAppear { if !audit.active && !audit.busy { audit.start(root: URL(fileURLWithPath: "/")) } }
         .onAppear { reportBadge(audit.incidents) }
         .onReceive(audit.$incidents) { reportBadge($0) }
@@ -728,9 +733,6 @@ private struct AIActivityAdvancedView: View {
         .onChange(of: section) { _, next in
             if next == .apps { activity.start() } else { activity.stop() }
         }
-        .moduleActivity(module: .files,
-                        onResume: { if section == .apps { activity.start() }; telemetry.acquire("security") },
-                        onSuspend: { activity.stop(); telemetry.release("security") })
     }
 
     private var subtitle: String {
@@ -776,9 +778,8 @@ private struct AIActivityAdvancedView: View {
                     NoticeBar(level: extensions.status.contains("失败") || extensions.status.contains("请先") ? .caution : .info,
                               text: extensions.status, symbol: "puzzlepiece.extension")
                 }
-                Picker(L10n.text("AI 活动分区"), selection: $section) {
-                    ForEach(AIActivitySection.allCases) { item in Text(L10n.text(item.rawValue)).tag(item) }
-                }
+                StablePicker(L10n.text("AI 活动分区"), selection: $section,
+                             options: AIActivitySection.allCases.map { (value: $0, label: L10n.text($0.rawValue)) })
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .id(localizationState.revision)
@@ -897,9 +898,7 @@ private struct AIActivityAdvancedView: View {
                         .font(.system(size: 11, weight: .semibold))
                         .lineLimit(1)
                     Spacer()
-                    Picker("", selection: $securityFilter) {
-                        ForEach(Self.securityFilters, id: \.title) { Text(L10n.text($0.title)).tag($0.title) }
-                    }
+                    StablePicker(selection: $securityFilter, options: Self.securityFilters.map { (value: $0.title, label: L10n.text($0.title)) })
                     .labelsHidden().pickerStyle(.menu).fixedSize().id(localizationState.revision)
                     Text(L10n.format("%{0} 条", arguments: [String(securityEvents.count)]))
                         .font(Lumen.Typo.caption())
@@ -1035,32 +1034,22 @@ private struct AIActivityAdvancedView: View {
             VStack(alignment: .leading, spacing: Lumen.Metrics.s3) {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 16), count: 4), alignment: .leading, spacing: 10) {
                     filterField("程序") {
-                        Picker("", selection: $scope) {
-                            Text(L10n.text("全部程序")).tag("全部程序")
-                            Text(L10n.text("AI 工具（推测）")).tag("AI 工具（推测）")
-                        }.id(localizationState.revision)
+                        StablePicker(selection: $scope, options: ["全部程序", "AI 工具（推测）"].map { (value: $0, label: L10n.text($0)) })
+                            .id(localizationState.revision)
                     }
                     filterField("应用") {
-                        Picker("", selection: $application) {
-                            Text(L10n.text("全部应用")).tag("全部应用")
-                            ForEach(audit.summary.executables, id: \.self) { path in
-                                Text(URL(fileURLWithPath: path).lastPathComponent).tag(path)
-                            }
-                        }.id(localizationState.revision)
+                        StablePicker(selection: $application,
+                                     options: [(value: "全部应用", label: L10n.text("全部应用"))]
+                                        + audit.summary.executables.map { (value: $0, label: URL(fileURLWithPath: $0).lastPathComponent) })
+                            .id(localizationState.revision)
                     }
                     filterField("操作") {
-                        Picker("", selection: $operation) {
-                            ForEach(Self.operations, id: \.self) {
-                                Text(L10n.text($0)).tag($0)
-                            }
-                        }.id(localizationState.revision)
+                        StablePicker(selection: $operation, options: Self.operations.map { (value: $0, label: L10n.text($0)) })
+                            .id(localizationState.revision)
                     }
                     filterField("时间") {
-                        Picker("", selection: $period) {
-                            ForEach(["最近 1 小时", "最近 24 小时", "全部历史"], id: \.self) {
-                                Text(L10n.text($0)).tag($0)
-                            }
-                        }.id(localizationState.revision)
+                        StablePicker(selection: $period, options: ["最近 1 小时", "最近 24 小时", "全部历史"].map { (value: $0, label: L10n.text($0)) })
+                            .id(localizationState.revision)
                     }
                 }
 
