@@ -1959,6 +1959,8 @@ enum L10n {
         "复制钥匙串文件": "copy the keychain file",
         "拿到钥匙串文件后，别人可以离线破解里面的网站、Wi-Fi 和应用密码。": "With a copy of the keychain file, someone can try to crack the website, Wi-Fi and app passwords inside offline.",
         "保存登录信息、校验证书时都会打开钥匙串；要读出其他程序的密码，系统通常会再弹窗确认。": "Programs open the keychain whenever they save a login or check a certificate; reading another program's passwords usually makes macOS ask you first.",
+        "读取 npm 配置文件": "read the npm config file",
+        "npm、npx 每次运行都会读它；它被复制或传到网上时仍会提醒。": "npm and npx read it every time they run; you'll still be alerted if it's copied or uploaded.",
         "不再提醒": "Don't Remind Me",
         "恢复提醒": "Resume Alerts",
         "防护中": "Protecting",

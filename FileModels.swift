@@ -43,6 +43,8 @@ enum AuditPathRules {
     static func sensitiveReason(path: String, destination: String? = nil) -> String? {
         for candidate in [path, destination].compactMap({ $0 }) {
             let components = candidate.lowercased().split(separator: "/").map(String.init)
+            // Files shipped inside an app (an updater unpacking a new Devin.app, bundled certificates) are the vendor's, not the user's.
+            if zip(components, components.dropFirst()).contains(where: { $0.hasSuffix(".app") && $1 == "contents" }) { continue }
             let name = components.last ?? ""
             if components.contains(".ssh") || components.contains(".gnupg") { return "密钥目录" }
             if components.contains("keychains") { return "钥匙串目录" }
@@ -842,9 +844,16 @@ struct AuditThreat: Equatable {
                 ? AuditThreat(.credentials, .high, "访问容器与集群凭据", "这些凭据能直接操作你的镜像仓库和 Kubernetes 集群。")
                 : AuditThreat(.credentials, .high, "访问云服务账号凭据", "这些凭据能直接操作你的云服务器、存储和账单。")
         case "可能含凭据"?:
-            return name == ".env" || name.hasPrefix(".env.")
-                ? AuditThreat(.credentials, .suspicious, "读取 .env 配置文件", "这类文件常含数据库密码和 API 密钥；编程时读取它也很常见。")
-                : AuditThreat(.credentials, .high, "访问凭据文件", "这个文件里可能直接保存着密码或访问令牌。")
+            if name == ".env" || name.hasPrefix(".env.") {
+                return AuditThreat(.credentials, .suspicious, "读取 .env 配置文件", "这类文件常含数据库密码和 API 密钥；编程时读取它也很常见。")
+            }
+            // npm and npx read ~/.npmrc on every run, MCP servers started through npx included. FWRITE is 0x2.
+            let readOnly = record.kind == "open" && (record.processMetadata["openFlags"].flatMap { Int($0) } ?? 0) & 0x2 == 0
+                || record.kind == "close" && record.operation != "修改后关闭"
+            if name == ".npmrc", readOnly, URL(fileURLWithPath: record.executable).lastPathComponent == "node" {
+                return AuditThreat(.credentials, .suspicious, "读取 npm 配置文件", "npm、npx 每次运行都会读它；它被复制或传到网上时仍会提醒。")
+            }
+            return AuditThreat(.credentials, .high, "访问凭据文件", "这个文件里可能直接保存着密码或访问令牌。")
         case "浏览器登录 / 会话 / 历史数据"?: return AuditThreat(.credentials, .high, "访问浏览器的登录数据", "里面有网站的登录状态、保存的密码和浏览记录。")
         case "证书 / 私钥文件"?: return AuditThreat(.credentials, .suspicious, "访问证书或私钥文件", "私钥被拿走后，别人可以冒充你的身份或解密数据。")
         case "列出凭据目录"?: return AuditThreat(.credentials, .suspicious, "查看密钥文件夹里有什么", "只看了文件名，但这常是寻找密钥的第一步。")

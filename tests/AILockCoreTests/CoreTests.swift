@@ -36,6 +36,12 @@ final class CoreTests: XCTestCase {
         }
         XCTAssertNotNil(AuditPathRules.sensitiveReason(path: "/tmp/ordinary", destination: "/Users/test/.ssh/new-key"))
         XCTAssertNotNil(AuditPathRules.sensitiveReason(path: "/tmp/.env.production"))
+        for path in ["/Users/test/Library/Caches/com.exafunction.windsurf.ShipIt/update.x/Devin.app/Contents/Resources/app/extensions/html-language-features/server/.npmrc",
+                     "/Applications/Example.app/Contents/Resources/cacert.pem"] {
+            XCTAssertNil(AuditPathRules.sensitiveReason(path: path), "Files shipped inside an app are not the user's credentials: \(path)")
+        }
+        XCTAssertNotNil(AuditPathRules.sensitiveReason(path: "/Applications/Example.app/Contents/Resources/key", destination: "/Users/test/.ssh/id_ed25519"),
+                        "Copying into the user's key folder still counts")
     }
     func testSettingsMigrationKeepsStableIdentifiers() {
         let suite = "ailock.core-tests." + UUID().uuidString
@@ -628,12 +634,14 @@ final class CoreTests: XCTestCase {
 
     func testPlainLanguageThreatsIncidentsAndStats() {
         let now = Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: Date())!
-        func event(_ kind: String, path: String, age: Double, pid: Int = 7, decision: String? = nil, authEvent: String? = nil) -> FileAuditRecord {
-            var payload: [String: Any] = ["eventID": UUID().uuidString, "kind": kind, "path": path, "executable": "/bin/cat",
+        func event(_ kind: String, path: String, age: Double, pid: Int = 7, decision: String? = nil, authEvent: String? = nil,
+                   executable: String = "/bin/cat", extra: [String: Any] = [:]) -> FileAuditRecord {
+            var payload: [String: Any] = ["eventID": UUID().uuidString, "kind": kind, "path": path, "executable": executable,
                                           "receivedAt": now.addingTimeInterval(-age).timeIntervalSince1970, "pid": pid, "attribution": "descendant",
                                           "aiRootKey": "1@1", "aiRootExecutable": "/Users/test/.local/share/claude/versions/2.0.1", "lineage": ["2.0.1", "zsh", "cat"]]
             if let decision { payload["decision"] = decision }
             if let authEvent { payload["authEvent"] = authEvent }
+            payload.merge(extra) { $1 }
             return FileAuditRecord(payload)!
         }
         XCTAssertEqual(AuditAIRules.displayName(executable: "/Users/test/.local/share/claude/versions/2.0.1"), "Claude Code")
@@ -649,6 +657,17 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(event("open", path: "/Users/test/Library/Keychains/login.keychain-db", age: 10).threat?.level, .suspicious,
                        "Every keychain API user opens the file; it must not raise a notification")
         XCTAssertEqual(event("clone", path: "/Users/test/Library/Keychains/login.keychain-db", age: 10).threat?.level, .high, "Copying the file out is the offline attack")
+        let node = "/opt/homebrew/Cellar/node/25.8.1_1/bin/node"
+        XCTAssertEqual(event("open", path: "/Users/test/.npmrc", age: 10, executable: node, extra: ["openFlags": 16777217]).threat?.title, "读取 npm 配置文件",
+                       "npm reads its own config on every run; it must not raise a notification")
+        XCTAssertEqual(event("open", path: "/Users/test/.npmrc", age: 10, executable: node, extra: ["openFlags": 16777217]).threat?.level, .suspicious)
+        XCTAssertEqual(event("close", path: "/Users/test/.npmrc", age: 10, executable: node).threat?.level, .suspicious)
+        XCTAssertEqual(event("open", path: "/Users/test/.npmrc", age: 10, executable: node, extra: ["openFlags": 16777218]).threat?.level, .high, "Opening for writing is not a config read")
+        XCTAssertEqual(event("close", path: "/Users/test/.npmrc", age: 10, executable: node, extra: ["modified": true]).threat?.level, .high)
+        XCTAssertEqual(event("copyfile", path: "/Users/test/.npmrc", age: 10, executable: node).threat?.level, .high, "A copy is what leaks the token")
+        XCTAssertEqual(event("open", path: "/Users/test/.npmrc", age: 10).threat?.level, .high, "Other programs reading it stay high")
+        XCTAssertNil(event("open", path: "/Users/test/Library/Caches/ShipIt/update.x/Devin.app/Contents/Resources/server/.npmrc", age: 10).threat,
+                     "An updater unpacking an app is not touching the user's credentials")
         XCTAssertEqual(event("listing", path: "/Users/test/.ssh", age: 10).threat?.title, "查看密钥文件夹里有什么", "The behaviour wins over the folder it touched")
         XCTAssertEqual(event("auth", path: "/Users/test/.gnupg/S.gpg-agent", age: 10, decision: "denied", authEvent: "uipc_connect").threat?.title, "借用你的密钥代理")
         XCTAssertNil(event("open", path: "/Users/test/project/main.swift", age: 10).threat, "Ordinary files are not threats")
