@@ -48,11 +48,12 @@ AI Activity is the first page of the main window. It gives the verdict first, th
 - **Status banner:** whether any high-risk action went unblocked today. You can switch the protection mode right from the banner.
 - **Today's counts:** risky, blocked and allowed actions today, plus the 7-day total.
 - **Running AI:** how many programs each AI tool has started and how much CPU and memory they use. Expand a tool to see which programs.
+- **AI Tool Setup Check:** reads the configuration of Claude Code, Codex, Cursor, Gemini CLI, Windsurf, OpenCode and the Claude desktop app and points out, in plain words, settings that skip every confirmation, turn approvals or the sandbox off, turn on every plug-in a project brings, hooks you added, newly added MCP plug-ins and plug-ins that download their latest version on every start. The full list of MCP plug-ins is one click away.
 - **Trend and breakdown:**
   - 7-day trend;
   - counts by AI tool;
   - counts by risk type: Keys & Privacy, Files Leaving, Startup Items, Admin Rights, Download & Run, Tampering and Other.
-- **Recent risky actions:** plain-language notes on which AI did what, what it could lead to, and whether it was blocked, allowed or only logged. Click Details for the process chain, paths and other technical information.
+- **Recent risky actions:** plain-language notes on which AI did what, what it could lead to, a safer way to do it, and whether it was blocked, allowed or only logged. Click Details for the process chain, paths and other technical information. When an AI touches keys or credentials and opens a new network connection within two minutes, the action becomes the high-risk "go online right after touching credentials" and you are notified.
 - **All Records:** for deeper digging, with five tabs: AI Behavior, File Events, Running Processes, Security Timeline, and Apps & Network. Filter by program, app, operation and time.
 
 AI Lock sends a notification in two cases: programs an AI started are still running after the AI quits, or a program started by AI stays above 80% CPU for 2 minutes. From the notification you can end the program or stop further reminders.
@@ -67,7 +68,7 @@ Protection applies only to AI tools and the commands they start; other programs 
 
 | Mode | What happens |
 | --- | --- |
-| **Ask Me** (default) | When an AI touches a protected location, AI Lock pauses it and shows a prompt in the top-right corner: Block (Recommended), Allow or Always Allow. "Don't ask again for this kind of action while it runs" is checked by default. If you don't answer before the system deadline (usually a little over ten seconds), the action is allowed (the default) or blocked, as you set, and logged; actions allowed this way are listed on the AI Activity overview until you've checked them. |
+| **Ask Me** (default) | When an AI touches a protected location, AI Lock pauses it and shows a prompt in the top-right corner: Block (Recommended), Allow or Always Allow, with a safer way to do it; the answer can hold just once, for this run (the default) or for an hour. If you don't answer before the system deadline (usually a little over ten seconds), the action is allowed (the default) or blocked, as you set, and logged; actions allowed this way are listed on the AI Activity overview until you've checked them. Once an AI has run a program it just downloaded, earlier This Run, 1 Hour and Always Allow answers no longer count for it, and it is asked again. |
 | **Auto-Block** | Blocks without asking. |
 | **Log Only** | Logs without interrupting you or blocking. |
 | **Off** | Neither asks nor blocks; risky actions only appear in the records. |
@@ -120,7 +121,10 @@ Choosing a milder mode, turning a protection category off, adding an exception p
 - **AI Behavior:** for today, yesterday or the last 7 days, lists which files each AI tool read and edited, which commands it ran, which web pages it visited and which plugins it used, plus the deletes, software installs, downloads and uploads found inside its commands (such as rm, pip install, curl -o, scp, git push). Filter by category or AI tool, or search.
   - File reads and edits, commands, web visits and plugins come from the AI tools' own hooks, supported for Claude Code, Codex, Cursor, Windsurf, Gemini CLI and OpenCode. When one of these tools is on the Mac but not connected yet, the popover and this tab say so; click Set Up to connect it (record-only, never blocks, the original settings are backed up first, and it takes effect after restarting that tool).
   - Uploads and downloads are also picked up by the audit extension, so they show even for AI tools without hooks.
+  - **Reconciliation:** a sensitive action the system saw (reading credentials, changing a startup script…) that none of the same AI's reported calls at the time names is marked Not reported by the AI, with a per-tool summary at the top — for example an install script reading `.npmrc` while you asked for dependencies. You are notified when a connected hook is removed.
+  - **Group by Instruction:** shows each action under the instruction you gave the AI at the time ("you asked it to do X; this is what it did"). Instructions are read from Claude Code's session logs, shown only on this Mac, with secrets masked.
   - Only paths, commands and URLs are kept, never file contents or tool output, on this Mac for 8 days.
+- **Tamper-evident records:** every local record carries a signature made with the keychain key, and the set of record IDs one more. Records rewritten, deleted or added by another program are reported at the next launch.
 - Requires installing the audit extension, approving it in System Settings and giving it Full Disk Access. **Only release builds packaged with the approved profile include the extension.** See the [extension notes](extensions/README.md) for status and limitations.
 
 </details>
@@ -133,11 +137,13 @@ To protect privacy, the screenshot keeps only the summary and filter area; the p
 
 AI Lock records every program's network use in the background, one row per program (an app's helper processes count as the app). The top of the page shows the number of programs online today, programs online now, AI-related programs, large uploads today, and live speed.
 
-When a program started by an AI uploads more than 20 MB within a minute, a prompt asks what to do:
+When a program started by an AI uploads more than 20 MB within a minute, AI Lock pauses it (apps excepted) and a prompt asks what to do:
 
 - Block: ends the program at once; data already sent cannot be recalled;
 - Allow;
 - Always Allow.
+
+Without an answer within a minute, the program is resumed or ended as set under "When there's no answer in time". When a program started by an AI reaches an internet address for the first time, the program's details mark it "First reached by the AI" and you get a notification (at most one per AI and hour; you can silence it).
 
 Large uploads by other programs are only marked in the list.
 

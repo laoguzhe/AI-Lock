@@ -45,23 +45,26 @@ final class AuditRepeatFilter {
     }
 }
 
-/// Processes that lost their owner right (see AuditOwnerRule.revokes), by PID and start time. Both survive exec, so
-/// the right stays revoked whichever pidversion the new image gets.
-final class AuditOwnerRevocations {
+/// Processes or AI trees marked for the rest of their life: an ssh that lost its owner right (see
+/// AuditOwnerRule.revokes), keyed by PID and start time, which both survive exec; an AI tree that ran a file it had
+/// just downloaded, keyed by its root. Shared by the ES clients, hence the lock.
+final class AuditMarks {
     private let lock = NSLock()
     private let capacity: Int
-    private var revoked: Set<String> = []
+    private var marked: Set<String> = []
     init(capacity: Int = 1024) { self.capacity = capacity }
-    /// ssh reads the file named by -F right after it starts, so forgetting old entries when full reopens nothing.
-    func revoke(pid: Int32, start: Int64) {
+    /// Forgetting everything when full reopens little: ssh reads the file named by -F right after it starts, and a
+    /// tree that runs downloads keeps marking itself.
+    func mark(_ key: String) {
         lock.lock(); defer { lock.unlock() }
-        if revoked.count >= capacity { revoked.removeAll(keepingCapacity: true) }
-        revoked.insert("\(pid)@\(start)")
+        if marked.count >= capacity { marked.removeAll(keepingCapacity: true) }
+        marked.insert(key)
     }
-    func isRevoked(pid: Int32, start: Int64) -> Bool {
+    func contains(_ key: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        return revoked.contains("\(pid)@\(start)")
+        return marked.contains(key)
     }
+    static func process(pid: Int32, start: Int64) -> String { "\(pid)@\(start)" }
 }
 
 /// Files that a download tool wrote inside an AI tree, so that executing one can be reported as one chain:

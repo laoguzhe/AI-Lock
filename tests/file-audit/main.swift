@@ -4,6 +4,7 @@ final class NotificationManager {
     static let shared = NotificationManager()
     let auditEnabled = false
     func reportAudit(_ records: [FileAuditRecord]) {}
+    func reportCredentialsThenNetwork(_ records: [FileAuditRecord]) {}
     func requestAuthorization(completion: @escaping (Int) -> Void) {}
 }
 struct Fixture: Codable { let events: [FileAuditRecord]; let gaps: [String]; let reviewed: Set<UUID> }
@@ -32,6 +33,21 @@ client.markReviewed(recent)
 waitFor { AuditExtensionClient(historyURL: url).reviewed.contains(recent.id) }
 let restored = AuditExtensionClient(historyURL: url)
 precondition(restored.reviewed.contains(recent.id) && restored.events[0].id == recent.id && restored.gaps == ["fixture gap"])
+precondition(!restored.historyTampered, "Rows the app wrote carry its seal")
+// Rows rewritten or deleted outside the app are reported once, then sealed as found.
+func sqlite(_ statement: String) {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+    process.arguments = [url.path, statement]
+    try! process.run(); process.waitUntilExit()
+    precondition(process.terminationStatus == 0, statement)
+}
+sqlite("UPDATE file_events SET record = replace(record, 'id_ed25519', 'notes.txt')")
+let rewritten = AuditExtensionClient(historyURL: url)
+precondition(rewritten.historyTampered && rewritten.historyStatus.contains("改动过"), "A rewritten row is caught")
+precondition(!AuditExtensionClient(historyURL: url).historyTampered, "Reported once")
+sqlite("DELETE FROM file_events")
+precondition(AuditExtensionClient(historyURL: url).historyTampered, "A deleted row is caught")
 for path in [url.path, url.path + "-wal", url.path + "-shm"] where FileManager.default.fileExists(atPath: path) {
     let permissions = try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as! NSNumber
     precondition(permissions.intValue == 0o600, "History files are private: " + path)
@@ -129,6 +145,16 @@ restarted.removeAlwaysAllow(restarted.alwaysAllowed[0])
 precondition(AuditExtensionClient(historyURL: policyURL, defaults: defaults).alwaysAllowed.isEmpty)
 defaults.set(try! JSONEncoder().encode([AuditAllowRule(tool: "Claude Code", rule: "/Users/test/.ssh", title: "x")]), forKey: "audit.alwaysAllow.v1")
 precondition(AuditExtensionClient(historyURL: policyURL, defaults: defaults).alwaysAllowed.isEmpty, "A rule planted with defaults write is dropped")
+// An answer for an hour holds for an hour, is covered by a standing rule, and is gone once it lapses.
+for rule in protected.alwaysAllowed { protected.removeAlwaysAllow(rule) }
+protected.alwaysAllow(prompt, until: Date().addingTimeInterval(3600))
+precondition(protected.allowsAlways(tool: "Claude Code", rule: "/Users/test/.ssh") && protected.alwaysAllowed.first?.until != nil)
+protected.addAlwaysAllow(AuditAllowRule(tool: "Claude Code", rule: "/Users/test/.ssh", title: "访问你的 SSH 密钥"))
+precondition(protected.alwaysAllowed.count == 1 && protected.alwaysAllowed[0].until == nil, "Always replaces the hour")
+protected.removeAlwaysAllow(protected.alwaysAllowed[0])
+protected.addAlwaysAllow(AuditAllowRule(tool: "Claude Code", rule: "/Users/test/.ssh", title: "访问你的 SSH 密钥", until: Date().addingTimeInterval(-1)))
+precondition(!protected.allowsAlways(tool: "Claude Code", rule: "/Users/test/.ssh"), "A lapsed answer allows nothing")
+precondition(AuditExtensionClient(historyURL: policyURL, defaults: defaults).alwaysAllowed.isEmpty, "Lapsed answers are dropped at launch")
 print("PASS: always-allow rules persist per AI tool and rule and can be withdrawn")
 
 // Upload command lines, as the extension sees them at exec.

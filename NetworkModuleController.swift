@@ -51,6 +51,14 @@ struct NetworkDestination: Codable, Identifiable, Equatable {
     var lastSeen: Date
     /// Distinct sockets observed; one long-lived connection counts once.
     var connections: Int
+    /// The first time a program started by this AI tool reached the address; nil in records from before this was kept.
+    var novel: Bool?
+    /// Address without the port: what "a new place on the internet" means.
+    var host: String {
+        if endpoint.hasPrefix("["), let close = endpoint.firstIndex(of: "]") { return String(endpoint[endpoint.index(after: endpoint.startIndex)..<close]) }
+        guard let colon = endpoint.lastIndex(of: ":"), endpoint.filter({ $0 == ":" }).count == 1 else { return endpoint }
+        return String(endpoint[..<colon])
+    }
 }
 
 /// A process that sent more than the threshold within the window. Bytes are per process, not per address.
@@ -95,6 +103,8 @@ struct NetworkActivityLedger {
     /// Live programs with a connection to a peer rather than only a listening port.
     private(set) var connected = Set<String>()
     private var sockets = Set<String>()
+    /// Destinations added since the last `takeNovel`, as program id and destination id.
+    private var fresh: [(String, String)] = []
 
     init(programs: [NetworkProgram] = []) {
         for program in programs { self.programs[program.id] = program }
@@ -142,12 +152,39 @@ struct NetworkActivityLedger {
             } else {
                 program.destinations.append(NetworkDestination(id: key, protocolName: connection.protocolName, endpoint: endpoint, scope: scope,
                                                                service: NetworkEndpoint.service(endpoint: endpoint), firstSeen: now, lastSeen: now, connections: 1))
+                if scope == "外网", program.aiTool != nil, !program.aiSelf { fresh.append((id, key)) }
             }
             programs[id] = program
         }
         sockets = current
         live = liveNow
         connected = connectedNow
+    }
+
+    /// Internet addresses that programs started by an AI tool (not the tool itself, which talks to its vendor)
+    /// reached for the first time since the last call, per tool. `known` remembers addresses beyond the seven days
+    /// of records; the new ones are marked on their program.
+    mutating func takeNovel(known: inout [String: Set<String>]) -> [(tool: String, program: String, endpoint: String)] {
+        defer { fresh = [] }
+        var novel: [(tool: String, program: String, endpoint: String)] = []
+        for (id, key) in fresh {
+            guard var program = programs[id], let tool = program.aiTool, let index = program.destinations.firstIndex(where: { $0.id == key }),
+                  known[tool, default: []].insert(program.destinations[index].host).inserted else { continue }
+            program.destinations[index].novel = true
+            programs[id] = program
+            novel.append((tool, program.name, program.destinations[index].endpoint))
+        }
+        return novel
+    }
+
+    /// What AI-started programs reached so far, so records kept before novelty was tracked are not reported as new.
+    func knownAIHosts() -> [String: Set<String>] {
+        var known: [String: Set<String>] = [:]
+        for program in programs.values where !program.aiSelf {
+            guard let tool = program.aiTool else { continue }
+            for destination in program.destinations where destination.scope == "外网" { known[tool, default: []].insert(destination.host) }
+        }
+        return known
     }
 
     mutating func addTraffic(id: String, executable: String?, received: UInt64, sent: UInt64, at now: Date) {

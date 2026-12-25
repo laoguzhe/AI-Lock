@@ -278,10 +278,16 @@ struct AuditAllowRule: Codable, Equatable, Identifiable {
     let rule: String
     /// The plain-language action shown in Settings ("访问你的 SSH 密钥").
     let title: String
+    /// Set for an answer that holds for a while ("1 小时内都放行"); nil holds until withdrawn.
+    var until: Date?
     var id: String { tool + "\n" + rule + "\n" + title }
+    func holds(at now: Date = Date()) -> Bool { until.map { $0 > now } ?? true }
 }
 
 /// File and network audit history in SQLite. A save writes only the rows added or dropped since the last save.
+/// With a key, every row carries an HMAC of its content and the set of row IDs one more, so rows rewritten, planted
+/// or deleted by anything but this app show up at the next load. Retention drops rows from the middle, so the IDs are
+/// sealed as a set rather than chained.
 private final class AuditHistoryStore {
     struct Snapshot {
         var events: [FileAuditRecord]
@@ -291,19 +297,30 @@ private final class AuditHistoryStore {
         var clearedAt: Date?
         /// Read from the JSON file of earlier versions; it is removed once a save has copied it into the database.
         var legacy = false
+        /// Rows whose seal did not match, plus one when rows were added or removed behind the app's back.
+        var tampered = 0
     }
     enum Failure: Error { case tooLarge }
     private struct Meta: Codable, Equatable { let gaps: [String]; let reviewed: Set<UUID>; let clearedAt: Date? }
     private struct LegacyHistory: Codable { let events: [FileAuditRecord]; let gaps: [String]; let reviewed: Set<UUID>; let clearedAt: Date?; let network: [NetworkAuditRecord]? }
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     private let url: URL
+    private let key: SymmetricKey?
     private var legacyURL: URL { url.deletingPathExtension().appendingPathExtension("json") }
     private var db: OpaquePointer?
     private var storedFiles = Set<UUID>(), storedNetwork = Set<UUID>()
     private var storedMeta: Data?
+    private var storedDigest: Data?
 
-    init(url: URL) { self.url = url }
+    init(url: URL, key: SymmetricKey? = nil) { self.url = url; self.key = key }
     deinit { if let db { sqlite3_close(db) } }
+
+    private func seal(_ id: UUID, _ record: Data) -> Data? {
+        key.map { Data(HMAC<SHA256>.authenticationCode(for: Data(id.uuidString.utf8) + record, using: $0)) }
+    }
+    private func digest(_ ids: Set<UUID>) -> Data? {
+        key.map { Data(HMAC<SHA256>.authenticationCode(for: Data(ids.map(\.uuidString).sorted().joined(separator: "\n").utf8), using: $0)) }
+    }
 
     /// Nil when nothing has been recorded yet. A damaged database is moved aside so later saves start afresh.
     func load() throws -> Snapshot? {
@@ -328,16 +345,14 @@ private final class AuditHistoryStore {
         try Self.exec(db, "BEGIN IMMEDIATE")
         do {
             try Self.delete(db, from: "file_events", storedFiles.subtracting(fileIDs))
-            try Self.insert(db, into: "file_events", snapshot.events.filter { !storedFiles.contains($0.id) }.map { ($0.id, $0.date, try encoder.encode($0)) })
+            try insert(db, into: "file_events", snapshot.events.filter { !storedFiles.contains($0.id) }.map { ($0.id, $0.date, try encoder.encode($0)) })
             try Self.delete(db, from: "network_events", storedNetwork.subtracting(networkIDs))
-            try Self.insert(db, into: "network_events", snapshot.network.filter { !storedNetwork.contains($0.id) }.map { ($0.id, $0.date, try encoder.encode($0)) })
-            if meta != storedMeta {
-                let statement = try Self.prepare(db, "INSERT OR REPLACE INTO history_meta (key, value) VALUES ('state', ?)")
-                defer { sqlite3_finalize(statement) }
-                _ = meta.withUnsafeBytes { sqlite3_bind_blob(statement, 1, $0.baseAddress, Int32($0.count), Self.transient) }
-                guard sqlite3_step(statement) == SQLITE_DONE else { throw Self.error(db) }
-            }
+            try insert(db, into: "network_events", snapshot.network.filter { !storedNetwork.contains($0.id) }.map { ($0.id, $0.date, try encoder.encode($0)) })
+            if meta != storedMeta { try Self.putMeta(db, "state", meta) }
+            let sealed = digest(fileIDs.union(networkIDs))
+            if let sealed, sealed != storedDigest { try Self.putMeta(db, "digest", sealed) }
             try Self.exec(db, "COMMIT")
+            storedDigest = sealed ?? storedDigest
         } catch {
             sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
             throw error
@@ -346,20 +361,45 @@ private final class AuditHistoryStore {
         if FileManager.default.fileExists(atPath: legacyURL.path) { try? FileManager.default.removeItem(at: legacyURL) }
     }
 
+    private static func putMeta(_ db: OpaquePointer, _ key: String, _ value: Data) throws {
+        let statement = try prepare(db, "INSERT OR REPLACE INTO history_meta (key, value) VALUES (?, ?)")
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, key, -1, transient)
+        _ = value.withUnsafeBytes { sqlite3_bind_blob(statement, 2, $0.baseAddress, Int32($0.count), transient) }
+        guard sqlite3_step(statement) == SQLITE_DONE else { throw error(db) }
+    }
+
+    private static func meta(_ db: OpaquePointer, _ key: String) throws -> Data? {
+        let statement = try prepare(db, "SELECT value FROM history_meta WHERE key = ?")
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, key, -1, transient)
+        guard sqlite3_step(statement) == SQLITE_ROW, let bytes = sqlite3_column_blob(statement, 0) else { return nil }
+        return Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0)))
+    }
+
     private func loadDatabase() throws -> Snapshot {
         let db = try open()
         let decoder = JSONDecoder()
-        let (fileIDs, events) = try Self.rows(db, from: "file_events", as: FileAuditRecord.self)
-        let (networkIDs, network) = try Self.rows(db, from: "network_events", as: NetworkAuditRecord.self)
-        var meta: Meta?, metaData: Data?
-        let statement = try Self.prepare(db, "SELECT value FROM history_meta WHERE key = 'state'")
-        defer { sqlite3_finalize(statement) }
-        if sqlite3_step(statement) == SQLITE_ROW, let bytes = sqlite3_column_blob(statement, 0) {
-            let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0)))
-            meta = try? decoder.decode(Meta.self, from: data); metaData = data
+        // A database written before rows were sealed is sealed now, as it is; from then on a mismatch is tampering.
+        let digestData = try Self.meta(db, "digest")
+        let verify = key != nil && digestData != nil
+        var tampered = 0, unsealed: [(String, UUID, Data)] = []
+        let (fileIDs, events) = try rows(db, from: "file_events", as: FileAuditRecord.self, verify: verify, tampered: &tampered, unsealed: &unsealed)
+        let (networkIDs, network) = try rows(db, from: "network_events", as: NetworkAuditRecord.self, verify: verify, tampered: &tampered, unsealed: &unsealed)
+        if verify, digest(fileIDs.union(networkIDs)) != digestData { tampered += 1 }
+        // Sealed now as found, so a change is reported once rather than at every launch.
+        if key != nil, !verify || tampered > 0 {
+            try Self.exec(db, "BEGIN IMMEDIATE")
+            do {
+                for (table, id, record) in unsealed { try updateSeal(db, table: table, id: id, record: record) }
+                if let sealed = digest(fileIDs.union(networkIDs)) { try Self.putMeta(db, "digest", sealed) }
+                try Self.exec(db, "COMMIT")
+            } catch { sqlite3_exec(db, "ROLLBACK", nil, nil, nil); throw error }
         }
-        storedFiles = fileIDs; storedNetwork = networkIDs; storedMeta = metaData
-        return Snapshot(events: events, network: network, gaps: meta?.gaps ?? [], reviewed: meta?.reviewed ?? [], clearedAt: meta?.clearedAt)
+        let metaData = try Self.meta(db, "state")
+        let meta = metaData.flatMap { try? decoder.decode(Meta.self, from: $0) }
+        storedFiles = fileIDs; storedNetwork = networkIDs; storedMeta = metaData; storedDigest = digest(fileIDs.union(networkIDs))
+        return Snapshot(events: events, network: network, gaps: meta?.gaps ?? [], reviewed: meta?.reviewed ?? [], clearedAt: meta?.clearedAt, tampered: tampered)
     }
 
     private func open() throws -> OpaquePointer {
@@ -375,6 +415,8 @@ private final class AuditHistoryStore {
         sqlite3_busy_timeout(pointer, 3000)
         do {
             try Self.exec(pointer, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE IF NOT EXISTS file_events (id TEXT PRIMARY KEY, event_date REAL NOT NULL, record BLOB NOT NULL); CREATE TABLE IF NOT EXISTS network_events (id TEXT PRIMARY KEY, event_date REAL NOT NULL, record BLOB NOT NULL); CREATE TABLE IF NOT EXISTS history_meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);")
+            // Databases from before rows were sealed gain the column; on later opens it already exists and this fails harmlessly.
+            for table in ["file_events", "network_events"] { sqlite3_exec(pointer, "ALTER TABLE \(table) ADD COLUMN seal BLOB", nil, nil, nil) }
         } catch {
             sqlite3_close(pointer)
             throw error
@@ -396,33 +438,53 @@ private final class AuditHistoryStore {
     }
 
     /// Rows that no longer decode are left out of the result but keep their IDs, so the next save deletes them.
-    private static func rows<T: Decodable>(_ db: OpaquePointer, from table: String, as type: T.Type) throws -> (Set<UUID>, [T]) {
-        let statement = try prepare(db, "SELECT id, record FROM \(table) ORDER BY event_date DESC")
+    /// With `verify`, a row whose seal does not match its content counts as tampered; without it, rows lacking a
+    /// seal are collected for sealing.
+    private func rows<T: Decodable>(_ db: OpaquePointer, from table: String, as type: T.Type, verify: Bool, tampered: inout Int,
+                                    unsealed: inout [(String, UUID, Data)]) throws -> (Set<UUID>, [T]) {
+        let statement = try Self.prepare(db, "SELECT id, record, seal FROM \(table) ORDER BY event_date DESC")
         defer { sqlite3_finalize(statement) }
         let decoder = JSONDecoder()
         var ids = Set<UUID>(), records: [T] = []
         while true {
             let step = sqlite3_step(statement)
             if step == SQLITE_DONE { break }
-            guard step == SQLITE_ROW else { throw error(db) }
-            if let text = sqlite3_column_text(statement, 0), let id = UUID(uuidString: String(cString: text)) { ids.insert(id) }
-            guard let bytes = sqlite3_column_blob(statement, 1),
-                  let record = try? decoder.decode(T.self, from: Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 1)))) else { continue }
+            guard step == SQLITE_ROW else { throw Self.error(db) }
+            guard let text = sqlite3_column_text(statement, 0), let id = UUID(uuidString: String(cString: text)) else { continue }
+            ids.insert(id)
+            guard let bytes = sqlite3_column_blob(statement, 1) else { continue }
+            let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 1)))
+            let stored = sqlite3_column_blob(statement, 2).map { Data(bytes: $0, count: Int(sqlite3_column_bytes(statement, 2))) }
+            if verify, stored != seal(id, data) { tampered += 1; unsealed.append((table, id, data)) }
+            if !verify, stored == nil { unsealed.append((table, id, data)) }
+            guard let record = try? decoder.decode(T.self, from: data) else { continue }
             records.append(record)
         }
         return (ids, records)
     }
 
-    private static func insert(_ db: OpaquePointer, into table: String, _ rows: [(UUID, Date, Data)]) throws {
+    private func updateSeal(_ db: OpaquePointer, table: String, id: UUID, record: Data) throws {
+        guard let sealed = seal(id, record) else { return }
+        let statement = try Self.prepare(db, "UPDATE \(table) SET seal = ? WHERE id = ?")
+        defer { sqlite3_finalize(statement) }
+        _ = sealed.withUnsafeBytes { sqlite3_bind_blob(statement, 1, $0.baseAddress, Int32($0.count), Self.transient) }
+        sqlite3_bind_text(statement, 2, id.uuidString, -1, Self.transient)
+        guard sqlite3_step(statement) == SQLITE_DONE else { throw Self.error(db) }
+    }
+
+    private func insert(_ db: OpaquePointer, into table: String, _ rows: [(UUID, Date, Data)]) throws {
         guard !rows.isEmpty else { return }
-        let statement = try prepare(db, "INSERT OR REPLACE INTO \(table) (id, event_date, record) VALUES (?, ?, ?)")
+        let statement = try Self.prepare(db, "INSERT OR REPLACE INTO \(table) (id, event_date, record, seal) VALUES (?, ?, ?, ?)")
         defer { sqlite3_finalize(statement) }
         for (id, date, record) in rows {
             sqlite3_reset(statement)
-            sqlite3_bind_text(statement, 1, id.uuidString, -1, transient)
+            sqlite3_bind_text(statement, 1, id.uuidString, -1, Self.transient)
             sqlite3_bind_double(statement, 2, date.timeIntervalSince1970)
-            _ = record.withUnsafeBytes { sqlite3_bind_blob(statement, 3, $0.baseAddress, Int32($0.count), transient) }
-            guard sqlite3_step(statement) == SQLITE_DONE else { throw error(db) }
+            _ = record.withUnsafeBytes { sqlite3_bind_blob(statement, 3, $0.baseAddress, Int32($0.count), Self.transient) }
+            if let sealed = seal(id, record) {
+                _ = sealed.withUnsafeBytes { sqlite3_bind_blob(statement, 4, $0.baseAddress, Int32($0.count), Self.transient) }
+            } else { sqlite3_bind_null(statement, 4) }
+            guard sqlite3_step(statement) == SQLITE_DONE else { throw Self.error(db) }
         }
     }
 
@@ -485,6 +547,8 @@ final class AuditExtensionClient: ObservableObject {
     @Published private(set) var alwaysAllowed: [AuditAllowRule] = []
     /// Set at launch when the stored settings were rewritten by something other than this app; they are reset.
     @Published private(set) var settingsTampered = false
+    /// Set at launch when rows of the local history were rewritten, planted or deleted outside this app.
+    @Published private(set) var historyTampered = false
     /// Asks the person at the Mac before protection is weakened. Tests answer for them.
     var confirmOwner: (_ reason: String, _ done: @escaping (Bool) -> Void) -> Void = OwnerConfirmation.confirm
     private static let protectionKey = "audit.protection.v1"
@@ -498,9 +562,9 @@ final class AuditExtensionClient: ObservableObject {
     private var persistScheduled = false
     init(historyURL: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("AILock/file-audit-history.sqlite3"),
          defaults: UserDefaults = .standard, seal: ProtectionSeal? = nil) {
-        history = AuditHistoryStore(url: historyURL)
-        self.defaults = defaults
         let sealed = (seal ?? (Bundle.main.bundleIdentifier == "com.laogu.ailock" ? .keychain : .process)).key()
+        history = AuditHistoryStore(url: historyURL, key: sealed?.key)
+        self.defaults = defaults
         var tampered = false
         // Settings saved before sealing existed are taken as they are, once, and sealed.
         func verified(_ key: String) -> Data? {
@@ -512,7 +576,7 @@ final class AuditExtensionClient: ObservableObject {
             return data
         }
         protection = verified(Self.protectionKey).flatMap { try? JSONDecoder().decode(AuditProtectionSettings.self, from: $0) } ?? AuditProtectionSettings()
-        alwaysAllowed = verified(Self.alwaysAllowKey).flatMap { try? JSONDecoder().decode([AuditAllowRule].self, from: $0) } ?? []
+        alwaysAllowed = (verified(Self.alwaysAllowKey).flatMap { try? JSONDecoder().decode([AuditAllowRule].self, from: $0) } ?? []).filter { $0.holds() }
         sealKey = sealed?.key
         settingsTampered = tampered
         protectionStatus = protection.mode == .off ? "敏感目录保护未启用" : "文件审计未连接；保护未生效"
@@ -523,6 +587,7 @@ final class AuditExtensionClient: ObservableObject {
         }
         if tampered { protectionStatus = "保护设置被其他程序改动过，已恢复默认；请检查设置" }
         do {
+            var historyTampered = 0
             if let stored = try history.load() {
                 events = AuditRetention.trim(stored.events, limit: Self.eventLimit)
                 network = Self.retainedNetwork(stored.network)
@@ -531,8 +596,10 @@ final class AuditExtensionClient: ObservableObject {
                 correlated = AuditCorrelation.correlatedIDs(files: events, network: network)
                 summarize()
                 if stored.legacy || events.count != stored.events.count || network.count != stored.network.count || reviewed.count != stored.reviewed.count { persist() }
+                historyTampered = stored.tampered
             }
-            historyStatus = "本地历史：最近 7 天，最多 10000 条"
+            historyStatus = historyTampered > 0 ? "本地历史被其他程序改动过：有记录被改写、删除或塞入，请留意" : "本地历史：最近 7 天，最多 10000 条"
+            if historyTampered > 0 { self.historyTampered = true }
         } catch AuditHistoryStore.Failure.tooLarge {
             historyStatus = "本地历史超过大小限制，未加载"
         } catch { historyStatus = "本地历史加载失败：" + error.localizedDescription }
@@ -559,7 +626,7 @@ final class AuditExtensionClient: ObservableObject {
         }
         next.executables = executables.sorted()
         if next != summary { summary = next }
-        incidents = AuditThreatDigest.incidents(events)
+        incidents = AuditThreatDigest.incidents(events, correlated: correlated)
     }
     func clearHistory() { clearedAt = Date(); events = []; network = []; pendingFiles = []; pendingNetwork = []; correlated = []; gaps = []; reviewed = []; filtered = 0; pendingFiltered = 0; summarize(); persist() }
     func markReviewed(_ record: FileAuditRecord) { reviewed.insert(record.id); summarize(); persist() }
@@ -636,10 +703,10 @@ final class AuditExtensionClient: ObservableObject {
 
     /// Allows this request now, like 放行; the standing rule for later requests from the same AI tool under the same
     /// rule is kept only once the owner confirms, so a program clicking the button gets one request through, not all.
-    /// Queued requests that the new rule covers are answered too.
-    func alwaysAllow(_ prompt: AuditPrompt) {
+    /// Queued requests that the new rule covers are answered too. `until` limits the rule to a while.
+    func alwaysAllow(_ prompt: AuditPrompt, until: Date? = nil) {
         answer(prompt, allow: true, remember: true)
-        addAlwaysAllow(AuditAllowRule(tool: prompt.application, rule: prompt.rule, title: prompt.threat.title)) { [weak self] in
+        addAlwaysAllow(AuditAllowRule(tool: prompt.application, rule: prompt.rule, title: prompt.threat.title, until: until)) { [weak self] in
             guard let self else { return }
             for queued in self.prompts where self.allowsAlways(queued) { self.answer(queued, allow: true, remember: true) }
         }
@@ -651,7 +718,7 @@ final class AuditExtensionClient: ObservableObject {
     }
 
     private func allowsAlways(_ prompt: AuditPrompt) -> Bool {
-        alwaysAllowed.contains { $0.tool == prompt.application && $0.rule == prompt.rule }
+        !prompt.tainted && allowsAlways(tool: prompt.application, rule: prompt.rule)
     }
 
     /// Actions that only reach the user after the fact cannot be allowed or blocked; the user can only stop hearing about them.
@@ -667,13 +734,16 @@ final class AuditExtensionClient: ObservableObject {
     /// Standing answers for prompts the app raises itself (an AI-started program uploading a lot), listed and revoked
     /// in the same place as the extension's.
     func allowsAlways(tool: String, rule: String) -> Bool {
-        alwaysAllowed.contains { $0.tool == tool && $0.rule == rule }
+        alwaysAllowed.contains { $0.tool == tool && $0.rule == rule && $0.holds() }
     }
 
     func addAlwaysAllow(_ rule: AuditAllowRule, then added: @escaping () -> Void = {}) {
-        guard !alwaysAllowed.contains(rule) else { added(); return }
-        confirmOwner("总是允许这类 AI 操作") { [weak self] confirmed in
-            guard let self, confirmed, !self.alwaysAllowed.contains(rule) else { return }
+        // A rule that already holds at least as long covers this one.
+        if let current = alwaysAllowed.first(where: { $0.id == rule.id && $0.holds() }),
+           current.until == nil || rule.until.map({ $0 <= current.until! }) == true { added(); return }
+        confirmOwner(rule.until == nil ? "总是允许这类 AI 操作" : "一小时内放行这类 AI 操作") { [weak self] confirmed in
+            guard let self, confirmed else { return }
+            self.alwaysAllowed.removeAll { $0.id == rule.id }
             self.alwaysAllowed.append(rule); self.saveAlwaysAllowed()
             added()
         }
@@ -830,7 +900,14 @@ final class AuditExtensionClient: ObservableObject {
         SecurityTimeline.shared.ingest(newFiles)
         if !newFiles.isEmpty { events = AuditRetention.trim(newFiles.reversed() + events, limit: Self.eventLimit) }
         if !newNetwork.isEmpty { network = Self.retainedNetwork(newNetwork.reversed() + network) }
-        if !newFiles.isEmpty || !newNetwork.isEmpty { correlated = AuditCorrelation.correlatedIDs(files: events, network: network); summarize() }
+        if !newFiles.isEmpty || !newNetwork.isEmpty {
+            let before = correlated
+            correlated = AuditCorrelation.correlatedIDs(files: events, network: network); summarize()
+            // A connection can arrive after the access it follows, so the pattern is reported when it completes.
+            let completed = events.filter { !before.contains($0.id) && correlated.contains($0.id) && $0.date >= auditStartedAt
+                && AuditThreatDigest.escalated($0, correlated: correlated) == AuditThreatDigest.credentialsThenNetwork }
+            if !completed.isEmpty { NotificationManager.shared.reportCredentialsThenNetwork(completed) }
+        }
         // After the incidents are published, so a notification opens a record the page already has.
         if !newFiles.isEmpty { NotificationManager.shared.reportAudit(newFiles.filter { $0.date >= auditStartedAt }) }
         if !newFiles.isEmpty || !newNetwork.isEmpty || gapsChanged { schedulePersist() }

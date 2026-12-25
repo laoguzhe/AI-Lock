@@ -400,13 +400,17 @@ struct LumenAIAuditSettingsView: View {
                             .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
                             .fixedSize(horizontal: false, vertical: true)
                     } else {
-                        ForEach(audit.alwaysAllowed) { rule in
+                        ForEach(audit.alwaysAllowed.filter { $0.holds() }) { rule in
                             HStack(spacing: Lumen.Metrics.s3) {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(rule.tool + " · " + L10n.text(rule.title)).font(Lumen.Typo.dense())
                                     if !rule.rule.isEmpty {
                                         Text(rule.rule).font(Lumen.Typo.mono(10)).foregroundStyle(Lumen.Palette.textFaint)
                                             .lineLimit(1).truncationMode(.middle)
+                                    }
+                                    if let until = rule.until {
+                                        Text(L10n.format("放行到 %{0}", arguments: [until.formatted(.dateTime.hour().minute().locale(Locale(identifier: L10n.isEnglish ? "en_US" : "zh_CN")))]))
+                                            .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
                                     }
                                 }
                                 Spacer()

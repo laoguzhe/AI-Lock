@@ -24,6 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
     private var alertBlinkTimer: Timer?
     private var alertBlinkBright = true
     private var alertPreviewUntil = Date.distantPast
+    private var hookCheckTimer: Timer?
 
     func applicationDidFinishLaunching(_ note: Notification) {
         RetiredClipboardHistory.cleanUpOnce()
@@ -59,10 +60,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             SystemExtensionController.shared.ensureAuditCurrent()
             AuditExtensionClient.shared.start(root: URL(fileURLWithPath: "/"))
             if AuditExtensionClient.shared.settingsTampered { NotificationManager.shared.reportProtectionTampered() }
+            if AuditExtensionClient.shared.historyTampered { NotificationManager.shared.reportHistoryTampered() }
             AuditPromptPanelController.shared.start()
             AIProcessWatcher.shared.start()
         }
         NetworkActivityRecorder.shared.start()
+        hookCheckTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in
+            for provider in AgentHookManager.shared.removedHooks() { NotificationManager.shared.reportHookRemoved(provider.rawValue) }
+        }
         if !attemptStart() {
             waitTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] timer in
                 if self?.attemptStart() == true { timer.invalidate() }

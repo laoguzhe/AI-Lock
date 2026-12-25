@@ -104,6 +104,28 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
+    /// A tool that reported its calls through AI Lock's hook stopped doing so: its configuration lost the hook.
+    func reportHookRemoved(_ tool: String) {
+        let content = UNMutableNotificationContent()
+        content.title = L10n.format("%{0} 的 AI Lock 钩子被移除了", arguments: [tool])
+        content.body = L10n.text("以后它的操作不会再被记录。如果不是你删的，可能是 AI 或其他程序改了它的设置；可以在 AI 行为页重新接入。")
+        content.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "ailock.hook.removed.\(tool)", content: content, trigger: nil)) { error in
+            if let error { log("钩子移除通知失败：\(error.localizedDescription)") }
+        }
+    }
+
+    /// Rows of the local history did not carry this app's seal: something rewrote, planted or deleted records.
+    func reportHistoryTampered() {
+        let content = UNMutableNotificationContent()
+        content.title = L10n.text("AI 活动记录被改动过")
+        content.body = L10n.text("有程序绕过 AI Lock 改写、删除或塞入了本地记录。AI 可能在掩盖它做过的事，请留意最近的 AI 活动。")
+        content.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "ailock.history.tampered", content: content, trigger: nil)) { error in
+            if let error { log("记录改动通知失败：\(error.localizedDescription)") }
+        }
+    }
+
     /// The stored protection settings did not carry this app's seal (see ProtectionSeal) and were reset.
     func reportProtectionTampered() {
         let content = UNMutableNotificationContent()
@@ -112,6 +134,42 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         content.sound = .default
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "ailock.protection.tampered", content: content, trigger: nil)) { error in
             if let error { log("防护设置改动通知失败：\(error.localizedDescription)") }
+        }
+    }
+
+    /// Credentials the AI got to, followed by a new connection from the same AI; found once the connection arrives.
+    func reportCredentialsThenNetwork(_ records: [FileAuditRecord]) {
+        guard auditEnabled else { return }
+        let threat = AuditThreatDigest.credentialsThenNetwork
+        for record in records {
+            let tool = record.aiTool, key = tool + "|" + threat.title
+            guard !AuditExtensionClient.shared.notificationsMuted(tool: tool, title: threat.title), lastAuditAlert[key] == nil else { continue }
+            lastAuditAlert[key] = Date()
+            let content = UNMutableNotificationContent()
+            content.title = L10n.text("发现 AI 危险操作")
+            content.subtitle = tool + " · " + L10n.text(threat.title)
+            content.body = L10n.text(threat.risk) + "\n" + record.path
+            content.sound = .default
+            content.categoryIdentifier = Self.auditCategory
+            content.userInfo = ["tool": tool, "threat": threat.title]
+            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "ailock.audit.\(UUID().uuidString)", content: content, trigger: nil)) { error in
+                if let error { log("审计通知失败：\(error.localizedDescription)") }
+            }
+        }
+    }
+
+    /// Programs an AI tool started reached internet addresses none of its programs had reached before.
+    func reportNovelDestinations(tool: String, lines: [String], count: Int) {
+        guard auditEnabled else { return }
+        let title = NetworkActivityRecorder.novelTitle
+        let content = UNMutableNotificationContent()
+        content.title = L10n.format("%{0} 启动的程序连接了 %{1} 个以前没连过的地址", arguments: [tool, String(count)])
+        content.body = lines.joined(separator: "\n") + "\n" + L10n.text("如果不是你让它做的，可以在网络活动里查看或结束这个程序。")
+        content.sound = .default
+        content.categoryIdentifier = Self.auditCategory
+        content.userInfo = ["tool": tool, "threat": title]
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "ailock.network.novel.\(UUID().uuidString)", content: content, trigger: nil)) { error in
+            if let error { log("新地址通知失败：\(error.localizedDescription)") }
         }
     }
 
@@ -236,11 +294,13 @@ final class AuditPromptPanelController {
     }
 }
 
+private enum AnswerMemory: Hashable { case once, run, hour }
+
 private struct AuditPromptView: View {
     let prompt: AuditPrompt
     let queued: Int
     let onResize: () -> Void
-    @State private var remember = true
+    @State private var memory = AnswerMemory.run
     @State private var details = false
     @State private var now = Date()
     private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
@@ -266,6 +326,12 @@ private struct AuditPromptView: View {
                     Text(L10n.text(prompt.threat.risk))
                         .font(Lumen.Typo.body())
                         .foregroundStyle(Lumen.Palette.textMuted)
+                    if let advice = prompt.threat.advice {
+                        Label(L10n.text(advice), systemImage: "lightbulb")
+                            .font(Lumen.Typo.caption())
+                            .foregroundStyle(Lumen.Palette.textMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     if let upload = prompt.upload {
                         Text(upload)
                             .font(Lumen.Typo.mono(11))
@@ -277,16 +343,33 @@ private struct AuditPromptView: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
             }
-            Toggle(L10n.text("本次运行中不再询问同类操作"), isOn: $remember)
-                .toggleStyle(.checkbox).font(Lumen.Typo.dense())
+            Picker(L10n.text("这次的选择记住多久"), selection: $memory) {
+                Text(L10n.text("只这一次")).tag(AnswerMemory.once)
+                Text(L10n.text("本次运行")).tag(AnswerMemory.run)
+                Text(L10n.text("1 小时")).tag(AnswerMemory.hour)
+            }
+            .pickerStyle(.segmented)
+            .font(Lumen.Typo.dense())
+            .help(L10n.text("「本次运行」：这个 AI 这次运行期间同类操作不再询问；「1 小时」：一小时内这个 AI 的同类操作直接放行，拦截时按「本次运行」处理"))
+            if prompt.tainted {
+                Text(L10n.text("这个 AI 刚运行过从网上下载的程序，之前选过的「总是允许」「1 小时」「本次运行」这次都不算数，需要你重新确认。"))
+                    .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.cautionInk)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack(spacing: 8) {
                 Button(L10n.text("总是允许")) { AuditExtensionClient.shared.alwaysAllow(prompt) }
                     .lumenButton(.plain)
                     .help(L10n.text("以后这个 AI 的同类操作都直接放行，不再提示。可在 AI 活动 › 设置中撤销。"))
                 Spacer()
-                Button(L10n.text("放行")) { AuditExtensionClient.shared.answer(prompt, allow: true, remember: remember) }
+                Button(L10n.text("放行")) {
+                    switch memory {
+                    case .once: AuditExtensionClient.shared.answer(prompt, allow: true, remember: false)
+                    case .run: AuditExtensionClient.shared.answer(prompt, allow: true, remember: true)
+                    case .hour: AuditExtensionClient.shared.alwaysAllow(prompt, until: Date().addingTimeInterval(3600))
+                    }
+                }
                     .lumenButton(.secondary)
-                Button(L10n.text("拦截（推荐）")) { AuditExtensionClient.shared.answer(prompt, allow: false, remember: remember) }
+                Button(L10n.text("拦截（推荐）")) { AuditExtensionClient.shared.answer(prompt, allow: false, remember: memory != .once) }
                     .lumenButton(.primary, icon: "hand.raised.fill")
             }
             HStack(spacing: 8) {
@@ -369,7 +452,9 @@ private struct NetworkUploadPromptView: View {
                     .help(L10n.text("立即结束这个程序；已经传出去的数据无法收回。"))
             }
             HStack(spacing: 8) {
-                Text(L10n.text("拦截会立即结束这个程序"))
+                Text(L10n.text(prompt.paused ? "已先暂停这个程序，不会再往外传；1 分钟内没回答，按 AI 防护里「没来得及回答时」的设置处理"
+                                             : "拦截会立即结束这个程序"))
+                    .fixedSize(horizontal: false, vertical: true)
                 if queued > 0 { Text(L10n.format("另有 %{0} 个请求等待", arguments: [String(queued)])) }
                 Spacer()
                 Button(L10n.text(details ? "收起详情" : "技术详情")) {

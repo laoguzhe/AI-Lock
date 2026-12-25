@@ -13,8 +13,8 @@ struct NetworkRate: Equatable {
     var up: Double
 }
 
-/// A program started by an AI tool that is sending a lot of data. Unlike the extension's prompts nothing is held
-/// back while it waits: blocking ends the program, and what was already sent stays sent.
+/// A program started by an AI tool that is sending a lot of data. The program is paused while the prompt waits, so
+/// nothing more goes out; blocking ends it, and what was already sent stays sent.
 struct NetworkUploadPrompt: Identifiable, Equatable {
     /// The burst this prompt is about.
     let id: UUID
@@ -28,6 +28,9 @@ struct NetworkUploadPrompt: Identifiable, Equatable {
     let seconds: Int
     let destinations: [String]
     var rule: String { "bulk-upload:" + program }
+    var askedAt = Date()
+    /// Stopped with SIGSTOP until answered; apps are left running, since a paused app hangs its windows.
+    var paused = false
 }
 
 enum NetworkUploadAnswer { case block, allow, allowAlways }
@@ -78,6 +81,12 @@ final class NetworkActivityRecorder: ObservableObject {
     private var reported = Set<String>()
     private var dirty = false
     private var savedAt = Date()
+    /// Internet addresses each AI tool's programs have reached, kept beyond the records so "new" stays new.
+    private var knownAIHosts: [String: Set<String>] = [:]
+    private static let knownHostsKey = "network.aiKnownHosts.v1"
+    private static let knownHostsLimit = 5000
+    private var novelReportedAt: [String: Date] = [:]
+    static let novelTitle = "连接以前没连过的地址"
 
     init(url: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("AILock/network-activity.json")) {
         self.url = url
@@ -91,6 +100,30 @@ final class NetworkActivityRecorder: ObservableObject {
             ledger.trim(now: Date())
             programs = ledger.programs.values.sorted { $0.lastSeen > $1.lastSeen }
         }
+        // The first run with novelty tracking takes everything already recorded as known.
+        if let stored = UserDefaults.standard.dictionary(forKey: Self.knownHostsKey) as? [String: [String]] {
+            knownAIHosts = stored.mapValues(Set.init)
+        } else {
+            knownAIHosts = ledger.knownAIHosts()
+            saveKnownHosts()
+        }
+    }
+
+    private func saveKnownHosts() {
+        let trimmed = knownAIHosts.mapValues { Array($0.prefix(Self.knownHostsLimit)) }
+        UserDefaults.standard.set(trimmed, forKey: Self.knownHostsKey)
+    }
+
+    /// One notification per AI tool and hour at most; the addresses are marked on the network page either way.
+    private func reportNovel(_ novel: [(tool: String, program: String, endpoint: String)]) {
+        saveKnownHosts()
+        let now = Date()
+        for (tool, items) in Dictionary(grouping: novel, by: { $0.tool }) {
+            guard now.timeIntervalSince(novelReportedAt[tool] ?? .distantPast) >= 3600,
+                  !AuditExtensionClient.shared.notificationsMuted(tool: tool, title: Self.novelTitle) else { continue }
+            novelReportedAt[tool] = now
+            NotificationManager.shared.reportNovelDestinations(tool: tool, lines: items.prefix(3).map { $0.program + " → " + $0.endpoint }, count: items.count)
+        }
     }
 
     /// Runs for the life of the app, whether or not the page is open.
@@ -100,7 +133,9 @@ final class NetworkActivityRecorder: ObservableObject {
         ProcessTelemetryClient.shared.acquire("network")
         // The extension's root-level socket table replaces lsof whenever it is fresh.
         NetworkObservationService.shared.alternateSource = { ProcessTelemetryClient.shared.freshConnectionSnapshot().map(NetworkConnection.from) }
-        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in self?.save(wait: true) }
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.resumeAll(); self?.save(wait: true)
+        }
         resume()
     }
 
@@ -162,6 +197,8 @@ final class NetworkActivityRecorder: ObservableObject {
     private func ingest(_ observation: NetworkObservation) {
         lastSampleFromExtension = observation.fromExtension
         ledger.ingest(observation.connections, at: observation.sampledAt)
+        let novel = ledger.takeNovel(known: &knownAIHosts)
+        if !novel.isEmpty { reportNovel(novel) }
         var processes: [pid_t: ProcessIdentity] = [:]
         for connection in observation.connections where connection.pid > 0 {
             let id = NetworkActivityLedger.id(executable: connection.executable, process: connection.process)
@@ -247,12 +284,13 @@ final class NetworkActivityRecorder: ObservableObject {
         // The AI tool's own traffic is its service talking to its vendor; programs it starts are what it does on your machine.
         if let tool = identity.aiTool, !identity.aiSelf {
             let name = NetworkActivityLedger.name(id: identity.programID)
-            let prompt = NetworkUploadPrompt(id: burst.id, pid: pid, start: identity.start, programID: identity.programID, program: name,
+            var prompt = NetworkUploadPrompt(id: burst.id, pid: pid, start: identity.start, programID: identity.programID, program: name,
                                              executable: identity.executable, aiTool: tool, bytes: bytes, seconds: seconds, destinations: burst.destinations)
             if AuditExtensionClient.shared.allowsAlways(tool: tool, rule: prompt.rule) {
                 burst.outcome = "总是允许"
             } else {
                 burst.outcome = "等待你的选择"
+                prompt.paused = !(identity.executable ?? "").contains(".app/") && Self.signal(SIGSTOP, pid: pid, start: identity.start)
                 uploadPrompts.append(prompt)
             }
         }
@@ -266,8 +304,11 @@ final class NetworkActivityRecorder: ObservableObject {
         let outcome: String
         switch answer {
         case .block: outcome = Self.terminate(pid: prompt.pid, start: prompt.start) ? "你已拦截" : "未回答，程序已结束"
-        case .allow: outcome = "你已放行"
+        case .allow:
+            resume(prompt)
+            outcome = "你已放行"
         case .allowAlways:
+            resume(prompt)
             let rule = AuditAllowRule(tool: prompt.aiTool, rule: prompt.rule, title: Self.allowTitle)
             // Allowed now; the standing rule waits for the owner's confirmation.
             outcome = AuditExtensionClient.shared.allowsAlways(tool: rule.tool, rule: rule.rule) ? "总是允许" : "你已放行"
@@ -281,7 +322,8 @@ final class NetworkActivityRecorder: ObservableObject {
         publish()
     }
 
-    /// A prompt about a program that has already exited has nothing left to decide.
+    /// A prompt about a program that has already exited has nothing left to decide. One that paused its program waits
+    /// a minute at most, then follows the timeout setting of AI protection, so an AI task is never left frozen.
     private func expirePrompts() {
         for prompt in uploadPrompts where !Self.alive(pid: prompt.pid, start: prompt.start) {
             uploadPrompts.removeAll { $0.id == prompt.id }
@@ -289,6 +331,28 @@ final class NetworkActivityRecorder: ObservableObject {
             dirty = true
             publish()
         }
+        for prompt in uploadPrompts where prompt.paused && Date().timeIntervalSince(prompt.askedAt) >= Self.pauseLimit {
+            uploadPrompts.removeAll { $0.id == prompt.id }
+            let blocks = AuditExtensionClient.shared.protection.timeoutBlocks
+            if blocks { _ = Self.terminate(pid: prompt.pid, start: prompt.start) } else { resume(prompt) }
+            ledger.update(burst: prompt.id, id: prompt.programID, outcome: blocks ? "超时拦截" : "超时放行")
+            dirty = true
+            publish()
+        }
+    }
+    static let pauseLimit: TimeInterval = 60
+
+    private func resume(_ prompt: NetworkUploadPrompt) {
+        if prompt.paused { _ = Self.signal(SIGCONT, pid: prompt.pid, start: prompt.start) }
+    }
+
+    /// Nothing stays paused once AI Lock is gone.
+    private func resumeAll() { for prompt in uploadPrompts { resume(prompt) } }
+
+    /// The PID is checked against its start time first, so a reused PID is never signalled.
+    private static func signal(_ signal: Int32, pid: pid_t, start: Date?) -> Bool {
+        guard start != nil, alive(pid: pid, start: start) else { return false }
+        return kill(pid, signal) == 0
     }
 
     private static func alive(pid: pid_t, start: Date?) -> Bool {
@@ -871,6 +935,9 @@ private struct NetworkProgramDetailView: View {
                         VStack(alignment: .leading, spacing: 1) {
                             MonoText(text: destination.endpoint, size: 11, color: Lumen.Palette.text)
                                 .lineLimit(1).truncationMode(.middle)
+                            if destination.novel == true {
+                                Text(L10n.text("AI 第一次连接的地址")).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.cautionInk).lineLimit(1)
+                            }
                             if let name = resolved[destination.endpoint] {
                                 Text(name).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint).lineLimit(1)
                             }

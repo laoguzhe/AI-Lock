@@ -167,6 +167,7 @@ private struct AIProtectionDashboard: View {
                         hero(stats)
                         tiles(stats)
                         AIRunningPanel()
+                        AgentConfigPanel()
                         HStack(alignment: .top, spacing: Lumen.Metrics.s3) {
                             trendPanel(stats).frame(maxWidth: .infinity)
                             toolPanel(stats).frame(width: 300)
@@ -623,6 +624,12 @@ private struct ThreatIncidentRow: View {
                         .font(Lumen.Typo.caption())
                         .foregroundStyle(Lumen.Palette.textMuted)
                         .lineLimit(expanded ? nil : 1)
+                    if expanded, let advice = incident.threat.advice {
+                        Label(L10n.text(advice), systemImage: "lightbulb")
+                            .font(Lumen.Typo.caption())
+                            .foregroundStyle(Lumen.Palette.textMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Spacer(minLength: Lumen.Metrics.s2)
                 Pill(incident.records[0].outcomeTitle, tone: incident.outcomeTone, symbol: incident.outcomeSymbol)
@@ -1656,6 +1663,11 @@ final class AIBehaviorLog: ObservableObject {
     static let shared = AIBehaviorLog()
     /// Newest first.
     @Published private(set) var events: [AIBehaviorEvent] = []
+    /// Today's instructions, read only while someone groups actions by them.
+    @Published private(set) var prompts: [AgentPrompt] = []
+    var readsPrompts = false { didSet { if readsPrompts && !oldValue { refreshPrompts() } } }
+    private let promptQueue = DispatchQueue(label: "com.laogu.ailock.agent-prompts")
+    private let promptReader = AgentPromptReader()
 
     private var day = Calendar.current.startOfDay(for: Date())
     private var rows: [String: AgentHookRecord] = [:]
@@ -1693,12 +1705,14 @@ final class AIBehaviorLog: ObservableObject {
         let audit = AuditExtensionClient.shared.events
         let mark = "\(audit.count)|\(audit.first?.id.uuidString ?? "")|\(audit.last?.id.uuidString ?? "")"
         if mark != auditMark { auditMark = mark; dirty = true }
+        if readsPrompts { refreshPrompts() }
         // A call still waiting for its "after" report turns into "not completed" with time alone.
         guard dirty || events.contains(where: { $0.outcome == "进行中" }) else { return }
         dirty = false
         let now = Date()
         var hook: [AIBehaviorEvent] = []
-        for call in AIBehaviorDigest.pairedCalls(Array(rows.values)) {
+        let paired = AIBehaviorDigest.pairedCalls(Array(rows.values))
+        for call in paired {
             let signature = [call.tool, call.path, call.command, call.target].joined(separator: "\u{1f}")
             let effects: [AIBehaviorClassifier.Effect]
             if let cached = classified[call.id], cached.signature == signature {
@@ -1709,9 +1723,22 @@ final class AIBehaviorLog: ObservableObject {
             }
             hook += AIBehaviorDigest.events(for: call, effects: effects, now: now)
         }
-        let seen = audit.filter { $0.isAI && $0.date >= today }.compactMap(AIBehaviorDigest.event(audit:))
-        let merged = AIBehaviorDigest.merge(hook: hook, audit: seen)
+        let todays = audit.filter { $0.isAI && $0.date >= today }
+        let unreported = AIBehaviorDigest.unreported(todays, calls: paired, reporting: Self.reporting,
+                                                     muted: AuditExtensionClient.shared.notificationsMuted)
+        let merged = AIBehaviorDigest.merge(hook: hook, audit: todays.compactMap(AIBehaviorDigest.event(audit:)) + unreported)
         if merged != events { events = merged }
+    }
+
+    /// Tools whose calls reach the history, so that a system event none of their calls accounts for stands out.
+    static var reporting: Set<String> { Set(AgentHookProvider.allCases.filter(AgentHookManager.shared.isConnected).map(\.rawValue)) }
+
+    private func refreshPrompts() {
+        let since = day
+        promptQueue.async { [weak self, promptReader] in
+            let found = promptReader.prompts(since: since)
+            DispatchQueue.main.async { if let self, self.prompts != found { self.prompts = found } }
+        }
     }
 
     func clearHistory() {
@@ -1721,12 +1748,50 @@ final class AIBehaviorLog: ObservableObject {
     }
 
     /// A past period, read once off the main thread.
-    static func load(from start: Date, to end: Date, completion: @escaping ([AIBehaviorEvent]) -> Void) {
+    static func load(from start: Date, to end: Date, completion: @escaping ([AIBehaviorEvent], [AgentPrompt]) -> Void) {
         let audit = AuditExtensionClient.shared.events.filter { $0.isAI && $0.date >= start && $0.date < end }
+        let reporting = Self.reporting
         DispatchQueue.global(qos: .userInitiated).async {
-            let events = AIBehaviorDigest.events(calls: AgentHookHistory.records(from: start, to: end, limit: 30000), audit: audit)
-            DispatchQueue.main.async { completion(events) }
+            let events = AIBehaviorDigest.events(calls: AgentHookHistory.records(from: start, to: end, limit: 30000), audit: audit, reporting: reporting)
+            let prompts = AgentPromptReader().prompts(since: start, until: end)
+            DispatchQueue.main.async { completion(events, prompts) }
         }
+    }
+}
+
+/// Instructions from Claude Code's session logs. The logs only grow, so each file is read from where the last read
+/// stopped; a file that got shorter was rewritten and is read again. Used from one queue at a time.
+final class AgentPromptReader {
+    private var files: [String: (offset: Int, prompts: [AgentPrompt])] = [:]
+    private let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/projects")
+
+    func prompts(since start: Date, until end: Date = .distantFuture) -> [AgentPrompt] {
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
+        guard let projects = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return [] }
+        var found: [AgentPrompt] = []
+        for project in projects {
+            guard let logs = try? FileManager.default.contentsOfDirectory(at: project, includingPropertiesForKeys: keys) else { continue }
+            for log in logs where log.pathExtension == "jsonl" {
+                guard let values = try? log.resourceValues(forKeys: Set(keys)), let modified = values.contentModificationDate, modified >= start,
+                      let size = values.fileSize else { continue }
+                var entry = files[log.path] ?? (0, [])
+                if size < entry.offset { entry = (0, []) }
+                if size > entry.offset, let handle = try? FileHandle(forReadingFrom: log) {
+                    try? handle.seek(toOffset: UInt64(entry.offset))
+                    let data = handle.readDataToEndOfFile()
+                    try? handle.close()
+                    // Up to the last complete line; the rest is read once it is finished.
+                    if let last = data.lastIndex(of: UInt8(ascii: "\n")) {
+                        let complete = data[data.startIndex...last]
+                        entry.prompts += ClaudeTranscript.prompts(in: Data(complete))
+                        entry.offset += complete.count
+                    }
+                }
+                files[log.path] = entry
+                found += entry.prompts.filter { $0.date >= start && $0.date < end }
+            }
+        }
+        return found
     }
 }
 
@@ -1758,7 +1823,7 @@ extension AIBehaviorEvent {
         switch outcome {
         case "失败": return .danger
         case "已拦截", "你已拦截", "超时拦截": return .active
-        case "你已放行", "超时放行": return .caution
+        case "你已放行", "超时放行", AIBehaviorDigest.unreportedOutcome: return .caution
         default: return .neutral
         }
     }
@@ -1816,6 +1881,9 @@ struct AIBehaviorPage: View {
     @State private var query = ""
     @State private var expanded: String?
     @State private var limit = 100
+    @State private var unreportedOnly = false
+    @State private var pastPrompts: [AgentPrompt] = []
+    @AppStorage("aiBehavior.byPrompt") private var byPrompt = false
 
     private static let periods: [(String, Int)] = [("今天", 0), ("昨天", 1), ("近 7 天", 7)]
 
@@ -1825,7 +1893,8 @@ struct AIBehaviorPage: View {
         let tools = Array(Set(source.map(\.tool))).sorted()
         let scoped = source.filter { (tool.isEmpty || $0.tool == tool) && matches($0) }
         let counts = Dictionary(grouping: scoped, by: \.kind).mapValues(\.count)
-        let shown = kind.map { selected in scoped.filter { $0.kind == selected } } ?? scoped
+        let shown = (kind.map { selected in scoped.filter { $0.kind == selected } } ?? scoped)
+            .filter { !unreportedOnly || $0.outcome == AIBehaviorDigest.unreportedOutcome }
         VStack(alignment: .leading, spacing: Lumen.Metrics.s3) {
             HStack(spacing: Lumen.Metrics.s2) {
                 SegmentedBar(options: Self.periods, selection: $period)
@@ -1837,12 +1906,17 @@ struct AIBehaviorPage: View {
                 .pickerStyle(.menu)
                 .fixedSize()
                 Spacer(minLength: 0)
+                Toggle(L10n.text("按指令分组"), isOn: $byPrompt)
+                    .toggleStyle(.checkbox)
+                    .font(Lumen.Typo.dense())
+                    .help(L10n.text("把每项操作放到你当时给 AI 的那条指令下面；指令从 Claude Code 的会话记录里读取，只在本机显示"))
                 SearchBox(placeholder: "搜索文件、命令或网址", text: $query, width: 230)
             }
             AdaptiveGrid(minimum: 168, spacing: 8) {
                 chip(nil, count: scoped.count)
                 ForEach(AIBehaviorKind.allCases) { chip($0, count: counts[$0] ?? 0) }
             }
+            reconciliation(source)
             LumenPanel("AI 行为记录", code: "AI BEHAVIOR") {
                 if loading {
                     ProgressView().controlSize(.small).frame(maxWidth: .infinity).padding(.vertical, Lumen.Metrics.s6)
@@ -1850,6 +1924,24 @@ struct AIBehaviorPage: View {
                     EmptyState(symbol: "sparkles.rectangle.stack",
                                title: source.isEmpty ? (period == 0 ? "今天 AI 还没有操作" : "这段时间没有 AI 操作记录") : "没有符合筛选条件的记录")
                         .padding(.vertical, Lumen.Metrics.s4)
+                } else if byPrompt {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(AIBehaviorDigest.grouped(Array(shown.prefix(limit)), prompts: period == 0 ? log.prompts : pastPrompts)) { group in
+                            promptHeader(group)
+                            ForEach(group.events) { event in
+                                AIBehaviorLogRow(event: event, expanded: expanded == event.id) {
+                                    expanded = expanded == event.id ? nil : event.id
+                                }
+                                .padding(.leading, 18)
+                            }
+                            Divider().overlay(Lumen.Palette.hairlineSoft)
+                        }
+                    }
+                    if shown.count > limit {
+                        Button(L10n.format("显示更多（还有 %{0} 条）", arguments: [String(shown.count - limit)])) { limit += 100 }
+                            .lumenButton(.plain, compact: true)
+                            .padding(.top, Lumen.Metrics.s2)
+                    }
                 } else {
                     LazyVStack(spacing: 0) {
                         ForEach(shown.prefix(limit)) { event in
@@ -1868,11 +1960,47 @@ struct AIBehaviorPage: View {
             }
             coverage
         }
-        .onAppear { log.acquire("activity"); consumePending() }
-        .onDisappear { log.release("activity") }
+        .onAppear { log.acquire("activity"); log.readsPrompts = byPrompt; consumePending() }
+        .onDisappear { log.release("activity"); log.readsPrompts = false }
+        .onChange(of: byPrompt) { _, value in log.readsPrompts = value }
         .onReceive(NotificationCenter.default.publisher(for: .showAIBehavior)) { _ in consumePending() }
         .onChange(of: period) { _, value in load(value) }
         .onChange(of: kind) { _, _ in limit = 100 }
+    }
+
+    /// What each hooked tool said it did, set against what the system saw it do.
+    @ViewBuilder
+    private func reconciliation(_ source: [AIBehaviorEvent]) -> some View {
+        let reporting = AIBehaviorLog.reporting
+        let names = Array(Set(source.map(\.tool).filter(reporting.contains))).sorted()
+        if !names.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(names, id: \.self) { name in
+                    let reported = source.filter { $0.tool == name && $0.source == .hook }.count
+                    let missing = source.filter { $0.tool == name && $0.outcome == AIBehaviorDigest.unreportedOutcome }.count
+                    HStack(spacing: 8) {
+                        Image(systemName: missing == 0 ? "checkmark.seal" : "exclamationmark.triangle")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(missing == 0 ? Lumen.Palette.activeInk : Lumen.Palette.cautionInk)
+                        Text(missing == 0
+                             ? L10n.format("%{0} 自己报告了 %{1} 项操作，没有发现它没报告的敏感操作", arguments: [name, String(reported)])
+                             : L10n.format("%{0} 自己报告了 %{1} 项操作，系统另外看到 %{2} 项它没报告的敏感操作", arguments: [name, String(reported), String(missing)]))
+                            .font(Lumen.Typo.dense())
+                            .foregroundStyle(Lumen.Palette.textMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        if missing > 0 {
+                            Button(L10n.text(unreportedOnly ? "显示全部" : "只看没报告的")) { unreportedOnly.toggle() }
+                                .lumenButton(.plain, compact: true)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Lumen.Palette.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Lumen.Palette.hairlineSoft))
+        }
     }
 
     private func chip(_ value: AIBehaviorKind?, count: Int) -> some View {
@@ -1934,11 +2062,42 @@ struct AIBehaviorPage: View {
         let today = Calendar.current.startOfDay(for: Date())
         let start = Calendar.current.date(byAdding: .day, value: value == 1 ? -1 : -6, to: today) ?? today
         loading = true
-        AIBehaviorLog.load(from: start, to: value == 1 ? today : Date().addingTimeInterval(60)) { events in
+        AIBehaviorLog.load(from: start, to: value == 1 ? today : Date().addingTimeInterval(60)) { events, prompts in
             guard period == value else { return }
             past = events
+            pastPrompts = prompts
             loading = false
         }
+    }
+
+    /// "You asked Claude Code: …" above the actions that followed; typed text stays as typed, secrets masked.
+    private func promptHeader(_ group: AIBehaviorGroup) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: group.prompt == nil ? "questionmark.bubble" : "text.bubble")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Lumen.Palette.textFaint)
+            if let prompt = group.prompt {
+                Text(L10n.format("你让 %{0}：", arguments: [prompt.tool])).foregroundStyle(Lumen.Palette.textMuted)
+                    + Text(AgentHookRuntime.redact(prompt.text)).foregroundStyle(Lumen.Palette.text)
+            } else {
+                Text(L10n.text("找不到对应指令的操作（目前只能读取 Claude Code 的指令）")).foregroundStyle(Lumen.Palette.textMuted)
+            }
+            Spacer(minLength: Lumen.Metrics.s2)
+            Text(L10n.format("%{0} 项操作", arguments: [String(group.events.count)]))
+                .font(Lumen.Typo.caption())
+                .foregroundStyle(Lumen.Palette.textFaint)
+                .fixedSize()
+            if let prompt = group.prompt {
+                Text(prompt.date.formatted(.dateTime.hour().minute().locale(appLocale)))
+                    .font(Lumen.Typo.mono(10.5))
+                    .foregroundStyle(Lumen.Palette.textFaint)
+                    .fixedSize()
+            }
+        }
+        .font(.system(size: 12.5 * Lumen.scale, weight: .semibold))
+        .lineLimit(2)
+        .padding(.top, 10)
+        .padding(.bottom, 4)
     }
 }
 
@@ -2022,5 +2181,108 @@ private struct AIBehaviorLogRow: View {
         .background(Lumen.Palette.sunken, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .padding(.leading, 40)
         .padding(.bottom, 10)
+    }
+}
+
+/// Reads each AI tool's configuration off the main thread and keeps what AgentConfigAudit makes of it. The MCP
+/// servers present the first time are taken as known, so only servers added later are reported as new.
+final class AgentConfigInspector: ObservableObject {
+    static let shared = AgentConfigInspector()
+    @Published private(set) var findings: [AgentConfigFinding] = []
+    @Published private(set) var servers: [AgentMCPServer] = []
+    private var files: [AgentConfigAudit.File] = []
+    private static let knownKey = "agentConfig.knownMCP.v1"
+    private static let sources: [(tool: String, path: String)] = [
+        ("Claude Code", ".claude/settings.json"), ("Claude Code", ".claude.json"), ("Codex", ".codex/config.toml"), ("Cursor", ".cursor/mcp.json"),
+        ("Gemini CLI", ".gemini/settings.json"), ("Windsurf", ".codeium/windsurf/mcp_config.json"), ("OpenCode", ".config/opencode/opencode.json"),
+        ("Claude", "Library/Application Support/Claude/claude_desktop_config.json")
+    ]
+
+    func refresh() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            let files = Self.sources.compactMap { source -> AgentConfigAudit.File? in
+                let path = home + "/" + source.path
+                guard let size = (try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? Int, size <= 32 * 1024 * 1024,
+                      let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+                return AgentConfigAudit.File(tool: source.tool, path: path, contents: text)
+            }
+            DispatchQueue.main.async { self?.files = files; self?.review() }
+        }
+    }
+
+    /// The servers listed now are the user's; later additions are reported again.
+    func acknowledge() {
+        UserDefaults.standard.set(servers.map(\.id), forKey: Self.knownKey)
+        review()
+    }
+
+    private func review() {
+        if UserDefaults.standard.object(forKey: Self.knownKey) == nil {
+            UserDefaults.standard.set(AgentConfigAudit.review(files, knownServers: []).servers.map(\.id), forKey: Self.knownKey)
+        }
+        let result = AgentConfigAudit.review(files, knownServers: Set(UserDefaults.standard.stringArray(forKey: Self.knownKey) ?? []))
+        if result.findings != findings { findings = result.findings }
+        if result.servers != servers { servers = result.servers }
+    }
+}
+
+/// Settings that let an AI act without asking, and the MCP servers each tool loads, in plain words.
+struct AgentConfigPanel: View {
+    @ObservedObject private var inspector = AgentConfigInspector.shared
+    @State private var showServers = false
+    private let tick = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        LumenPanel("AI 工具配置体检", code: "CONFIG") {
+            VStack(alignment: .leading, spacing: 8) {
+                if inspector.findings.isEmpty {
+                    Text(L10n.text("没有发现放宽审批、关掉沙箱或新增插件的设置。"))
+                        .font(Lumen.Typo.dense()).foregroundStyle(Lumen.Palette.textMuted)
+                } else {
+                    ForEach(inspector.findings) { finding in row(finding) }
+                }
+                HStack(spacing: 8) {
+                    Button(L10n.format(showServers ? "收起 MCP 插件清单" : "查看 MCP 插件清单（%{0} 个）", arguments: [String(inspector.servers.count)])) { showServers.toggle() }
+                        .lumenButton(.plain, compact: true)
+                        .disabled(inspector.servers.isEmpty)
+                    Spacer(minLength: 4)
+                    if inspector.findings.contains(where: { $0.title == "新增了 MCP 插件" }) {
+                        Button(L10n.text("知道了")) { inspector.acknowledge() }
+                            .lumenButton(.secondary, compact: true)
+                            .help(L10n.text("把现在的插件都记为你自己装的，以后再有新增时提醒"))
+                    }
+                }
+                if showServers {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(inspector.servers) { server in
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text(server.tool).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint).frame(width: 90, alignment: .leading)
+                                Text(server.name).font(Lumen.Typo.dense()).foregroundStyle(Lumen.Palette.text).frame(width: 140, alignment: .leading).lineLimit(1)
+                                Text(server.launch).font(Lumen.Typo.mono(10.5)).foregroundStyle(Lumen.Palette.textMuted).lineLimit(1).truncationMode(.middle)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .background(Lumen.Palette.sunken, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+            }
+        }
+        .onAppear { inspector.refresh() }
+        .onReceive(tick) { _ in inspector.refresh() }
+    }
+
+    private func row(_ finding: AgentConfigFinding) -> some View {
+        let tone: (symbol: String, ink: Color) = finding.level == .danger ? ("exclamationmark.octagon.fill", Lumen.Palette.danger)
+            : finding.level == .caution ? ("exclamationmark.triangle.fill", Lumen.Palette.cautionInk) : ("info.circle", Lumen.Palette.textFaint)
+        return HStack(alignment: .top, spacing: 10) {
+            Image(systemName: tone.symbol).font(.system(size: 12, weight: .semibold)).foregroundStyle(tone.ink).frame(width: 16)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(finding.tool + " · " + L10n.text(finding.title)).font(.system(size: 12.5 * Lumen.scale, weight: .semibold)).foregroundStyle(Lumen.Palette.text)
+                Text(finding.subject).font(Lumen.Typo.mono(10.5)).foregroundStyle(Lumen.Palette.textMuted).lineLimit(3).truncationMode(.middle).textSelection(.enabled)
+                Text(L10n.text(finding.detail)).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint).fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 }

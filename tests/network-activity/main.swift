@@ -42,6 +42,27 @@ ledger.ingest([connection("ai", pid: 9, executable: "/usr/bin/python3", process:
 let python = ledger.programs["/usr/bin/python3"]!
 check(python.aiTool == "Claude Code" && !python.aiSelf && python.scopes == ["外网"], "Programs started by an AI tool name the tool")
 
+// An internet address a program started by an AI tool reaches for the first time is new once; the tool itself is not watched.
+var watched = NetworkActivityLedger()
+func aiConnection(_ id: String, pid: Int32, executable: String, remote: String, attribution: String = "descendant") -> NetworkConnection {
+    connection(id, pid: pid, executable: executable, process: URL(fileURLWithPath: executable).lastPathComponent, remote: remote,
+               aiRoot: "/Users/test/.local/bin/claude", attribution: attribution)
+}
+watched.ingest([aiConnection("py", pid: 9, executable: "/usr/bin/python3", remote: "1.2.3.4:443")], at: t)
+var known: [String: Set<String>] = ["Claude Code": ["9.9.9.9"]]
+let novel = watched.takeNovel(known: &known)
+check(novel.count == 1 && novel[0].endpoint == "1.2.3.4:443" && novel[0].program == "python3", "The first address of an AI-started program is new")
+check(watched.programs["/usr/bin/python3"]!.destinations[0].novel == true && known["Claude Code"] == ["9.9.9.9", "1.2.3.4"], "It is marked and remembered")
+check(watched.takeNovel(known: &known).isEmpty, "Reported once")
+watched.ingest([aiConnection("curl", pid: 10, executable: "/usr/bin/curl", remote: "1.2.3.4:8443"),
+                aiConnection("self", pid: 11, executable: "/Users/test/.local/bin/claude", remote: "5.6.7.8:443", attribution: "self"),
+                aiConnection("v6", pid: 12, executable: "/usr/bin/nc", remote: "[2001:db8::1]:443")], at: t.addingTimeInterval(1))
+check(watched.takeNovel(known: &known).map(\.endpoint) == ["[2001:db8::1]:443"], "Another port of a known host, or the tool's own traffic, is not new")
+check(NetworkDestination(id: "x", protocolName: "TCP", endpoint: "[2001:db8::1]:443", scope: "外网", service: "", firstSeen: t, lastSeen: t, connections: 1).host == "2001:db8::1",
+      "IPv6 hosts drop the brackets and port")
+check(try! JSONDecoder().decode(NetworkDestination.self, from: Data(#"{"id":"x","protocolName":"TCP","endpoint":"1.2.3.4:443","scope":"外网","service":"","firstSeen":0,"lastSeen":0,"connections":1}"#.utf8)).novel == nil,
+      "Records from before stay readable")
+
 // Programs without a path fall back to the process name.
 ledger.ingest([connection("lsof", executable: nil, process: "nc")], at: t.addingTimeInterval(20))
 check(ledger.programs["name:nc"]?.name == "nc", "lsof rows without a path still form a program")

@@ -176,7 +176,9 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
     private let repeats = AuditRepeatFilter()
     private let behaviorRepeats = AuditRepeatFilter(window: 60, capacity: 4096)
     private let rememberedRepeats = AuditRepeatFilter(window: 60, capacity: 1024)
-    private let ownerRevocations = AuditOwnerRevocations()
+    private let ownerRevocations = AuditMarks()
+    /// AI trees that ran a file they had just downloaded; their remembered answers no longer apply.
+    private let tainted = AuditMarks()
     private let downloads = AuditDownloadTracker()
     let prompts = AuditPromptBroker()
     private var sessions: [UUID: AuditIPCSession] = [:]
@@ -455,6 +457,7 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
         if gap > 0 { broadcast(["kind": "kernel-events-dropped", "eventType": msg.event_type.rawValue, "count": String(gap)]) }
         let lifecycle = applyLifecycle(message, to: tree)
         if let behavior = auditBehavior(message, tree: tree, downloads: downloads) {
+            if behavior.behavior.kind == "exec-downloaded", let root = behavior.node.root { tainted.mark(root.id) }
             guard auditBehaviorKeeps(behavior.behavior, facts: behavior.facts, node: behavior.node, repeats: behaviorRepeats) else { return }
             var payload = auditPayload(message, kind: behavior.behavior.kind, path: behavior.behavior.path, destination: behavior.behavior.destination,
                                        facts: behavior.facts, node: behavior.node, detail: behavior.behavior.detail)
@@ -636,7 +639,7 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
         if message.pointee.event_type == ES_EVENT_TYPE_AUTH_EXEC { noteRevokedOwner(message) }
         let node = tree.resolve(facts)
         // Events reach this handler in order, so an ssh's exec is seen before any file it opens.
-        let ownerRights = facts.platformBinary == true && !ownerRevocations.isRevoked(pid: facts.key.pid, start: facts.start)
+        let ownerRights = facts.platformBinary == true && !ownerRevocations.contains(AuditMarks.process(pid: facts.key.pid, start: facts.start))
         let decision = policy.decision(target.request, executable: facts.executable, ownerRights: ownerRights, aiToolItself: node.kind == "self",
                                        attributedToAI: node.root != nil)
         if decision != .ask { respondProtection(client, message, allow: decision != .deny) }
@@ -653,7 +656,10 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
         let rule = policy.rule(for: target.request) ?? paths.first ?? ""
         let key = (node.root?.id ?? "") + "|" + rule
         payload["rule"] = rule
-        guard let remembered = prompts.remembered(key) else {
+        let tainted = node.root.map { self.tainted.contains($0.id) } ?? false
+        if tainted { payload["tainted"] = true }
+        // A tree that ran something it had just downloaded is asked again: an earlier "allow" was for what it did before.
+        guard let remembered = prompts.remembered(key), !(tainted && remembered) else {
             prompts.ask(client: client, message: message, key: key, payload: payload, paths: paths)
             return
         }
@@ -670,6 +676,6 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
         guard let exec = execEvent(message),
               AuditOwnerRule.revokes(executable: tokenString(target.pointee.executable.pointee.path), arguments: execArguments(exec, limit: 64)) else { return }
         let facts = processFacts(target, version: message.pointee.version)
-        ownerRevocations.revoke(pid: facts.key.pid, start: facts.start)
+        ownerRevocations.mark(AuditMarks.process(pid: facts.key.pid, start: facts.start))
     }
 }

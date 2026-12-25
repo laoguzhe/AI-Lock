@@ -1035,6 +1035,27 @@ struct AuditThreat: Equatable {
     }
 }
 
+extension AuditThreat {
+    /// What to do instead, shown under the risk in prompts and records; nil when there is nothing better to suggest.
+    var advice: String? {
+        switch title {
+        case "访问你的 SSH 密钥": return "推送代码用 git 就行，git 会自己调用系统的 ssh；AI 不需要直接读取私钥文件。"
+        case "访问云服务账号凭据", "访问容器与集群凭据": return "让 AI 直接运行 aws、gcloud、kubectl 这类命令，命令会自己读取凭据；不要让它打开或打印凭据文件。"
+        case "访问凭据文件", "访问你的 GPG 密钥": return "AI 写代码很少需要读这些文件。不确定时先拦截，再问它为什么要读。"
+        case "借用你的密钥代理": return "推送代码用 git 就行；AI 直接列出或调用密钥代理通常没有必要。"
+        case "把文件传到网上", "把密钥等敏感文件传到网上": return "先确认目标地址是你自己的服务器；不确定就拦截，再问 AI 为什么要上传。"
+        case "读取凭据后马上联网": return "如果不是你让它这么做，结束这个 AI 任务，并更换相关的密钥或令牌。"
+        case "改动开机自启动项", "添加开机自启动项": return "开发时很少需要开机自启。如果是 AI 装的软件要求的，可以装完后你自己手动添加。"
+        case "修改终端启动脚本": return "安装脚本常这样加 PATH。不确定时先拦截，自己把需要的那一行加进去。"
+        case "修改 AI 工具的配置": return "AI 工具的设置请你自己在它的设置界面里改，不要让 AI 运行命令去改。"
+        case "获取管理员权限": return "需要管理员权限的操作，建议你自己在终端里运行。"
+        case "挪走或复制受保护的文件夹": return "AI 正常干活不需要挪动或复制这些文件夹，建议拦截。"
+        case "关闭或篡改 AI Lock": return "建议拦截。需要更新或重启 AI Lock 时，你自己操作即可。"
+        default: return nil
+        }
+    }
+}
+
 extension FileAuditRecord {
     var threat: AuditThreat? { AuditThreat.assess(self) }
     /// The AI tool behind the event rather than the command that did it (Claude Code, not cat).
@@ -1074,15 +1095,23 @@ struct AuditThreatIncident: Identifiable {
 
 enum AuditThreatDigest {
     static let mergeWindow: TimeInterval = 120
+    /// A credential the AI tree got to, followed within two minutes by a new connection from the same tree. Timing
+    /// only, as in AuditCorrelation; it is the pattern of a key being sent out, so it reads as an upload risk.
+    static let credentialsThenNetwork = AuditThreat(.upload, .high, "读取凭据后马上联网", "AI 刚碰过你的密钥或凭据，2 分钟内就连了网，可能正在把它们传出去。")
+    static func escalated(_ record: FileAuditRecord, correlated: Set<UUID>) -> AuditThreat? {
+        guard let threat = record.threat else { return nil }
+        guard correlated.contains(record.id), threat.category == .credentials, record.threatOutcome != .blocked else { return threat }
+        return credentialsThenNetwork
+    }
     /// Newest-first events in, newest-first incidents out. A request the user answered or the policy blocked is
     /// followed by the plain event of the same access when it went ahead; that event is not counted again.
-    static func incidents(_ events: [FileAuditRecord], limit: Int = 2000) -> [AuditThreatIncident] {
+    static func incidents(_ events: [FileAuditRecord], correlated: Set<UUID> = [], limit: Int = 2000) -> [AuditThreatIncident] {
         var decided: [String: [Date]] = [:]
         for record in events where record.kind == "auth" { decided[record.pid + "|" + record.path, default: []].append(record.date) }
         var result: [AuditThreatIncident] = []
         var open: [String: Int] = [:]
         for record in events {
-            guard let threat = record.threat else { continue }
+            guard let threat = escalated(record, correlated: correlated) else { continue }
             if record.kind != "auth", let dates = decided[record.pid + "|" + record.path],
                dates.contains(where: { abs($0.timeIntervalSince(record.date)) <= 5 }) { continue }
             let tool = record.aiTool, outcome = record.threatOutcome
@@ -1764,6 +1793,8 @@ struct AuditPrompt: Identifiable, Equatable {
     let threat: AuditThreat
     /// Set for uploads: what is sent and where, in one line ("curl: id_rsa → example.com").
     let upload: String?
+    /// The AI tree ran a file it had just downloaded; earlier "always allow" answers do not cover it.
+    let tainted: Bool
     init?(_ payload: [String: Any]) {
         guard payload["kind"] as? String == "auth-prompt", let id = payload["promptID"] as? String, let respondBy = payload["respondBy"] as? Double,
               let record = FileAuditRecord(payload.merging(["kind": "auth"]) { $1 }) else { return nil }
@@ -1778,6 +1809,7 @@ struct AuditPrompt: Identifiable, Equatable {
         lineage = record.attribution?.lineage ?? []
         threat = record.threat ?? .protectedLocation
         upload = record.action == "upload" ? record.detail : nil
+        tainted = payload["tainted"] as? Bool ?? false
     }
 }
 
@@ -1850,6 +1882,245 @@ struct AIBehaviorEvent: Identifiable, Equatable {
     /// Chinese status for L10n.text ("失败", "未完成", "你已拦截"…); empty when it simply happened.
     var outcome = ""
     var source = Source.hook
+    /// The agent's session id, for hook events; it ties an action to the instruction that led to it.
+    var session = ""
+}
+
+/// One instruction the user typed to an AI tool, read from the tool's own session log.
+struct AgentPrompt: Equatable, Identifiable {
+    var id: String { session + "@" + String(date.timeIntervalSince1970) }
+    let tool: String
+    let session: String
+    let date: Date
+    let text: String
+    let cwd: String
+}
+
+/// Claude Code keeps each session as JSON lines under ~/.claude/projects. Tool results, injected context and the
+/// output of slash commands come back as "user" lines too; only what the person typed is an instruction.
+enum ClaudeTranscript {
+    private static let timestamps: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+
+    /// Complete lines only: a session still being written may end mid-line.
+    static func prompts(in data: Data) -> [AgentPrompt] {
+        data.split(separator: UInt8(ascii: "\n")).compactMap { line in
+            guard line.count < 1_000_000, let object = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                  object["type"] as? String == "user", object["isMeta"] as? Bool != true, object["isSidechain"] as? Bool != true,
+                  let message = object["message"] as? [String: Any], let text = instruction(message["content"]),
+                  let stamp = object["timestamp"] as? String, let date = timestamps.date(from: stamp) else { return nil }
+            return AgentPrompt(tool: "Claude Code", session: object["sessionId"] as? String ?? "", date: date, text: String(text.prefix(300)),
+                               cwd: object["cwd"] as? String ?? "")
+        }
+    }
+
+    private static func instruction(_ content: Any?) -> String? {
+        let text: String
+        if let string = content as? String { text = string }
+        else if let blocks = content as? [[String: Any]] {
+            // A message with a tool result is the tool's answer, not the person's words.
+            guard !blocks.contains(where: { $0["type"] as? String == "tool_result" }) else { return nil }
+            text = blocks.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }.joined(separator: "\n")
+        } else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let start = trimmed.range(of: "<command-name>"), let end = trimmed.range(of: "</command-name>", range: start.upperBound..<trimmed.endIndex) {
+            return String(trimmed[start.upperBound..<end.lowerBound])
+        }
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("<"), !trimmed.hasPrefix("[Request interrupted"), !trimmed.hasPrefix("Caveat:") else { return nil }
+        return trimmed
+    }
+}
+
+/// The actions that followed one instruction, newest first; `prompt` is nil for actions no instruction explains.
+struct AIBehaviorGroup: Identifiable {
+    var id: String { prompt?.id ?? "unprompted" }
+    let prompt: AgentPrompt?
+    var events: [AIBehaviorEvent]
+}
+
+/// One plain-language finding about how an AI tool is set up on this Mac.
+struct AgentConfigFinding: Identifiable, Equatable {
+    enum Level: Int, Comparable {
+        case info, caution, danger
+        static func < (lhs: Level, rhs: Level) -> Bool { lhs.rawValue < rhs.rawValue }
+    }
+    var id: String { tool + "|" + title + "|" + subject }
+    let tool: String
+    let level: Level
+    /// Chinese, for L10n.text.
+    let title: String
+    /// User content: a server name, a command, a file.
+    let subject: String
+    /// Chinese, for L10n.text.
+    let detail: String
+}
+
+/// An MCP server an AI tool starts or connects to, as its configuration names it.
+struct AgentMCPServer: Equatable, Identifiable {
+    var id: String { tool + "|" + name + "|" + launch }
+    let tool: String
+    let name: String
+    /// Command line, or URL for a remote server.
+    let launch: String
+    let remote: Bool
+}
+
+/// Reads AI tools' configuration for settings that widen what an AI may do without asking, and for the MCP servers
+/// they load. Only what the files say: whether a setting is in effect also depends on flags and project files.
+enum AgentConfigAudit {
+    struct File { let tool: String; let path: String; let contents: String }
+
+    static func review(_ files: [File], knownServers: Set<String>) -> (findings: [AgentConfigFinding], servers: [AgentMCPServer]) {
+        var findings: [AgentConfigFinding] = []
+        var servers: [AgentMCPServer] = []
+        for file in files {
+            if file.path.hasSuffix(".toml") {
+                findings += codexSettings(file)
+                servers += codexServers(file)
+                continue
+            }
+            guard let object = try? JSONSerialization.jsonObject(with: Data(file.contents.utf8)) as? [String: Any] else { continue }
+            if file.path.hasSuffix("/.claude/settings.json") { findings += claudeSettings(object, tool: file.tool) }
+            servers += jsonServers(object, tool: file.tool)
+            // ~/.claude.json keeps servers per project as well as for the user.
+            if let projects = object["projects"] as? [String: Any] {
+                for case let project as [String: Any] in projects.values { servers += jsonServers(project, tool: file.tool) }
+            }
+        }
+        var seen = Set<String>()
+        servers = servers.filter { seen.insert($0.id).inserted }
+        for server in servers {
+            if !knownServers.contains(server.id) {
+                findings.append(AgentConfigFinding(tool: server.tool, level: .caution, title: "新增了 MCP 插件", subject: server.name + "：" + server.launch,
+                                                   detail: "插件能替 AI 读写文件、联网或运行命令。确认是你自己装的，就点「知道了」。"))
+            }
+            if floats(server) {
+                findings.append(AgentConfigFinding(tool: server.tool, level: .info, title: "插件每次启动都下载最新版本", subject: server.name + "：" + server.launch,
+                                                   detail: "没有固定版本号，插件的内容可能在你不知道的时候变了。"))
+            }
+        }
+        return (findings.sorted { $0.level == $1.level ? $0.id < $1.id : $0.level > $1.level }, servers)
+    }
+
+    static func claudeSettings(_ object: [String: Any], tool: String) -> [AgentConfigFinding] {
+        var findings: [AgentConfigFinding] = []
+        let permissions = object["permissions"] as? [String: Any] ?? [:]
+        if permissions["defaultMode"] as? String == "bypassPermissions" {
+            findings.append(AgentConfigFinding(tool: tool, level: .danger, title: "默认跳过所有确认", subject: "permissions.defaultMode", detail: "AI 改文件、运行命令都不会先问你。"))
+        }
+        let allowed = permissions["allow"] as? [String] ?? []
+        if let everything = allowed.first(where: { ["Bash", "Bash(*)", "Bash(*:*)", "Bash(:*)"].contains($0) }) {
+            findings.append(AgentConfigFinding(tool: tool, level: .danger, title: "允许不经确认运行任何命令", subject: everything, detail: "AI 想运行什么命令都不会先问你。"))
+        }
+        if object["skipDangerousModePermissionPrompt"] as? Bool == true {
+            findings.append(AgentConfigFinding(tool: tool, level: .caution, title: "进入危险模式前不再提醒", subject: "skipDangerousModePermissionPrompt",
+                                               detail: "用跳过确认的方式启动时，连提醒都不会出现。"))
+        }
+        if object["enableAllProjectMcpServers"] as? Bool == true {
+            findings.append(AgentConfigFinding(tool: tool, level: .caution, title: "自动启用项目里的所有 MCP 插件", subject: "enableAllProjectMcpServers",
+                                               detail: "打开别人的项目时，项目自带的插件不经确认就会运行。"))
+        }
+        let commands = hookCommands(object["hooks"]).filter { !$0.contains("--ailock-agent-hook") }
+        if !commands.isEmpty {
+            findings.append(AgentConfigFinding(tool: tool, level: .info, title: "设置了会自动运行的钩子", subject: commands.prefix(3).joined(separator: "\n"),
+                                               detail: "这些命令会在 AI 每次调用工具前后自动运行。确认都是你自己加的。"))
+        }
+        return findings
+    }
+
+    private static func hookCommands(_ value: Any?) -> [String] {
+        if let dictionary = value as? [String: Any] {
+            if dictionary["type"] as? String == "command", let command = dictionary["command"] as? String { return [command] }
+            return dictionary.values.flatMap(hookCommands)
+        }
+        if let array = value as? [Any] { return array.flatMap(hookCommands) }
+        return []
+    }
+
+    static func codexSettings(_ file: File) -> [AgentConfigFinding] {
+        var findings: [AgentConfigFinding] = []
+        for (key, value) in tomlValues(file.contents) {
+            if key == "approval_policy", value == "never" {
+                findings.append(AgentConfigFinding(tool: file.tool, level: .danger, title: "关掉了审批", subject: "approval_policy = \"never\"", detail: "命令直接运行，不会先问你。"))
+            }
+            if key == "sandbox_mode", value == "danger-full-access" {
+                findings.append(AgentConfigFinding(tool: file.tool, level: .danger, title: "关掉了沙箱", subject: "sandbox_mode = \"danger-full-access\"",
+                                                   detail: "AI 运行的命令能读写整台电脑，也能随意联网。"))
+            }
+        }
+        var seen = Set<String>()
+        return findings.filter { seen.insert($0.id).inserted }
+    }
+
+    /// `key = "value"` lines of a TOML file; enough for the few settings checked here.
+    private static func tomlValues(_ text: String) -> [(String, String)] {
+        text.split(whereSeparator: \.isNewline).compactMap { line in
+            let parts = line.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard parts.count == 2, !parts[0].hasPrefix("#") else { return nil }
+            return (parts[0], parts[1].trimmingCharacters(in: CharacterSet(charactersIn: "\"'")))
+        }
+    }
+
+    static func codexServers(_ file: File) -> [AgentMCPServer] {
+        var servers: [AgentMCPServer] = []
+        var name: String?
+        var command = "", args = "", url = ""
+        func finish() {
+            if let name, !(command.isEmpty && url.isEmpty) {
+                servers.append(AgentMCPServer(tool: file.tool, name: name, launch: url.isEmpty ? [command, args].filter { !$0.isEmpty }.joined(separator: " ") : url, remote: !url.isEmpty))
+            }
+            command = ""; args = ""; url = ""
+        }
+        for line in file.contents.split(whereSeparator: \.isNewline).map({ $0.trimmingCharacters(in: .whitespaces) }) {
+            if line.hasPrefix("[") {
+                finish()
+                let header = line.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+                name = header.hasPrefix("mcp_servers.") && !header.dropFirst("mcp_servers.".count).contains(".") ? String(header.dropFirst("mcp_servers.".count)) : nil
+                continue
+            }
+            guard name != nil else { continue }
+            let parts = line.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard parts.count == 2 else { continue }
+            switch parts[0] {
+            case "command": command = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            case "args": args = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: "[]")).split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\"'")) }.joined(separator: " ")
+            case "url": url = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            default: break
+            }
+        }
+        finish()
+        return servers
+    }
+
+    static func jsonServers(_ object: [String: Any], tool: String) -> [AgentMCPServer] {
+        let table = object["mcpServers"] as? [String: Any] ?? object["mcp"] as? [String: Any] ?? [:]
+        return table.keys.sorted().compactMap { name in
+            guard let server = table[name] as? [String: Any] else { return nil }
+            if let url = server["url"] as? String ?? server["serverUrl"] as? String ?? server["httpUrl"] as? String {
+                return AgentMCPServer(tool: tool, name: name, launch: url, remote: true)
+            }
+            let command = server["command"] as? String ?? (server["command"] as? [String])?.joined(separator: " ") ?? ""
+            let args = (server["args"] as? [String] ?? []).joined(separator: " ")
+            guard !command.isEmpty else { return nil }
+            return AgentMCPServer(tool: tool, name: name, launch: [command, args].filter { !$0.isEmpty }.joined(separator: " "), remote: false)
+        }
+    }
+
+    /// npx, bunx, uvx and pipx fetch the package each time; without a version it is whatever was published last.
+    static func floats(_ server: AgentMCPServer) -> Bool {
+        guard !server.remote else { return false }
+        let words = server.launch.split(separator: " ").map(String.init)
+        guard let runner = words.first.map({ URL(fileURLWithPath: $0).lastPathComponent }), ["npx", "bunx", "uvx", "pipx", "pnpx"].contains(runner) else { return false }
+        let packages = words.dropFirst().filter { !$0.hasPrefix("-") && $0 != "run" && $0 != "dlx" }
+        guard let package = packages.first else { return false }
+        if package.hasSuffix("@latest") { return true }
+        let versioned = package.dropFirst(package.hasPrefix("@") ? 1 : 0).contains("@") || package.contains("==")
+        return !versioned
+    }
 }
 
 /// Turns an agent's tool call into behaviour. Tool names differ per agent (Read, read_file, view, pre_read_code), so
@@ -1910,6 +2181,40 @@ enum AIBehaviorClassifier {
     }
 
     // ------------------------------------------------------------------ shell commands
+
+    /// The first operation in a command line worth a second look ("rm -rf", "git push --force"…), read from the
+    /// commands it runs rather than its text: `grep "rm -rf" notes.md` searches for words, it deletes nothing. The
+    /// script given to `sh -c` is a command line of its own; an inline Python or Node script is reported as such.
+    static func riskyOperation(_ command: String, depth: Int = 0) -> String? {
+        for words in simpleCommands(command) {
+            // Variable assignments and wrappers such as `env LANG=C` come before the program that runs.
+            var argv = words[...]
+            while let first = argv.first, (first.contains("=") && !first.hasPrefix("-") && !first.hasPrefix("/"))
+                    || ["env", "command", "nohup", "time", "exec", "xargs"].contains(URL(fileURLWithPath: first).lastPathComponent) { argv.removeFirst() }
+            guard let first = argv.first else { continue }
+            let program = URL(fileURLWithPath: first).lastPathComponent
+            let args = Array(argv.dropFirst())
+            let flags = Set(args.filter { $0.hasPrefix("-") && !$0.hasPrefix("--") }.flatMap { $0.dropFirst() })
+            switch program {
+            case "sudo", "doas": return "sudo"
+            case "rm" where (flags.contains("r") || flags.contains("R") || args.contains("--recursive")) && (flags.contains("f") || args.contains("--force")):
+                return "rm -rf"
+            case "git" where args.first == "push" && (args.contains("--force") || args.contains("-f")): return "git push --force"
+            case "git" where args.first == "reset" && args.contains("--hard"): return "git reset --hard"
+            case "git" where args.first == "clean" && flags.contains("f"): return "git clean -f"
+            case "dd" where args.contains(where: { $0.hasPrefix("of=/dev/") }): return "dd of=/dev/…"
+            case "diskutil" where args.first?.lowercased().hasPrefix("erase") == true: return "diskutil erase"
+            case "launchctl", "curl", "wget": return program
+            case let shell where ["sh", "bash", "zsh", "dash", "ksh"].contains(shell):
+                if depth < 2, let index = args.firstIndex(of: "-c"), index + 1 < args.count, let inner = riskyOperation(args[index + 1], depth: depth + 1) { return inner }
+            case let interpreter where (interpreter.hasPrefix("python") && args.contains("-c")) || (interpreter == "node" && (args.contains("-e") || args.contains("--eval"))):
+                return interpreter + (interpreter == "node" ? " -e" : " -c")
+            default:
+                if program.hasPrefix("mkfs") { return "mkfs" }
+            }
+        }
+        return nil
+    }
 
     private static let pipeToShell = try! NSRegularExpression(pattern: #"\b(?:curl|wget)\b[^|;&\n]*\|\s*(?:sudo\s+)?(?:(?:ba|z|da|k)?sh|python3?|node|ruby|perl)\b"#)
 
@@ -2221,8 +2526,25 @@ enum AIBehaviorDigest {
         return effects.enumerated().map { index, effect in
             AIBehaviorEvent(id: call.id + "#" + String(index), date: call.date, tool: call.provider, kind: effect.kind, subject: effect.subject,
                             detail: effect.detail, detailArguments: effect.arguments, command: call.command,
-                            workingDirectory: call.workingDirectory, outcome: outcome)
+                            workingDirectory: call.workingDirectory, outcome: outcome, session: call.sessionID)
         }
+    }
+
+    /// Each action under the instruction it followed: the latest one before it in the same session, else in the same
+    /// tool and project, else in the same tool. Groups come newest first.
+    static func grouped(_ events: [AIBehaviorEvent], prompts: [AgentPrompt]) -> [AIBehaviorGroup] {
+        let ordered = prompts.sorted { $0.date > $1.date }
+        var groups: [String: AIBehaviorGroup] = [:]
+        for event in events {
+            let earlier = ordered.lazy.filter { $0.tool == event.tool && $0.date <= event.date }
+            let prompt = (event.session.isEmpty ? nil : earlier.first { $0.session == event.session })
+                ?? (event.workingDirectory.isEmpty ? nil : earlier.first { !$0.cwd.isEmpty && (event.workingDirectory + "/").hasPrefix($0.cwd + "/") })
+                ?? earlier.first
+            let key = prompt?.id ?? "unprompted"
+            groups[key, default: AIBehaviorGroup(prompt: prompt, events: [])].events.append(event)
+        }
+        return groups.values.map { group in var sorted = group; sorted.events.sort { $0.date > $1.date }; return sorted }
+            .sorted { ($0.prompt?.date ?? .distantPast) > ($1.prompt?.date ?? .distantPast) }
     }
 
     /// Uploads the extension decided on and files download tools wrote, for AI tools without a hook and as a cross-check.
@@ -2258,8 +2580,47 @@ enum AIBehaviorDigest {
         return (hook + kept).sorted { $0.date > $1.date }
     }
 
-    static func events(calls: [AgentHookRecord], audit: [FileAuditRecord], now: Date = Date()) -> [AIBehaviorEvent] {
-        let hook = pairedCalls(calls).flatMap { events(for: $0, effects: effects(of: $0), now: now) }
-        return merge(hook: hook, audit: audit.compactMap(event(audit:)))
+    static func events(calls: [AgentHookRecord], audit: [FileAuditRecord], reporting: Set<String> = [], now: Date = Date()) -> [AIBehaviorEvent] {
+        let paired = pairedCalls(calls)
+        let hook = paired.flatMap { events(for: $0, effects: effects(of: $0), now: now) }
+        return merge(hook: hook, audit: audit.compactMap(event(audit:)) + unreported(audit, calls: paired, reporting: reporting))
+    }
+
+    /// The status of a risky system event no hook call accounts for, from a tool whose hook is connected.
+    static let unreportedOutcome = "AI 没报告"
+
+    /// Whether a hook call accounts for a system event: the same tool, around the time the call ran, and the call
+    /// names the file or program. An install script reading ~/.npmrc during `npm install` is not accounted for.
+    static func explains(_ call: AgentHookRecord, _ record: FileAuditRecord) -> Bool {
+        guard call.provider == record.aiTool else { return false }
+        // A finished call carries the time of its "after" report; one still running, the time it started.
+        let window = call.outcome == "执行中" ? call.date.addingTimeInterval(-5)...call.date.addingTimeInterval(staleAfter)
+                                              : call.date.addingTimeInterval(-staleAfter)...call.date.addingTimeInterval(5)
+        guard window.contains(record.date) else { return false }
+        let named = [call.path, call.command, call.target].joined(separator: "\n").lowercased()
+        let names = [record.path, record.destination ?? "", record.executable].map { URL(fileURLWithPath: $0).lastPathComponent.lowercased() }
+        return names.contains { $0.count > 1 && named.contains($0) }
+    }
+
+    /// Risky actions the system saw from AI tools that report through hooks, which no call of theirs accounts for.
+    /// Uploads and downloads are shown already; `muted` holds what the user asked not to hear about again.
+    static func unreported(_ records: [FileAuditRecord], calls: [AgentHookRecord], reporting: Set<String>,
+                           muted: (_ tool: String, _ title: String) -> Bool = { _, _ in false }) -> [AIBehaviorEvent] {
+        guard !reporting.isEmpty else { return [] }
+        let byTool = Dictionary(grouping: calls, by: \.provider)
+        return records.compactMap { record in
+            guard record.isAI, reporting.contains(record.aiTool), event(audit: record) == nil, let threat = record.threat, !muted(record.aiTool, threat.title),
+                  !(byTool[record.aiTool] ?? []).contains(where: { explains($0, record) }) else { return nil }
+            let kind: AIBehaviorKind
+            switch record.kind == "auth" ? record.action ?? "" : record.kind {
+            case "exec", "exec-downloaded": kind = .command
+            case "unlink": kind = .delete
+            case let change where AuditPathRules.modificationKinds.contains(change) || record.operation == "修改后关闭": kind = .modify
+            default: kind = .read
+            }
+            return AIBehaviorEvent(id: "unreported:" + record.id.uuidString, date: record.date, tool: record.aiTool, kind: kind, subject: record.path,
+                                   detail: threat.title, command: record.executable, workingDirectory: record.processMetadata["cwd"] ?? "",
+                                   outcome: unreportedOutcome, source: .audit)
+        }
     }
 }

@@ -197,6 +197,14 @@ final class AgentHookManager: ObservableObject {
     /// Hooked tools whose calls reach the history, monitor-only or installed by an older version.
     func isConnected(_ provider: AgentHookProvider) -> Bool { statuses[provider]?.contains("已接入") == true }
 
+    /// Connected tools whose configuration no longer carries AI Lock's hook, removed by something other than this app:
+    /// the tool's own settings screen, a script, or an AI editing the file. Each is reported once.
+    func removedHooks() -> [AgentHookProvider] {
+        let removed = AgentHookProvider.allCases.filter { isConnected($0) && !Self.isMonitorInstalled($0) && !Self.isInstalled($0) }
+        for provider in removed { statuses[provider] = "钩子已被移除" }
+        return removed
+    }
+
     /// Supported tools that have run on this Mac.
     var detected: [AgentHookProvider] {
         AgentHookProvider.allCases.filter { FileManager.default.fileExists(atPath: $0.homeURL.path) }
@@ -531,10 +539,8 @@ enum AgentHookRuntime {
         if !event.path.isEmpty, let reason = AuditPathRules.sensitiveReason(path: event.path) {
             return "风险提示：工具目标位于敏感路径（\(reason)），请核对操作意图。"
         }
-        let command = event.command.lowercased()
-        let riskyCommands = ["rm -rf", "git push --force", "git reset --hard", "mkfs", "curl ", "wget ", "launchctl", "sudo "]
-        if let fragment = riskyCommands.first(where: { command.contains($0) }) {
-            return "风险提示：命令包含需要核对的操作“\(fragment.trimmingCharacters(in: .whitespaces))”。"
+        if let fragment = AIBehaviorClassifier.riskyOperation(event.command) {
+            return "风险提示：命令包含需要核对的操作“\(fragment)”。"
         }
         let tool = event.tool.lowercased()
         if ["delete", "remove", "write", "edit", "replace"].contains(where: tool.contains) {
