@@ -5,6 +5,7 @@ import ServiceManagement
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDelegate {
     private let statusMetricIconSize: CGFloat = 18
     private let statusMetricFontSize: CGFloat = 14
+    private let statusAlertFontSize: CGFloat = 12
     private let lock = DockLock()
     private var item: NSStatusItem!
     private var baseStatusToolTip = ""
@@ -227,22 +228,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         // Trim the final group instead of moving reserved whitespace between
         // its icon and number. Other groups retain their stable width.
         let displayedValue = isLast && !preserveTrailingWhitespace ? value.trimmingCharacters(in: .whitespaces) : value
-        let text = NSAttributedString(string: displayedValue, attributes: [.font: font, .foregroundColor: isAlert ? NSColor.white : NSColor.labelColor])
-        // Both states reserve the same bounds, so triggering or pulsing an alert
-        // never changes the position of neighboring metrics.
-        let reservedWidth = text.size().width
+        // Alerts always occupy the normal-state width, so triggering or pulsing
+        // one never changes the position of neighboring metrics.
+        let reservedWidth = NSAttributedString(string: displayedValue, attributes: [.font: font]).size().width
         let size = NSSize(width: ceil(reservedWidth) + 8, height: 20)
-        let background = NSColor(srgbRed: alertBlinkBright ? 0.72 : 0.52, green: 0.08, blue: 0.13, alpha: 1)
-        let image = NSImage(size: size, flipped: false) { rect in
+        let text = isAlert
+            ? NSAttributedString(string: value.trimmingCharacters(in: .whitespaces), attributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: statusAlertFontSize, weight: .semibold),
+                .foregroundColor: NSColor.systemRed,
+            ])
+            : NSAttributedString(string: displayedValue, attributes: [.font: font, .foregroundColor: NSColor.labelColor])
+        let tint = NSColor.systemRed.withAlphaComponent(alertBlinkBright ? 0.2 : 0.1)
+        let image = NSImage(size: size, flipped: false) { _ in
+            let textSize = text.size()
             if isAlert {
-                let badge = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 4, yRadius: 4)
-                background.setFill()
-                badge.fill()
-                NSColor.white.withAlphaComponent(0.45).setStroke()
-                badge.lineWidth = 0.5
-                badge.stroke()
+                let badgeHeight: CGFloat = 16
+                let badgeRect = NSRect(x: 0, y: (size.height - badgeHeight) / 2, width: ceil(textSize.width) + 8, height: badgeHeight)
+                tint.setFill()
+                NSBezierPath(roundedRect: badgeRect, xRadius: 4, yRadius: 4).fill()
             }
-            text.draw(at: NSPoint(x: 4, y: (size.height - text.size().height) / 2))
+            text.draw(at: NSPoint(x: 4, y: (size.height - textSize.height) / 2))
             return true
         }
         image.isTemplate = false
