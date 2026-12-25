@@ -26,14 +26,13 @@ struct LumenPreferencesView: View {
     /// 设置分节直接列在主窗口侧栏里，排在 AI 安全模块之后。
     static let groups: [(String, [String])] = [
         ("常规", ["通用设置"]),
-        ("监控", ["预警阈值", "AI 防护", "系统扩展"]),
+        ("监控", ["预警阈值", "系统扩展"]),
         ("快捷工具", ["程序坞锁定", "菜单栏收纳"])
     ]
 
     /// 旧版本写入的分节名到这里统一归一，避免升级后落到空白页；已删除的分节回落到通用设置。
     private static let legacyNames: [String: String] = [
         "监控预警": "预警阈值",
-        "AI 活动": "AI 防护",
         "DockLock": "程序坞锁定"
     ]
 
@@ -45,7 +44,6 @@ struct LumenPreferencesView: View {
     static func symbol(_ section: String) -> String {
         switch section {
         case "预警阈值": return "bell.badge"
-        case "AI 防护": return "shield.lefthalf.filled"
         case "系统扩展": return "puzzlepiece.extension"
         case "程序坞锁定": return "dock.rectangle"
         case "菜单栏收纳": return "menubar.rectangle"
@@ -78,7 +76,6 @@ struct LumenPreferencesView: View {
     private var sectionContent: some View {
         switch selection {
         case "预警阈值": thresholdsSection
-        case "AI 防护": LumenAIAuditSettingsView()
         case "系统扩展": ExtensionSettingsView()
         case "程序坞锁定": dockLockSection
         case "菜单栏收纳": menuBarSection
@@ -331,8 +328,30 @@ struct LumenPreferencesView: View {
 }
 
 // ============================================================================
-// MARK: - 预警阈值（设置页与「监控预警」模块共用）
+// MARK: - AI 活动设置（AI 活动页「设置」弹窗）
 // ============================================================================
+
+struct AIActivitySettingsSheet: View {
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            PageHeader(title: "AI 活动设置", eyebrow: "AI / SETTINGS") {
+                Button(L10n.text("完成"), action: onClose)
+                    .lumenButton(.primary)
+                    .keyboardShortcut(.cancelAction)
+            }
+            ScrollView(.vertical, showsIndicators: true) {
+                LumenAIAuditSettingsView()
+                    .padding(.horizontal, Lumen.Metrics.pageInset)
+                    .padding(.bottom, Lumen.Metrics.s5)
+            }
+            .scrollContentBackground(.hidden)
+        }
+        .background(Lumen.Palette.canvas)
+        .frame(width: 680, height: 600)
+    }
+}
 
 struct LumenAIAuditSettingsView: View {
     @ObservedObject private var audit = AuditExtensionClient.shared
@@ -473,6 +492,10 @@ struct LumenAIAuditSettingsView: View {
         }
     }
 }
+
+// ============================================================================
+// MARK: - 预警阈值
+// ============================================================================
 
 struct LumenAlertsThresholdsView: View {
     @ObservedObject private var localizationState = LumenLanguageState.shared

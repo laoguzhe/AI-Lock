@@ -59,11 +59,11 @@ AI Lock sends a notification in two cases: programs an AI started are still runn
 
 ### Protection mode: ask, block or just log
 
-![Settings › AI Protection with protection mode, always-allowed actions and protection scope](screenshots/ai-protection.png)
+![AI Activity › Settings with protection mode, always-allowed actions and protection scope](screenshots/ai-protection.png)
 
 The local path under Always Allowed is blurred in this screenshot.
 
-Protection applies only to AI tools and the commands they start; other programs are unaffected. There are four modes, switchable from the AI Activity overview or Settings › AI Protection:
+Protection applies only to AI tools and the commands they start; other programs are unaffected. There are four modes, switchable from the AI Activity overview or AI Activity › Settings:
 
 | Mode | What happens |
 | --- | --- |
@@ -111,7 +111,7 @@ Actions you chose Always Allow for are listed under Always Allowed, and you can 
 
   These events are not limited to AI processes; events started by an AI process tree carry an AI tag. Metadata only, kept on this Mac for 7 days.
 - **Running Processes:** lists only AI process trees and unsigned or ad-hoc signed programs, with signing ID, Team ID, lineage, command line, working directory and listening ports. A background sample runs every 5 seconds. Before ending a program, AI Lock rechecks its PID, start time and path, asks it to quit, and force-ends it only if it is still running 3 seconds later. Use the built-in Activity Monitor for ordinary processes.
-- **AI Calls (Agent Hooks):** under Settings › AI Protection › AI Call Monitoring, you can install hooks for Claude Code, Codex, Cursor, Windsurf, Gemini CLI and OpenCode.
+- **AI Calls (Agent Hooks):** under AI Activity › Settings › AI Call Monitoring, you can install hooks for Claude Code, Codex, Cursor, Windsurf, Gemini CLI and OpenCode.
   - Records sessions, tools, paths or commands, and completion, failure or block status for calls that pass through the hooks.
   - Rules can block some writes to sensitive paths or dangerous commands.
   - Event metadata and rules stay on the Mac; file contents and tool output are not stored.
@@ -220,9 +220,10 @@ Settings no longer open in a separate window; each section is listed directly in
 - **General:** General Settings — theme, text size, language, menu bar metrics, launch at login, plus version, update check and data locations.
 - **Monitoring:**
   - Alert Thresholds;
-  - AI Protection: protection mode, always-allowed actions, protection scope and AI Call Monitoring;
   - System Extensions: install and run status of the audit extension.
 - **Quick Tools:** Dock Lock, Menu Bar Organizer.
+
+Protection mode, always-allowed actions, protection scope and AI Call Monitoring are not here; open them with Settings at the top right of the AI Activity page.
 
 Alert Thresholds has two parts:
 

@@ -271,7 +271,7 @@ private struct AuditPromptView: View {
             HStack(spacing: 8) {
                 Button(L10n.text("总是允许")) { AuditExtensionClient.shared.alwaysAllow(prompt) }
                     .lumenButton(.plain)
-                    .help(L10n.text("以后这个 AI 的同类操作都直接放行，不再提示。可在设置 › AI 活动中撤销。"))
+                    .help(L10n.text("以后这个 AI 的同类操作都直接放行，不再提示。可在 AI 活动 › 设置中撤销。"))
                 Spacer()
                 Button(L10n.text("放行")) { AuditExtensionClient.shared.answer(prompt, allow: true, remember: remember) }
                     .lumenButton(.secondary)
@@ -349,7 +349,7 @@ private struct NetworkUploadPromptView: View {
             HStack(spacing: 8) {
                 Button(L10n.text("总是允许")) { NetworkActivityRecorder.shared.answer(prompt, .allowAlways) }
                     .lumenButton(.plain)
-                    .help(L10n.text("以后这个 AI 启动的同一程序大量上传时直接放行，不再提示。可在设置 › AI 活动中撤销。"))
+                    .help(L10n.text("以后这个 AI 启动的同一程序大量上传时直接放行，不再提示。可在 AI 活动 › 设置中撤销。"))
                 Spacer()
                 Button(L10n.text("放行")) { NetworkActivityRecorder.shared.answer(prompt, .allow) }
                     .lumenButton(.secondary)

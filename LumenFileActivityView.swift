@@ -140,6 +140,7 @@ private struct AIProtectionDashboard: View {
     @State private var categoryFilter: AuditThreatCategory?
     @State private var visibleLimit = 20
     @State private var confirmEnforce = false
+    @State private var showingSettings = false
     @State private var hoveredDay: Date?
 
     var body: some View {
@@ -178,13 +179,16 @@ private struct AIProtectionDashboard: View {
         } message: {
             Text(L10n.text("AI 以及它启动的命令（ssh、git、docker 等）访问受保护位置时会直接失败，不再询问你。如果某个 AI 工具因此无法正常工作，可以改回「询问我」。"))
         }
+        .sheet(isPresented: $showingSettings) {
+            AIActivitySettingsSheet { showingSettings = false }
+        }
     }
 
     private var headerActions: some View {
         HStack(spacing: Lumen.Metrics.s2) {
             Button(L10n.text("全部记录"), action: onAdvanced)
                 .lumenButton(.secondary, icon: "list.bullet.rectangle")
-            Button(L10n.text("设置")) { DashboardWindow.openPreferences(section: "AI 活动") }
+            Button(L10n.text("设置")) { showingSettings = true }
                 .lumenButton(.secondary, icon: "gearshape")
         }
     }
@@ -1408,7 +1412,7 @@ private struct AuditEventDetail: View {
                 .foregroundStyle(Lumen.Palette.textFaint)
                 .fixedSize(horizontal: false, vertical: true)
             if audit.protection.mode == .off || audit.protection.mode == .observe {
-                Text(L10n.text("当前未开启拦截；可在 AI 活动首页或设置 › AI 活动中更改防护方式。"))
+                Text(L10n.text("当前未开启拦截；可在 AI 活动首页或「设置」中更改防护方式。"))
                     .font(Lumen.Typo.caption())
                     .foregroundStyle(Lumen.Palette.textFaint)
             }
