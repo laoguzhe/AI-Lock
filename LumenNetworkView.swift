@@ -47,6 +47,8 @@ final class NetworkActivityRecorder: ObservableObject {
     @Published private(set) var sampledAt: Date?
     @Published private(set) var paused = false
     @Published private(set) var uploadPrompts: [NetworkUploadPrompt] = []
+    /// Program ids whose processes are being ended right now.
+    @Published private(set) var ending = Set<String>()
 
     private struct ProcessIdentity {
         let programID: String
@@ -300,6 +302,40 @@ final class NetworkActivityRecorder: ObservableObject {
         return kill(pid, SIGKILL) == 0
     }
 
+    // MARK: Ending programs
+
+    func isRunning(_ programID: String) -> Bool { live.contains(programID) || rates[programID] != nil }
+
+    /// What ending a row hits right now. An app loses every process in its bundle, because a helper ended alone is
+    /// simply restarted by its app; anything else loses only the instances seen on the network.
+    func runningProcesses(of programID: String) -> [MonitoredProcess] {
+        let belongs = { (process: MonitoredProcess) in
+            NetworkActivityLedger.id(executable: process.executablePath.isEmpty ? nil : process.executablePath, process: process.name) == programID
+        }
+        if programID.lowercased().hasSuffix(".app") { return ProcessMonitor().sample().filter(belongs) }
+        var starts: [pid_t: Date?] = [:]
+        for (pid, identity) in resolvedProcesses where identity.programID == programID { starts[pid] = identity.start }
+        for (pid, identity) in snapshotProcesses where identity.programID == programID { starts[pid] = identity.start }
+        guard !starts.isEmpty else { return [] }
+        return ProcessMonitor().sample(only: Set(starts.keys)).filter { process in
+            if let expected = starts[process.pid] ?? nil, let actual = process.startTime { return abs(expected.timeIntervalSince(actual)) < 0.001 }
+            return belongs(process)
+        }
+    }
+
+    func end(programID: String, targets: [MonitoredProcess], failed: @escaping (String) -> Void) {
+        guard ending.insert(programID).inserted else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let count = ProcessBulkCloser.close(targets).filter { !$0.exited }.count
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.ending.remove(programID)
+                self.lastSample = .distantPast
+                if count > 0 { failed(L10n.format("有 %{0} 个程序没能结束：可能受系统保护，或已经换成了别的程序。", arguments: [String(count)])) }
+            }
+        }
+    }
+
     private func save(wait: Bool = false) {
         dirty = false
         savedAt = Date()
@@ -331,6 +367,7 @@ struct LumenNetworkView: View {
     @State private var sort = "最近活动"
     @State private var selection: ProgramSelection?
     @State private var confirmClear = false
+    @State private var endDialog: NetworkEndDialog?
 
     private static let periods = ["正在联网", "今天", "全部记录"]
     private static let scopes = ["所有范围", "外网", "局域网", "本机", "监听"]
@@ -515,14 +552,17 @@ struct LumenNetworkView: View {
                                       live: recorder.live.contains(program.id),
                                       connected: recorder.connected.contains(program.id),
                                       rate: recorder.rates[program.id],
+                                      ending: recorder.ending.contains(program.id),
                                       selected: selection?.id == program.id,
-                                      onTap: { selection = ProgramSelection(id: program.id) })
+                                      onTap: { selection = ProgramSelection(id: program.id) },
+                                      onEnd: { endDialog = .ending(program) })
                 }
                 if rows.isEmpty { emptyState }
             }
         }
         .scrollContentBackground(.hidden)
         .background(Lumen.Palette.canvas)
+        .networkEndDialog($endDialog)
     }
 
     private var emptyState: some View {
@@ -580,8 +620,10 @@ private struct NetworkProgramRow: View {
     let live: Bool
     let connected: Bool
     let rate: NetworkRate?
+    let ending: Bool
     let selected: Bool
     let onTap: () -> Void
+    let onEnd: () -> Void
 
     var body: some View {
         GridRow(selected: selected, onTap: onTap) {
@@ -607,11 +649,18 @@ private struct NetworkProgramRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 HStack(spacing: 5) {
-                    if live { StatusDot(tone: connected ? .active : .neutral, size: 6) }
-                    Text(live ? L10n.text(connected ? "正在联网" : "监听中") : NetworkActivityTime.relative(program.lastSeen))
-                        .font(Lumen.Typo.dense())
-                        .foregroundStyle(live ? Lumen.Palette.text : Lumen.Palette.textMuted)
-                        .lineLimit(1)
+                    if ending {
+                        Text(L10n.text("正在结束…"))
+                            .font(Lumen.Typo.dense())
+                            .foregroundStyle(Lumen.Palette.dangerInk)
+                            .lineLimit(1)
+                    } else {
+                        if live { StatusDot(tone: connected ? .active : .neutral, size: 6) }
+                        Text(live ? L10n.text(connected ? "正在联网" : "监听中") : NetworkActivityTime.relative(program.lastSeen))
+                            .font(Lumen.Typo.dense())
+                            .foregroundStyle(live ? Lumen.Palette.text : Lumen.Palette.textMuted)
+                            .lineLimit(1)
+                    }
                 }
                 .help(rate.map { "↑ " + UnitFormat.rate($0.up) + "   ↓ " + UnitFormat.rate($0.down) } ?? "")
                 .frame(width: 96, alignment: .leading)
@@ -645,12 +694,71 @@ private struct NetworkProgramRow: View {
             if let path = program.executable {
                 Button(L10n.text("在 Finder 中显示")) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
             }
+            if live || rate != nil {
+                Divider()
+                Button(L10n.text("结束程序…"), role: .destructive) { onEnd() }
+                    .disabled(ending)
+            }
         }
     }
 
     private var icon: NSImage? {
         guard let path = program.executable ?? (program.id.hasPrefix("/") ? program.id : nil) else { return nil }
         return ApplicationArtwork.process(pid: 0, path: path)
+    }
+}
+
+// ============================================================================
+// MARK: - 结束程序
+// ============================================================================
+
+/// The confirmation for ending one row, or why there is nothing to confirm (`programID` nil).
+private struct NetworkEndDialog {
+    let title: String
+    let message: String
+    var programID: String?
+    var targets: [MonitoredProcess] = []
+
+    /// Built when the button is pressed, so the dialog counts the processes that will really be hit.
+    static func ending(_ program: NetworkProgram) -> NetworkEndDialog {
+        let processes = NetworkActivityRecorder.shared.runningProcesses(of: program.id)
+        let targets = ProcessBulkCloser.targets(in: processes)
+        guard !processes.isEmpty else {
+            return NetworkEndDialog(title: L10n.text("没有需要结束的进程"), message: L10n.format("%{0} 已经退出或不再联网。", arguments: [program.name]))
+        }
+        guard !targets.isEmpty else {
+            return NetworkEndDialog(title: L10n.format("不能结束 %{0}", arguments: [program.name]), message: L10n.text("它属于系统或其他用户，AI Lock 不能结束它。"))
+        }
+        var lines = [program.id.lowercased().hasSuffix(".app")
+            ? L10n.format("将退出 %{0}，共 %{1} 个进程。", arguments: [program.name, String(targets.count)])
+            : L10n.format("将结束它正在联网的 %{0} 个进程。", arguments: [String(targets.count)])]
+        if processes.count > targets.count {
+            lines.append(L10n.format("另有 %{0} 个属于系统或其他用户的进程不会被结束。", arguments: [String(processes.count - targets.count)]))
+        }
+        lines.append(L10n.text("会先请求正常退出，3 秒后仍在运行的会被强制结束。未保存的内容可能丢失。"))
+        return NetworkEndDialog(title: L10n.format("结束 %{0}？", arguments: [program.name]), message: lines.joined(separator: "\n"),
+                                programID: program.id, targets: targets)
+    }
+}
+
+private extension View {
+    func networkEndDialog(_ dialog: Binding<NetworkEndDialog?>) -> some View {
+        alert(dialog.wrappedValue?.title ?? "",
+              isPresented: Binding(get: { dialog.wrappedValue != nil }, set: { if !$0 { dialog.wrappedValue = nil } }),
+              presenting: dialog.wrappedValue) { value in
+            if let programID = value.programID {
+                Button(L10n.text("取消"), role: .cancel) {}
+                Button(L10n.text("结束"), role: .destructive) {
+                    NetworkActivityRecorder.shared.end(programID: programID, targets: value.targets) { failure in
+                        dialog.wrappedValue = NetworkEndDialog(title: L10n.text("没能结束程序"), message: failure)
+                    }
+                }
+            } else {
+                Button(L10n.text("好")) {}
+            }
+        } message: { value in
+            Text(value.message)
+        }
     }
 }
 
@@ -663,6 +771,7 @@ private struct NetworkProgramDetailView: View {
     let programID: String
     let onClose: () -> Void
     @State private var resolved: [String: String] = [:]
+    @State private var endDialog: NetworkEndDialog?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -671,6 +780,12 @@ private struct NetworkProgramDetailView: View {
                     if let path = program.executable {
                         Button(L10n.text("在 Finder 中显示")) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
                             .lumenButton(.secondary, compact: true)
+                    }
+                    if recorder.isRunning(program.id) {
+                        let ending = recorder.ending.contains(program.id)
+                        Button(L10n.text(ending ? "正在结束…" : "结束程序")) { endDialog = .ending(program) }
+                            .lumenButton(.danger, icon: "xmark.octagon", compact: true)
+                            .disabled(ending)
                     }
                     Button(L10n.text("关闭")) { onClose() }
                         .lumenButton(.secondary)
@@ -691,6 +806,7 @@ private struct NetworkProgramDetailView: View {
         }
         .background(Lumen.Palette.canvas)
         .frame(width: 680, height: 560)
+        .networkEndDialog($endDialog)
     }
 
     private func overview(_ program: NetworkProgram) -> some View {
