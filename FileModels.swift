@@ -160,6 +160,10 @@ enum AuditAIRules {
         }
         return FileAuditRecord.applicationName(for: executable)
     }
+    /// One of the AI products these rules name, as opposed to the program name `displayName` falls back to.
+    static func isKnownTool(_ name: String) -> Bool {
+        matches(name) || toolNames.contains { $0.name == name }
+    }
     static func evidence(executable: String, signingID: String, script: String?, environment: String? = nil) -> String? {
         if matches(executable) { return "executable" }
         if matches(signingID) { return "signingID" }

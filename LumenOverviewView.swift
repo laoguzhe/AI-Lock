@@ -109,6 +109,12 @@ struct LumenOverviewView: View {
                 NSApp.appearance = DashboardWindow.preferredAppearance
                 NotificationCenter.default.post(name: .appearanceModeChanged, object: nil)
             }
+            IconAction(symbol: "slider.horizontal.3", help: "设置") {
+                DashboardWindow.openPreferences()
+            }
+            IconAction(symbol: "power", help: "退出 AI Lock") {
+                NSApplication.shared.terminate(nil)
+            }
         }
         .padding(.horizontal, 15)
         .frame(height: 40)
@@ -250,24 +256,28 @@ struct LumenOverviewView: View {
             names.insert(app.name)
             icons[app.name] = icons[app.name] ?? AIProcessWatcher.icon(bundle: app.path)
         }
+        // 认不出产品时工具名会退回成命令名（如 curl），这种不列。
+        func addObserved(_ name: String, root: String?) {
+            let bundle = Self.appBundle(root, named: name)
+            guard bundle != nil || AuditAIRules.isKnownTool(name) else { return }
+            names.insert(name)
+            if icons[name] == nil, let bundle { icons[name] = AIProcessWatcher.icon(bundle: bundle) }
+        }
         for group in aiProcesses.groups {
-            names.insert(group.tool)
-            icons[group.tool] = icons[group.tool] ?? Self.toolIcon(group.tool, root: group.processes.first?.identity?.aiRootExecutable)
+            addObserved(group.tool, root: group.processes.first?.identity.map { $0.aiRootExecutable ?? $0.executable })
         }
         for tool in stats.tools {
-            names.insert(tool.name)
-            let root = audit.incidents.first { $0.tool == tool.name }?.records.first?.attribution?.rootExecutable
-            icons[tool.name] = icons[tool.name] ?? Self.toolIcon(tool.name, root: root)
+            let record = audit.incidents.first { $0.tool == tool.name }?.records.first
+            addObserved(tool.name, root: record.map { $0.attribution?.rootExecutable ?? $0.executable })
         }
         return names.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }.map { (name: $0, icon: icons[$0]) }
     }
 
-    /// 命令行 AI 的归属根可能是启动它的终端或编辑器（比如在 Devin 里跑 Claude Code），名字对得上才用这个应用的图标。
-    private static func toolIcon(_ name: String, root: String?) -> NSImage? {
+    /// 归属根所在、且与工具同名的应用包。命令行 AI 的根可能是启动它的终端或编辑器（比如在 Devin 里跑 Claude Code），名字对不上就不算。
+    private static func appBundle(_ root: String?, named name: String) -> String? {
         guard let root, let range = root.range(of: ".app/") else { return nil }
         let bundle = String(root[..<range.lowerBound]) + ".app"
-        guard URL(fileURLWithPath: bundle).deletingPathExtension().lastPathComponent == name else { return nil }
-        return AIProcessWatcher.icon(bundle: bundle)
+        return URL(fileURLWithPath: bundle).deletingPathExtension().lastPathComponent == name ? bundle : nil
     }
 
     /// 按应用包名匹配，和 AI 活动里显示的工具名一致。纯后台的辅助程序（如 Claude Code URL Handler）不算。
