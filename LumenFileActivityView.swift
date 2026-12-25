@@ -121,6 +121,13 @@ struct AIProtectionVerdict {
                                            audit.updateProtection(settings)
                                        }))
         }
+        // Allowed while nobody was at the Mac: said once, until the user has looked.
+        if audit.summary.unreviewedTimeouts > 0 {
+            return AIProtectionVerdict(tone: .caution, symbol: "clock.badge.exclamationmark",
+                                       title: L10n.format("有 %{0} 次询问没来得及回答，已自动放行", arguments: [String(audit.summary.unreviewedTimeouts)]),
+                                       detail: L10n.text("你不在电脑前时，AI 的这些操作按设置放行了，记录在下方（标为「超时放行」）。确认都没问题就点「知道了」。"),
+                                       action: (L10n.text("知道了"), { audit.markTimeoutsReviewed() }))
+        }
         if stats.unblockedHighToday > 0 {
             return AIProtectionVerdict(tone: .caution, symbol: "exclamationmark.shield.fill",
                                        title: L10n.format("今天有 %{0} 次高危操作没有被拦截", arguments: [String(stats.unblockedHighToday)]),
@@ -1750,7 +1757,7 @@ extension AIBehaviorEvent {
     var outcomeTone: PillTone {
         switch outcome {
         case "失败": return .danger
-        case "已拦截", "你已拦截": return .active
+        case "已拦截", "你已拦截", "超时拦截": return .active
         case "你已放行", "超时放行": return .caution
         default: return .neutral
         }

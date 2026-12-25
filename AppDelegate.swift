@@ -58,6 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         if SystemExtensionController.preflight(bundleID: AuditIPCIdentity.bundleID) == nil {
             SystemExtensionController.shared.ensureAuditCurrent()
             AuditExtensionClient.shared.start(root: URL(fileURLWithPath: "/"))
+            if AuditExtensionClient.shared.settingsTampered { NotificationManager.shared.reportProtectionTampered() }
             AuditPromptPanelController.shared.start()
             AIProcessWatcher.shared.start()
         }

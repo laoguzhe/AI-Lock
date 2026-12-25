@@ -376,9 +376,19 @@ struct LumenAIAuditSettingsView: View {
                         .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textMuted)
                         .fixedSize(horizontal: false, vertical: true)
                     if audit.protection.mode == .ask {
-                        Text(L10n.text("询问弹窗出现在屏幕右上角；到系统规定的截止时间（通常十几秒）仍未回答时放行并记录。"))
+                        Text(L10n.text("询问弹窗出现在屏幕右上角；到系统规定的截止时间（通常十几秒）仍未回答时，按下面的设置处理并记录。"))
                             .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
                             .fixedSize(horizontal: false, vertical: true)
+                        Picker(L10n.text("没来得及回答时"), selection: Binding(get: { audit.protection.timeoutBlocks }, set: { blocks in
+                            var settings = audit.protection
+                            settings.timeoutBlocks = blocks
+                            audit.updateProtection(settings)
+                        })) {
+                            Text(L10n.text("放行（AI 能继续工作）")).tag(false)
+                            Text(L10n.text("拦截（更安全）")).tag(true)
+                        }
+                        .pickerStyle(.radioGroup)
+                        .font(Lumen.Typo.dense())
                     }
                     Text(L10n.text(audit.protectionStatus)).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
                 }
@@ -443,7 +453,7 @@ struct LumenAIAuditSettingsView: View {
                                 .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
                             audit.updateProtection(settings)
                         }.lumenButton(.secondary, compact: true)
-                        Text(L10n.text("默认例外 /usr/bin/ssh：SSH 认证需要读取密钥目录，移除后 AI 发起的 git push 等 SSH 操作会失败。"))
+                        Text(L10n.text("SSH 密钥只交给系统自带的 ssh、ssh-add、ssh-keygen，密钥代理只交给系统自带的 ssh，AI 发起的 git push 不受影响；ssh 用 -F 改读别的配置文件时，它读取密钥也会被拦下或询问。这里填的程序不受任何保护规则限制。"))
                             .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
                             .fixedSize(horizontal: false, vertical: true)
                     }

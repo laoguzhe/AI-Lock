@@ -219,6 +219,148 @@ final class CoreTests: XCTestCase {
         XCTAssertNoThrow(try AuditProtectionPolicy(mode: .off, directories: [], files: [], exceptions: []).validated())
     }
 
+    func testProtectionCoversRenamingAndCloningProtectedFolders() throws {
+        var settings = AuditProtectionSettings()
+        settings.mode = .enforce
+        let policy = try settings.policy(home: "/Users/test").validated()
+        XCTAssertEqual(policy.decision(.files(["/Users/test/.ssh", "/Users/test/.ssh-old"]), executable: "/bin/mv", attributedToAI: true), .deny, "Renaming the folder itself")
+        XCTAssertEqual(policy.decision(.files(["/tmp/planted", "/Users/test/.ssh"]), executable: "/bin/mv", attributedToAI: true), .deny, "Renaming another folder onto it")
+        XCTAssertEqual(policy.decision(.files(["/Users/test/.config", "/tmp/config"]), executable: "/bin/cp", attributedToAI: true), .deny, "Cloning a folder above ~/.config/gcloud")
+        XCTAssertEqual(policy.decision(.files(["/System/Volumes/Data/Users/test", "/tmp/home"]), executable: "/bin/cp", attributedToAI: true), .deny, "Cloning the home folder")
+        XCTAssertEqual(policy.decision(.files(["/Users/test/Library/LaunchAgents", "/tmp/agents"]), executable: "/bin/mv", attributedToAI: true), .deny, "Write-only folders too")
+        XCTAssertEqual(policy.decision(.files(["/Users/test/.zsh_history.new", "/Users/test/.zsh_history"]), executable: "/bin/zsh", attributedToAI: true), .allow, "Files saved beside protected folders")
+        XCTAssertEqual(policy.decision(.files(["/Users/test/.configs", "/tmp/x"]), executable: "/bin/mv", attributedToAI: true), .allow, "Folder boundaries")
+        XCTAssertEqual(policy.decision(.read(["/Users/test/.config"]), executable: "/bin/ls", attributedToAI: true), .allow, "Listing a folder above is not reading inside")
+        XCTAssertEqual(policy.rule(for: .files(["/Users/test/.config", "/tmp/x"])), "/Users/test/.config/gcloud", "One answer per protected location")
+        XCTAssertEqual(policy.rule(for: .files(["/Users/test/.aws", "/tmp/x"])), "/Users/test/.aws")
+        XCTAssertTrue(policy.protectedFolders.contains("/Users/test/.ssh"))
+        XCTAssertTrue(policy.protectedFolders.contains("/Library/LaunchDaemons"))
+        for ancestor in ["/Users/test", "/Users", "/Users/test/.config", "/Users/test/Library", "/Library"] {
+            XCTAssertTrue(policy.protectedAncestors.contains(ancestor), ancestor)
+        }
+        XCTAssertFalse(policy.protectedAncestors.contains("/"))
+        XCTAssertFalse(policy.protectedAncestors.contains("/Users/test/.ssh"), "Protected folders are listed once, with their own events")
+        XCTAssertEqual(policy.protectedAncestors.count, Set(policy.protectedAncestors).count)
+        settings.categories.append(.selfProtection)
+        let guarded = try settings.policy(home: "/Users/test", appBundle: "/Applications/AILock.app").validated()
+        XCTAssertEqual(guarded.decision(.files(["/Applications/AILock.app", "/tmp/AILock.app"]), executable: "/bin/mv", attributedToAI: true), .deny, "Moving the app bundle away")
+        XCTAssertEqual(guarded.decision(.files(["/Applications/Safari.app", "/tmp/Safari.app"]), executable: "/bin/mv", attributedToAI: true), .allow)
+    }
+
+    func testOwnerRulesGiveSSHItsOwnKeysOnly() throws {
+        var settings = AuditProtectionSettings()
+        XCTAssertEqual(settings.exceptions, [], "ssh is no longer excepted from every rule")
+        settings.mode = .enforce
+        settings.categories.append(.containers)
+        let policy = try settings.policy(home: "/Users/test").validated()
+        let ssh = AuditOwnerRule.ssh
+        XCTAssertEqual(policy.decision(.read(["/Users/test/.ssh/id_rsa"]), executable: ssh, attributedToAI: true), .allow)
+        XCTAssertEqual(policy.decision(.files(["/Users/test/.ssh/known_hosts"]), executable: ssh, attributedToAI: true), .allow)
+        XCTAssertEqual(policy.decision(.files(["/Users/test/.ssh/id_ed25519"]), executable: "/usr/bin/ssh-keygen", attributedToAI: true), .allow)
+        XCTAssertEqual(policy.decision(.read(["/Users/test/.aws/credentials"]), executable: ssh, attributedToAI: true), .deny, "ssh -F ~/.aws/credentials would print it")
+        XCTAssertEqual(policy.decision(.read(["/Users/test/.docker/config.json"]), executable: ssh, attributedToAI: true), .deny)
+        XCTAssertEqual(policy.decision(.files(["/Users/test/.ssh/id_rsa", "/Users/test/.aws/stolen"]), executable: ssh, attributedToAI: true), .deny, "Every rule a request touches must be owned")
+        XCTAssertEqual(policy.decision(.read(["/Users/test/.ssh/id_rsa"]), executable: ssh, ownerRights: false, attributedToAI: true), .deny, "Not a platform binary, or started with -F")
+        XCTAssertEqual(policy.decision(.read(["/Users/test/.ssh/id_rsa"]), executable: "/opt/homebrew/bin/ssh", attributedToAI: true), .deny)
+        XCTAssertEqual(policy.decision(.read(["/Users/test/.ssh/id_rsa"]), executable: "/usr/bin/scp", attributedToAI: true), .deny, "scp runs ssh, which is checked on its own")
+        XCTAssertEqual(policy.decision(.socket("/private/var/run/com.apple.launchd.abc/Listeners"), executable: ssh, attributedToAI: true), .allow, "git push signs in through the agent")
+        XCTAssertEqual(policy.decision(.socket("/Users/test/.1password/agent.sock"), executable: ssh, attributedToAI: true), .allow)
+        XCTAssertEqual(policy.decision(.socket("/Users/test/.ssh/agent.sock"), executable: ssh, attributedToAI: true), .allow)
+        XCTAssertEqual(policy.decision(.socket("/Users/test/.ssh/agent.sock"), executable: "/usr/bin/ssh-add", attributedToAI: true), .deny, "Owning the files is not owning the agent")
+        XCTAssertEqual(policy.decision(.socket("/private/var/run/com.apple.launchd.abc/Listeners"), executable: "/usr/bin/ssh-keygen", attributedToAI: true), .deny)
+        XCTAssertEqual(policy.decision(.socket("/private/var/run/com.apple.launchd.abc/Listeners"), executable: ssh, ownerRights: false, attributedToAI: true), .deny)
+        var withoutKeys = settings; withoutKeys.categories.removeAll { $0 == .ssh }
+        XCTAssertEqual(try withoutKeys.policy(home: "/Users/test").validated().decision(.socket("/private/tmp/com.apple.launchd.x/Listeners"), executable: ssh, attributedToAI: true), .allow,
+                       "The agent rule keeps its owner when ~/.ssh is not protected")
+        XCTAssertEqual(try JSONDecoder().decode(AuditProtectionPolicy.self, from: JSONEncoder().encode(policy)), policy)
+        XCTAssertThrowsError(try AuditProtectionPolicy(mode: .enforce, directories: ["/Users/test/.ssh"], files: [], exceptions: [],
+                                                       owners: [AuditOwnerRule(rule: "/Users/test/.ssh", executables: ["ssh"])]).validated())
+        // Settings saved before owner rules drop the blanket ssh exception and keep the user's own.
+        let older = try JSONDecoder().decode(AuditProtectionSettings.self, from: Data(#"{"mode":"ask","categories":["ssh"],"exceptions":["/usr/bin/ssh","/opt/tool"],"revision":2}"#.utf8))
+        XCTAssertEqual(older.exceptions, ["/opt/tool"])
+        let current = try JSONDecoder().decode(AuditProtectionSettings.self, from: Data(#"{"mode":"ask","categories":["ssh"],"exceptions":["/usr/bin/ssh"],"revision":3}"#.utf8))
+        XCTAssertEqual(current.exceptions, ["/usr/bin/ssh"], "An exception the user adds back stays")
+    }
+
+    func testStartupScriptsAndAgentConfigurationAreWriteProtected() throws {
+        var settings = AuditProtectionSettings()
+        XCTAssertTrue(settings.categories.contains(.shellStartup) && settings.categories.contains(.agentConfiguration))
+        settings.mode = .enforce
+        let policy = try settings.policy(home: "/Users/test").validated()
+        let zshrc = "/Users/test/.zshrc", codex = "/Users/test/.codex/config.toml"
+        XCTAssertEqual(policy.decision(.read([zshrc]), executable: "/bin/zsh", attributedToAI: true), .allow, "Every shell reads it")
+        XCTAssertEqual(policy.decision(.files([zshrc]), executable: "/bin/bash", attributedToAI: true), .deny)
+        XCTAssertEqual(policy.decision(.files(["/Users/test/.zshrc.tmp", zshrc]), executable: "/usr/bin/sed", attributedToAI: true), .deny, "sed -i renames a temporary file onto it")
+        XCTAssertEqual(policy.decision(.files([zshrc]), executable: "/usr/local/bin/node", aiToolItself: true, attributedToAI: true), .deny, "No AI tool keeps its settings there")
+        XCTAssertEqual(policy.decision(.files(["/Users/test/.gitconfig"]), executable: "/usr/bin/git", attributedToAI: true), .deny)
+        XCTAssertEqual(policy.decision(.files([zshrc]), executable: "/bin/bash", attributedToAI: false), .allow)
+        XCTAssertEqual(policy.decision(.read([codex]), executable: "/bin/cat", attributedToAI: true), .allow)
+        XCTAssertEqual(policy.decision(.files([codex]), executable: "/usr/bin/sed", attributedToAI: true), .deny, "A command rewriting the configuration")
+        XCTAssertEqual(policy.decision(.files([codex]), executable: "/Users/test/.local/bin/codex", aiToolItself: true, attributedToAI: true), .allow, "The tool saving its own settings")
+        XCTAssertEqual(policy.decision(.files(["/Users/test/.claude.json"]), executable: "/usr/bin/python3", attributedToAI: true), .deny)
+        XCTAssertEqual(policy.decision(.files(["/Users/test/Library/Application Support/Claude/claude_desktop_config.json"]), executable: "/usr/local/bin/node", attributedToAI: true), .deny,
+                       "An MCP server editing the desktop app's server list")
+        XCTAssertEqual(policy.decision(.files(["/Users/test/.codex", "/tmp/codex"]), executable: "/bin/mv", aiToolItself: true, attributedToAI: true), .deny, "Moving the folder away")
+        XCTAssertEqual(policy.decision(.files(["/Users/test/.codex/history.jsonl"]), executable: "/usr/bin/sed", attributedToAI: true), .allow)
+        XCTAssertTrue(policy.protectedAncestors.contains("/Users/test/.codex"))
+        let older = try JSONDecoder().decode(AuditProtectionSettings.self, from: Data(#"{"mode":"ask","categories":["ssh"],"exceptions":[],"revision":2}"#.utf8))
+        XCTAssertEqual(older.categories, [.ssh, .shellStartup, .agentConfiguration], "Settings saved before gain the new default categories")
+        var off = settings; off.categories.removeAll { $0 == .agentConfiguration }
+        XCTAssertEqual(try JSONDecoder().decode(AuditProtectionSettings.self, from: JSONEncoder().encode(off)).categories, off.categories, "A category the user turned off stays off")
+        // Records: the tool saving ~/.claude.json on every session is not a finding; a command rewriting it is.
+        XCTAssertEqual(AuditPathRules.persistenceReason(path: "/Users/test/.claude/settings.json"), "AI 工具配置（钩子、插件与审批）")
+        XCTAssertEqual(AuditPathRules.persistenceReason(path: "/Users/test/project/.mcp.json"), "AI 工具配置（钩子、插件与审批）")
+        XCTAssertEqual(AuditPathRules.persistenceReason(path: "/Users/test/project/.claude/settings.json"), "AI 工具配置（钩子、插件与审批）")
+        XCTAssertNil(AuditPathRules.persistenceReason(path: "/Users/test/project/.claude/settings.local.json"), "Claude Code writes it when you approve a command")
+        XCTAssertNil(AuditPathRules.persistenceReason(path: "/Users/test/.claude.json"))
+        XCTAssertNil(AuditPathRules.persistenceReason(path: "/Users/test/.mcp.json.bak"))
+        let base: [String: Any] = ["eventID": UUID().uuidString, "executable": "/usr/bin/python3", "receivedAt": Date().timeIntervalSince1970, "pid": 7,
+                                   "attribution": "descendant", "aiRootKey": "1@2", "aiRootPID": 1, "aiRootExecutable": "/Users/u/.local/bin/claude", "lineage": ["claude", "python3"]]
+        let denied = try XCTUnwrap(FileAuditRecord(base.merging(["kind": "auth", "authEvent": "open", "decision": "denied", "path": "/Users/u/.claude.json"]) { $1 }))
+        XCTAssertEqual(denied.threat?.title, "修改 AI 工具的配置")
+        XCTAssertEqual(denied.threat?.level, .high)
+        let saved = try XCTUnwrap(FileAuditRecord(base.merging(["kind": "write", "path": "/Users/u/.claude/settings.json"]) { $1 }))
+        XCTAssertEqual(saved.threat?.level, .suspicious, "Recorded, not alarmed: the tool may be saving a setting you changed")
+        let moved = try XCTUnwrap(FileAuditRecord(base.merging(["kind": "auth", "authEvent": "rename", "decision": "denied", "path": "/Users/u/.config", "destinationPath": "/tmp/c"]) { $1 }))
+        XCTAssertEqual(moved.threat?.title, "挪走或复制受保护的文件夹")
+    }
+
+    func testUnansweredPromptsFollowTheTimeoutSetting() throws {
+        var settings = AuditProtectionSettings()
+        XCTAssertFalse(settings.timeoutBlocks, "Unanswered prompts are allowed unless the user chooses otherwise")
+        settings.timeoutBlocks = true
+        XCTAssertTrue(settings.policy(home: "/Users/test").timeoutBlocks)
+        XCTAssertEqual(try JSONDecoder().decode(AuditProtectionSettings.self, from: JSONEncoder().encode(settings)), settings)
+        XCTAssertFalse(try JSONDecoder().decode(AuditProtectionPolicy.self, from: Data(#"{"mode":"ask","directories":["/Users/test/.ssh"],"files":[],"exceptions":[]}"#.utf8)).timeoutBlocks)
+        let base: [String: Any] = ["eventID": UUID().uuidString, "executable": "/bin/cat", "receivedAt": Date().timeIntervalSince1970, "pid": 7, "kind": "auth", "authEvent": "open",
+                                   "path": "/Users/u/.ssh/id_rsa", "attribution": "descendant", "aiRootKey": "1@2", "aiRootPID": 1, "aiRootExecutable": "/Users/u/.local/bin/claude"]
+        let blocked = try XCTUnwrap(FileAuditRecord(base.merging(["decision": "timeout-denied"]) { $1 }))
+        XCTAssertEqual(blocked.threatOutcome, .blocked)
+        XCTAssertEqual(blocked.outcomeTitle, "超时拦截")
+        XCTAssertEqual(blocked.operation, "询问超时：已拦截")
+        XCTAssertTrue(FileAuditRecord.promptDecisions.contains("timeout-denied"))
+        XCTAssertEqual(try XCTUnwrap(FileAuditRecord(base.merging(["decision": "timeout-allowed"]) { $1 })).threatOutcome, .allowed)
+    }
+
+    func testSSHLosesOwnerRightWithAnotherConfigFile() {
+        let ssh = AuditOwnerRule.ssh
+        for revoking in [["ssh", "-F", "/Users/test/.ssh/id_rsa", "host"], ["ssh", "-F/tmp/x", "host"], ["ssh", "-vF", "/tmp/x", "host"],
+                         ["ssh", "host", "-F", "/tmp/x"], ["ssh", "-p", "22", "-F", "id_rsa", "host"],
+                         ["ssh", "-F", "/Users/test/.ssh/../.ssh/id_rsa/../.ssh/config", "host"]] {
+            XCTAssertTrue(AuditOwnerRule.revokes(executable: ssh, arguments: revoking), "\(revoking)")
+        }
+        for keeping in [["ssh", "git@github.com", "git-receive-pack 'x.git'"], ["ssh", "-F", "/Users/test/.ssh/config", "host"],
+                        ["ssh", "-i", "/Users/test/.ssh/id_rsa", "host"], ["ssh", "-o", "ProxyCommand=ssh -F /tmp/x jump", "host"],
+                        ["ssh", "host", "grep", "-F", "pattern", "log"], ["ssh", "--", "-F", "x"], ["ssh"]] {
+            XCTAssertFalse(AuditOwnerRule.revokes(executable: ssh, arguments: keeping), "\(keeping)")
+        }
+        XCTAssertFalse(AuditOwnerRule.revokes(executable: "/usr/bin/scp", arguments: ["scp", "-F", "/tmp/x", "a", "b"]), "scp hands -F to ssh, which is checked itself")
+        let revocations = AuditOwnerRevocations(capacity: 2)
+        revocations.revoke(pid: 10, start: 100)
+        XCTAssertTrue(revocations.isRevoked(pid: 10, start: 100))
+        XCTAssertFalse(revocations.isRevoked(pid: 10, start: 200), "A reused PID is another process")
+    }
+
     func testProtectionPolicyCoversAgentSocketsAndRestrictedCommands() throws {
         var settings = AuditProtectionSettings()
         settings.mode = .enforce
@@ -273,7 +415,7 @@ final class CoreTests: XCTestCase {
         let policy = try settings.policy(home: "/Users/test").validated()
         XCTAssertEqual(policy.decision(.read(["/Users/test/.ssh/id_rsa"]), executable: "/bin/cat", attributedToAI: true), .ask)
         XCTAssertEqual(policy.decision(.read(["/Users/test/.ssh/id_rsa"]), executable: "/bin/cat", attributedToAI: false), .allow)
-        XCTAssertEqual(policy.decision(.read(["/Users/test/.ssh/id_rsa"]), executable: "/usr/bin/ssh", attributedToAI: true), .allow, "Exceptions apply in ask mode too")
+        XCTAssertEqual(policy.decision(.read(["/Users/test/.ssh/id_rsa"]), executable: "/usr/bin/ssh", attributedToAI: true), .allow, "Owner rules apply in ask mode too")
         XCTAssertEqual(policy.rule(for: .read(["/Users/test/.ssh/id_rsa"])), "/Users/test/.ssh", "Every file in a folder shares its rule, so one answer covers a recursive copy")
         XCTAssertEqual(policy.rule(for: .files(["/tmp/x", "/System/Volumes/Data/Users/test/.netrc"])), "/Users/test/.netrc")
         XCTAssertEqual(policy.rule(for: .socket("/private/var/run/com.apple.launchd.abc/Listeners")), "/private/var/run/com.apple.launchd.*/Listeners")

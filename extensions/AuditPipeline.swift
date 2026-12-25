@@ -45,6 +45,25 @@ final class AuditRepeatFilter {
     }
 }
 
+/// Processes that lost their owner right (see AuditOwnerRule.revokes), by PID and start time. Both survive exec, so
+/// the right stays revoked whichever pidversion the new image gets.
+final class AuditOwnerRevocations {
+    private let lock = NSLock()
+    private let capacity: Int
+    private var revoked: Set<String> = []
+    init(capacity: Int = 1024) { self.capacity = capacity }
+    /// ssh reads the file named by -F right after it starts, so forgetting old entries when full reopens nothing.
+    func revoke(pid: Int32, start: Int64) {
+        lock.lock(); defer { lock.unlock() }
+        if revoked.count >= capacity { revoked.removeAll(keepingCapacity: true) }
+        revoked.insert("\(pid)@\(start)")
+    }
+    func isRevoked(pid: Int32, start: Int64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return revoked.contains("\(pid)@\(start)")
+    }
+}
+
 /// Files that a download tool wrote inside an AI tree, so that executing one can be reported as one chain:
 /// downloaded → (made executable) → executed. Compiling and running one's own code is what coding agents do all
 /// day and is deliberately not tracked; only files that arrived through a network copy tool are.

@@ -78,7 +78,7 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
             let headline: String
             switch record.decision {
             case "user-allowed", "user-denied": continue
-            case "denied": headline = "已拦截 AI 危险操作"
+            case "denied", "timeout-denied": headline = "已拦截 AI 危险操作"
             case "timeout-allowed": headline = "AI 危险操作已超时放行"
             default:
                 guard threat.level == .high else { continue }
@@ -101,6 +101,17 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
             )) { error in
                 if let error { log("审计通知失败：\(error.localizedDescription)") }
             }
+        }
+    }
+
+    /// The stored protection settings did not carry this app's seal (see ProtectionSeal) and were reset.
+    func reportProtectionTampered() {
+        let content = UNMutableNotificationContent()
+        content.title = L10n.text("AI 防护设置被改动过")
+        content.body = L10n.text("有程序绕过 AI Lock 改写了防护设置或「总是允许」列表，已恢复默认。请到 AI 活动 › 设置检查一遍。")
+        content.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "ailock.protection.tampered", content: content, trigger: nil)) { error in
+            if let error { log("防护设置改动通知失败：\(error.localizedDescription)") }
         }
     }
 

@@ -53,6 +53,9 @@ let defaults = UserDefaults(suiteName: suite)!
 defer { defaults.removePersistentDomain(forName: suite) }
 let policyURL = root.appendingPathComponent("policy-history.sqlite3")
 let protected = AuditExtensionClient(historyURL: policyURL, defaults: defaults)
+var ownerAnswer = true
+var confirmations: [String] = []
+protected.confirmOwner = { reason, done in confirmations.append(reason); done(ownerAnswer) }
 precondition(protected.protection == AuditProtectionSettings() && protected.protection.mode == .ask, "New installs ask before protected access")
 precondition(protected.protectionStatus == "文件审计未连接；保护未生效")
 var settings = protected.protection
@@ -60,9 +63,28 @@ settings.mode = .observe; settings.exceptions = ["ssh"]
 protected.updateProtection(settings)
 precondition(protected.protection.mode == .ask && protected.protectionStatus == "例外程序必须是绝对路径", "Invalid policies must not be saved")
 settings.exceptions = ["/usr/bin/ssh"]
+ownerAnswer = false
+protected.updateProtection(settings)
+precondition(protected.protection.mode == .ask && protected.protectionStatus == "没有确认身份，防护设置未更改", "Weakening needs the owner")
+ownerAnswer = true
 protected.updateProtection(settings)
 precondition(protected.protectionStatus == "保护策略已保存；开始文件审计后生效")
 precondition(AuditExtensionClient(historyURL: policyURL, defaults: defaults).protection.mode == .observe)
+confirmations.removeAll()
+var stronger = protected.protection; stronger.mode = .enforce; stronger.exceptions = []
+protected.updateProtection(stronger)
+precondition(protected.protection.mode == .enforce && confirmations.isEmpty, "Strengthening asks nobody")
+precondition(AuditExtensionClient.weakens(settings, from: stronger) && !AuditExtensionClient.weakens(stronger, from: settings))
+var fewer = stronger; fewer.categories.removeLast()
+precondition(AuditExtensionClient.weakens(fewer, from: stronger), "Turning a category off is weakening")
+var blocking = stronger; blocking.timeoutBlocks = true
+precondition(AuditExtensionClient.weakens(stronger, from: blocking) && !AuditExtensionClient.weakens(blocking, from: stronger), "Allowing unanswered prompts again is weakening")
+// Settings rewritten behind the app's back (`defaults write`) are not trusted.
+defaults.set(try! JSONEncoder().encode(AuditProtectionSettings(mode: .off)), forKey: "audit.protection.v1")
+let reopenedPolicy = AuditExtensionClient(historyURL: policyURL, defaults: defaults)
+precondition(reopenedPolicy.settingsTampered && reopenedPolicy.protection == AuditProtectionSettings(), "Tampered settings fall back to the defaults")
+precondition(!AuditExtensionClient(historyURL: policyURL, defaults: defaults).settingsTampered, "The reset is sealed again")
+protected.updateProtection(settings)
 print("PASS: retention, JSON migration, review restore, private permissions, clear history, corrupt data, write failure and protection settings")
 
 // Security timeline: merges security records from any session, deduplicates by event ID, persists, trims to 7 days.
@@ -93,6 +115,10 @@ let prompt = AuditPrompt(["kind": "auth-prompt", "promptID": "p1", "respondBy": 
                           "authEvent": "open", "path": "/Users/test/.ssh/id_rsa", "executable": "/bin/cat", "receivedAt": Date().timeIntervalSince1970, "pid": 7,
                           "attribution": "descendant", "aiRootKey": "1@1", "aiRootExecutable": "/Users/test/.local/share/claude/versions/2.0.1", "lineage": ["2.0.1", "zsh", "cat"]])!
 precondition(prompt.application == "Claude Code" && prompt.threat.title == "访问你的 SSH 密钥")
+ownerAnswer = false
+protected.alwaysAllow(prompt)
+precondition(protected.alwaysAllowed.isEmpty, "Without the owner the request passes once and no rule is kept")
+ownerAnswer = true
 protected.alwaysAllow(prompt)
 precondition(protected.alwaysAllowed == [AuditAllowRule(tool: "Claude Code", rule: "/Users/test/.ssh", title: "访问你的 SSH 密钥")])
 protected.alwaysAllow(prompt)
@@ -101,6 +127,8 @@ let restarted = AuditExtensionClient(historyURL: policyURL, defaults: defaults)
 precondition(restarted.alwaysAllowed == protected.alwaysAllowed)
 restarted.removeAlwaysAllow(restarted.alwaysAllowed[0])
 precondition(AuditExtensionClient(historyURL: policyURL, defaults: defaults).alwaysAllowed.isEmpty)
+defaults.set(try! JSONEncoder().encode([AuditAllowRule(tool: "Claude Code", rule: "/Users/test/.ssh", title: "x")]), forKey: "audit.alwaysAllow.v1")
+precondition(AuditExtensionClient(historyURL: policyURL, defaults: defaults).alwaysAllowed.isEmpty, "A rule planted with defaults write is dropped")
 print("PASS: always-allow rules persist per AI tool and rule and can be withdrawn")
 
 // Upload command lines, as the extension sees them at exec.
@@ -152,7 +180,7 @@ precondition(withoutUploads.decision(.upload(exfiltration), executable: "/bin/zs
 let uploadsOnly = try AuditProtectionPolicy(mode: .ask, directories: [], files: [], exceptions: [], uploads: true).validated()
 precondition(uploadsOnly.uploads, "Uploads alone are a valid policy")
 let legacySettings = try JSONDecoder().decode(AuditProtectionSettings.self, from: Data(#"{"mode":"enforce","categories":["ssh"],"exceptions":[]}"#.utf8))
-precondition(legacySettings.categories == [.ssh, .uploadCommands] && legacySettings.mode == .enforce, "Older settings gain the new default category once")
+precondition(legacySettings.categories == [.ssh, .uploadCommands, .shellStartup, .agentConfiguration] && legacySettings.mode == .enforce, "Older settings gain the new default categories once")
 var optedOut = legacySettings; optedOut.categories = [.ssh]
 let reloaded = try JSONDecoder().decode(AuditProtectionSettings.self, from: JSONEncoder().encode(optedOut))
 precondition(reloaded.categories == [.ssh], "Turning it off sticks")

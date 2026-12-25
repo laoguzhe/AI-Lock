@@ -57,6 +57,8 @@ final class AuditPromptBroker {
     /// The AUTH client whose requests may still be held. Checked and enqueued under `lock`, so a request either
     /// reaches `queue` before `flush` drains it or is answered at once, never held for a client about to be deleted.
     private var activeClient: OpaquePointer?
+    /// What an unanswered request gets under the active policy; guarded by `lock`.
+    private var timeoutBlocks = false
     // Touched only on `queue`.
     private var prompts: [String: Prompt] = [:]
     private var byKey: [String: String] = [:]
@@ -64,7 +66,7 @@ final class AuditPromptBroker {
     var publish: ([String: Any], [String]) -> Void = { _, _ in }
 
     /// Call before subscribing a new AUTH client.
-    func activate(_ client: OpaquePointer) { lock.lock(); activeClient = client; lock.unlock() }
+    func activate(_ client: OpaquePointer, timeoutBlocks: Bool) { lock.lock(); activeClient = client; self.timeoutBlocks = timeoutBlocks; lock.unlock() }
 
     func remembered(_ key: String) -> Bool? { lock.lock(); defer { lock.unlock() }; return grants[key] }
 
@@ -72,10 +74,12 @@ final class AuditPromptBroker {
     func ask(client: OpaquePointer, message: UnsafePointer<es_message_t>, key: String, payload: [String: Any], paths: [String]) {
         lock.lock()
         let current = client == activeClient
+        let blocks = current && timeoutBlocks
+        let timeout = blocks ? "timeout-denied" : "timeout-allowed"
         guard current, let respondAt = Self.respondAt(deadline: message.pointee.deadline) else {
             lock.unlock()
-            respondProtection(client, message, allow: true)
-            publish(Self.outcome(payload, decision: "timeout-allowed", detail: current ? "系统截止时间过短，未弹出询问" : "保护策略已变更"), paths)
+            respondProtection(client, message, allow: !blocks)
+            publish(Self.outcome(payload, decision: timeout, detail: current ? "系统截止时间过短，未弹出询问" : "保护策略已变更"), paths)
             return
         }
         es_retain_message(message)
@@ -90,7 +94,7 @@ final class AuditPromptBroker {
             prompt.messages = [message]
             prompt.timer.setEventHandler { [weak self, weak prompt] in
                 guard let self, let prompt else { return }
-                self.finish(prompt, allow: true, decision: "timeout-allowed", detail: nil)
+                self.finish(prompt, allow: !blocks, decision: timeout, detail: nil)
             }
             prompt.timer.schedule(deadline: respondAt)
             prompt.timer.resume()
@@ -107,7 +111,7 @@ final class AuditPromptBroker {
 
     func answer(_ id: String, allow: Bool, remember: Bool, reply: @escaping (Bool, String) -> Void) {
         queue.async { [self] in
-            guard let prompt = prompts[id] else { reply(false, "请求已结束：已超时放行或策略已变更"); return }
+            guard let prompt = prompts[id] else { reply(false, "请求已结束：已超时处理或策略已变更"); return }
             if remember {
                 lock.lock()
                 if grants.count >= 512 { grants.removeAll() }
@@ -172,6 +176,7 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
     private let repeats = AuditRepeatFilter()
     private let behaviorRepeats = AuditRepeatFilter(window: 60, capacity: 4096)
     private let rememberedRepeats = AuditRepeatFilter(window: 60, capacity: 1024)
+    private let ownerRevocations = AuditOwnerRevocations()
     private let downloads = AuditDownloadTracker()
     let prompts = AuditPromptBroker()
     private var sessions: [UUID: AuditIPCSession] = [:]
@@ -331,7 +336,8 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
             case .off: reply(true, "敏感目录保护已关闭")
             case _ where client == nil: reply(true, "保护策略已保存；开始文件审计后生效")
             case .observe: reply(true, "演练已开启：只记录本应拦截的访问")
-            case .ask: reply(true, "询问已开启：AI 进程树访问受保护位置时先询问，超时放行并记录")
+            case .ask: reply(true, policy.timeoutBlocks ? "询问已开启：AI 进程树访问受保护位置时先询问，超时拦截并记录"
+                                                        : "询问已开启：AI 进程树访问受保护位置时先询问，超时放行并记录")
             case .enforce: reply(true, "拦截已开启：AI 进程树访问受保护位置将被拒绝")
             }
         }
@@ -554,9 +560,23 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
                 return fail("ES 保护范围设置失败；未启用拦截")
             }
         }
-        for file in effective.files {
+        for file in effective.files + effective.writeFiles + effective.toolConfigFiles {
             for volume in volumes where es_mute_path(created, volume + file, ES_MUTE_PATH_TYPE_TARGET_LITERAL) != ES_RETURN_SUCCESS {
                 return fail("ES 保护范围设置失败；未启用拦截")
+            }
+        }
+        // The prefixes above end in "/", so an event naming a protected folder itself, or a folder above one, would
+        // pass unseen: renaming or cloning ~/.ssh, ~/.config or the home folder moves or copies the keys inside.
+        // Folders above are selected for those two events only; files are created and renamed in them all the time.
+        // These selections and the ssh one below add to the rules above; one failing must not switch protection off.
+        var unselected: [String] = []
+        let folderEvents = [ES_EVENT_TYPE_AUTH_RENAME, ES_EVENT_TYPE_AUTH_CLONE, ES_EVENT_TYPE_AUTH_CREATE, ES_EVENT_TYPE_AUTH_LINK, ES_EVENT_TYPE_AUTH_COPYFILE]
+        let ancestorEvents = [ES_EVENT_TYPE_AUTH_RENAME, ES_EVENT_TYPE_AUTH_CLONE]
+        for (paths, events) in [(effective.protectedFolders, folderEvents), (effective.protectedAncestors, ancestorEvents)] {
+            for path in paths {
+                for volume in volumes where es_mute_path_events(created, volume + path, ES_MUTE_PATH_TYPE_TARGET_LITERAL, events, events.count) != ES_RETURN_SUCCESS {
+                    unselected.append(volume + path)
+                }
             }
         }
         // Commands live on the sealed system volume; sockets are matched by prefix because launchd randomises the directory.
@@ -577,6 +597,14 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
         if !effective.preferenceDomains.isEmpty, es_mute_path(created, AuditPreferenceCommand.executable, ES_MUTE_PATH_TYPE_TARGET_LITERAL) != ES_RETURN_SUCCESS {
             return fail("ES 保护范围设置失败；未启用拦截")
         }
+        // Every ssh start is checked for another configuration file; see AuditOwnerRule.revokes.
+        if effective.owners.contains(where: { $0.executables.contains(AuditOwnerRule.ssh) }) {
+            let execOnly = [ES_EVENT_TYPE_AUTH_EXEC]
+            if es_mute_path_events(created, AuditOwnerRule.ssh, ES_MUTE_PATH_TYPE_TARGET_LITERAL, execOnly, execOnly.count) != ES_RETURN_SUCCESS {
+                unselected.append(AuditOwnerRule.ssh)
+            }
+        }
+        if !unselected.isEmpty { log.error("Protection selections failed: \(unselected.joined(separator: ", "), privacy: .public)") }
         if effective.uploads {
             for executable in AuditUpload.systemExecutables where es_mute_path(created, executable, ES_MUTE_PATH_TYPE_TARGET_LITERAL) != ES_RETURN_SUCCESS {
                 return fail("ES 保护范围设置失败；未启用拦截")
@@ -588,7 +616,7 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
             }
         }
         if var token = AuditSystemProbe.selfAuditToken() { _ = es_mute_process(created, &token) }
-        prompts.activate(created)
+        prompts.activate(created, timeoutBlocks: effective.timeoutBlocks)
         var types = protectionEventTypes + (effective.processes.isEmpty ? [] : tamperEventTypes)
         guard es_subscribe(created, &types, UInt32(types.count)) == ES_RETURN_SUCCESS else { return fail("ES 保护订阅失败；未启用拦截") }
         protectionClient = created
@@ -605,8 +633,12 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
             respondProtection(client, message, allow: true); return
         }
         let facts = processFacts(authActor(message), version: message.pointee.version)
+        if message.pointee.event_type == ES_EVENT_TYPE_AUTH_EXEC { noteRevokedOwner(message) }
         let node = tree.resolve(facts)
-        let decision = policy.decision(target.request, executable: facts.executable, attributedToAI: node.root != nil)
+        // Events reach this handler in order, so an ssh's exec is seen before any file it opens.
+        let ownerRights = facts.platformBinary == true && !ownerRevocations.isRevoked(pid: facts.key.pid, start: facts.start)
+        let decision = policy.decision(target.request, executable: facts.executable, ownerRights: ownerRights, aiToolItself: node.kind == "self",
+                                       attributedToAI: node.root != nil)
         if decision != .ask { respondProtection(client, message, allow: decision != .deny) }
         guard decision != .allow else { return }
         let paths = target.request.paths
@@ -631,5 +663,13 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
         payload["decision"] = remembered ? "user-allowed" : "user-denied"
         payload["detail"] = "按本会话记住的选择"
         broadcast(payload, paths: paths)
+    }
+
+    private func noteRevokedOwner(_ message: UnsafePointer<es_message_t>) {
+        let target = message.pointee.event.exec.target
+        guard let exec = execEvent(message),
+              AuditOwnerRule.revokes(executable: tokenString(target.pointee.executable.pointee.path), arguments: execArguments(exec, limit: 64)) else { return }
+        let facts = processFacts(target, version: message.pointee.version)
+        ownerRevocations.revoke(pid: facts.key.pid, start: facts.start)
     }
 }

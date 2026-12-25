@@ -268,9 +268,13 @@ final class NetworkActivityRecorder: ObservableObject {
         case .block: outcome = Self.terminate(pid: prompt.pid, start: prompt.start) ? "你已拦截" : "未回答，程序已结束"
         case .allow: outcome = "你已放行"
         case .allowAlways:
-            AuditExtensionClient.shared.addAlwaysAllow(AuditAllowRule(tool: prompt.aiTool, rule: prompt.rule, title: Self.allowTitle))
-            outcome = "总是允许"
-            for queued in uploadPrompts where queued.aiTool == prompt.aiTool && queued.rule == prompt.rule { self.answer(queued, .allowAlways) }
+            let rule = AuditAllowRule(tool: prompt.aiTool, rule: prompt.rule, title: Self.allowTitle)
+            // Allowed now; the standing rule waits for the owner's confirmation.
+            outcome = AuditExtensionClient.shared.allowsAlways(tool: rule.tool, rule: rule.rule) ? "总是允许" : "你已放行"
+            AuditExtensionClient.shared.addAlwaysAllow(rule) { [weak self] in
+                guard let self else { return }
+                for queued in self.uploadPrompts where queued.aiTool == prompt.aiTool && queued.rule == prompt.rule { self.answer(queued, .allowAlways) }
+            }
         }
         ledger.update(burst: prompt.id, id: prompt.programID, outcome: outcome)
         dirty = true

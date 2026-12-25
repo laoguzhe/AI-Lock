@@ -1,6 +1,53 @@
 import Foundation
 import Combine
 import SQLite3
+import CryptoKit
+import LocalAuthentication
+import Security
+
+/// Touch ID, Apple Watch or the login password before protection is weakened: a program posting clicks for an AI
+/// cannot pass it. One success covers the next five minutes, the way sudo remembers a password.
+enum OwnerConfirmation {
+    private static var confirmedAt: Date?
+    static func confirm(_ reason: String, done: @escaping (Bool) -> Void) {
+        if let confirmedAt, Date().timeIntervalSince(confirmedAt) < 300 { done(true); return }
+        let context = LAContext()
+        var error: NSError?
+        // An account without a password has nothing to confirm with; locking its owner out would protect no one.
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else { done(true); return }
+        context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: L10n.text(reason)) { success, _ in
+            DispatchQueue.main.async {
+                if success { confirmedAt = Date() }
+                done(success)
+            }
+        }
+    }
+}
+
+/// Protection settings live in the app's preferences, which any program the user runs can rewrite with `defaults`.
+/// An HMAC under a key in the login keychain tells the app's own saves from anyone else's; another program reading
+/// the key makes macOS ask the user first.
+struct ProtectionSeal {
+    /// The key, and whether it was made just now, before anything was sealed. Nil when the keychain is unavailable.
+    let key: () -> (key: SymmetricKey, new: Bool)?
+    static let keychain = ProtectionSeal {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.laogu.ailock.protection-seal",
+                                    kSecAttrAccount as String: "hmac"]
+        var item: CFTypeRef?
+        let found = SecItemCopyMatching(query.merging([kSecReturnData as String: true]) { $1 } as CFDictionary, &item)
+        if found == errSecSuccess, let data = item as? Data, data.count == 32 { return (SymmetricKey(data: data), false) }
+        guard found == errSecItemNotFound else { return nil }
+        let made = SymmetricKey(size: .bits256)
+        guard SecItemAdd(query.merging([kSecValueData as String: made.withUnsafeBytes { Data($0) }]) { $1 } as CFDictionary, nil) == errSecSuccess else { return nil }
+        return (made, true)
+    }
+    /// Binaries other than the app, such as tests, keep one key per process and leave the keychain alone.
+    static let process: ProtectionSeal = {
+        let made = SymmetricKey(size: .bits256)
+        var first = true
+        return ProtectionSeal { defer { first = false }; return (made, first) }
+    }()
+}
 
 /// System-wide security events (logins, sudo, screen sharing, profiles, startup items, XProtect…) merged from
 /// every extension session and kept on disk for 7 days. Not tied to the AI focus of the file audit.
@@ -423,6 +470,8 @@ final class AuditExtensionClient: ObservableObject {
     struct Summary: Equatable {
         var aiSensitive = 0
         var denied = 0
+        /// Requests allowed because nobody answered in time, until the user has looked at them.
+        var unreviewedTimeouts = 0
         var executables: [String] = []
     }
     @Published private(set) var summary = Summary()
@@ -434,8 +483,13 @@ final class AuditExtensionClient: ObservableObject {
     /// "Ask" mode requests waiting for an answer, oldest first; the extension answers on its own at `respondBy`.
     @Published private(set) var prompts: [AuditPrompt] = []
     @Published private(set) var alwaysAllowed: [AuditAllowRule] = []
+    /// Set at launch when the stored settings were rewritten by something other than this app; they are reset.
+    @Published private(set) var settingsTampered = false
+    /// Asks the person at the Mac before protection is weakened. Tests answer for them.
+    var confirmOwner: (_ reason: String, _ done: @escaping (Bool) -> Void) -> Void = OwnerConfirmation.confirm
     private static let protectionKey = "audit.protection.v1"
     private static let alwaysAllowKey = "audit.alwaysAllow.v1"
+    private let sealKey: SymmetricKey?
     private let historyQueue = DispatchQueue(label: "com.laogu.ailock.audit-history")
     /// Touched only on `historyQueue` once `init` has loaded it.
     private let history: AuditHistoryStore
@@ -443,12 +497,31 @@ final class AuditExtensionClient: ObservableObject {
     private var clearedAt: Date?
     private var persistScheduled = false
     init(historyURL: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("AILock/file-audit-history.sqlite3"),
-         defaults: UserDefaults = .standard) {
+         defaults: UserDefaults = .standard, seal: ProtectionSeal? = nil) {
         history = AuditHistoryStore(url: historyURL)
         self.defaults = defaults
-        protection = defaults.data(forKey: Self.protectionKey).flatMap { try? JSONDecoder().decode(AuditProtectionSettings.self, from: $0) } ?? AuditProtectionSettings()
-        alwaysAllowed = defaults.data(forKey: Self.alwaysAllowKey).flatMap { try? JSONDecoder().decode([AuditAllowRule].self, from: $0) } ?? []
+        let sealed = (seal ?? (Bundle.main.bundleIdentifier == "com.laogu.ailock" ? .keychain : .process)).key()
+        var tampered = false
+        // Settings saved before sealing existed are taken as they are, once, and sealed.
+        func verified(_ key: String) -> Data? {
+            guard let data = defaults.data(forKey: key) else { return nil }
+            guard let sealed, !sealed.new else { return data }
+            guard let mac = defaults.data(forKey: key + ".seal"), HMAC<SHA256>.isValidAuthenticationCode(mac, authenticating: data, using: sealed.key) else {
+                tampered = true; return nil
+            }
+            return data
+        }
+        protection = verified(Self.protectionKey).flatMap { try? JSONDecoder().decode(AuditProtectionSettings.self, from: $0) } ?? AuditProtectionSettings()
+        alwaysAllowed = verified(Self.alwaysAllowKey).flatMap { try? JSONDecoder().decode([AuditAllowRule].self, from: $0) } ?? []
+        sealKey = sealed?.key
+        settingsTampered = tampered
         protectionStatus = protection.mode == .off ? "敏感目录保护未启用" : "文件审计未连接；保护未生效"
+        let unsealed = sealed?.new == true && (defaults.data(forKey: Self.protectionKey) != nil || defaults.data(forKey: Self.alwaysAllowKey) != nil)
+        if tampered || unsealed {
+            store(try? JSONEncoder().encode(protection), forKey: Self.protectionKey)
+            store(try? JSONEncoder().encode(alwaysAllowed), forKey: Self.alwaysAllowKey)
+        }
+        if tampered { protectionStatus = "保护设置被其他程序改动过，已恢复默认；请检查设置" }
         do {
             if let stored = try history.load() {
                 events = AuditRetention.trim(stored.events, limit: Self.eventLimit)
@@ -481,6 +554,7 @@ final class AuditExtensionClient: ObservableObject {
         for record in events {
             if record.isAI && record.sensitiveReason != nil { next.aiSensitive += 1 }
             if record.decision == "denied" { next.denied += 1 }
+            if record.decision == "timeout-allowed" && !reviewed.contains(record.id) { next.unreviewedTimeouts += 1 }
             executables.insert(record.executable)
         }
         next.executables = executables.sorted()
@@ -489,6 +563,10 @@ final class AuditExtensionClient: ObservableObject {
     }
     func clearHistory() { clearedAt = Date(); events = []; network = []; pendingFiles = []; pendingNetwork = []; correlated = []; gaps = []; reviewed = []; filtered = 0; pendingFiltered = 0; summarize(); persist() }
     func markReviewed(_ record: FileAuditRecord) { reviewed.insert(record.id); summarize(); persist() }
+    func markTimeoutsReviewed() {
+        reviewed.formUnion(events.lazy.filter { $0.decision == "timeout-allowed" }.map(\.id))
+        summarize(); persist()
+    }
     /// Bursts of extension events are written at most every few seconds instead of once per fetch.
     private func schedulePersist() {
         guard !persistScheduled else { return }
@@ -515,10 +593,28 @@ final class AuditExtensionClient: ObservableObject {
     private static var appBundle: String { FilesystemPath.canonical(Bundle.main.bundleURL).path }
     func updateProtection(_ settings: AuditProtectionSettings) {
         do { _ = try settings.policy(home: Self.home, appBundle: Self.appBundle).validated() } catch { protectionStatus = error.localizedDescription; return }
+        guard Self.weakens(settings, from: protection) else { applyProtection(settings); return }
+        confirmOwner("降低 AI 防护") { [weak self] confirmed in
+            guard let self else { return }
+            if confirmed { self.applyProtection(settings) } else { self.protectionStatus = "没有确认身份，防护设置未更改" }
+        }
+    }
+    /// A milder mode, a category turned off or a new exception. Asking is milder than blocking: an unanswered prompt is allowed.
+    static func weakens(_ next: AuditProtectionSettings, from current: AuditProtectionSettings) -> Bool {
+        let strength: [AuditProtectionMode: Int] = [.enforce: 3, .ask: 2, .observe: 1, .off: 0]
+        return strength[next.mode, default: 0] < strength[current.mode, default: 0] || !Set(current.categories).isSubset(of: next.categories)
+            || !Set(next.exceptions).isSubset(of: current.exceptions) || (current.timeoutBlocks && !next.timeoutBlocks)
+    }
+    private func applyProtection(_ settings: AuditProtectionSettings) {
         protection = settings
-        if let data = try? JSONEncoder().encode(settings) { defaults.set(data, forKey: Self.protectionKey) }
+        store(try? JSONEncoder().encode(settings), forKey: Self.protectionKey)
         if active { sendProtection() }
         else { protectionStatus = settings.mode == .off ? "敏感目录保护未启用" : "保护策略已保存；开始文件审计后生效" }
+    }
+    private func store(_ data: Data?, forKey key: String) {
+        guard let data else { return }
+        defaults.set(data, forKey: key)
+        if let sealKey { defaults.set(Data(HMAC<SHA256>.authenticationCode(for: data, using: sealKey)), forKey: key + ".seal") }
     }
     private func sendProtection() {
         guard let connection, let data = try? JSONEncoder().encode(protection.policy(home: Self.home, appBundle: Self.appBundle)) else { return }
@@ -538,12 +634,15 @@ final class AuditExtensionClient: ObservableObject {
         proxy.answerPrompt(prompt.id, allow: allow, remember: remember) { _, _ in }
     }
 
-    /// Allows this request and every later one from the same AI tool under the same rule, across restarts. Queued
-    /// requests that the new rule covers are answered too.
+    /// Allows this request now, like 放行; the standing rule for later requests from the same AI tool under the same
+    /// rule is kept only once the owner confirms, so a program clicking the button gets one request through, not all.
+    /// Queued requests that the new rule covers are answered too.
     func alwaysAllow(_ prompt: AuditPrompt) {
-        let rule = AuditAllowRule(tool: prompt.application, rule: prompt.rule, title: prompt.threat.title)
-        if !alwaysAllowed.contains(rule) { alwaysAllowed.append(rule); saveAlwaysAllowed() }
-        for queued in [prompt] + prompts.filter({ $0.id != prompt.id }) where allowsAlways(queued) { answer(queued, allow: true, remember: true) }
+        answer(prompt, allow: true, remember: true)
+        addAlwaysAllow(AuditAllowRule(tool: prompt.application, rule: prompt.rule, title: prompt.threat.title)) { [weak self] in
+            guard let self else { return }
+            for queued in self.prompts where self.allowsAlways(queued) { self.answer(queued, allow: true, remember: true) }
+        }
     }
 
     func removeAlwaysAllow(_ rule: AuditAllowRule) {
@@ -571,13 +670,16 @@ final class AuditExtensionClient: ObservableObject {
         alwaysAllowed.contains { $0.tool == tool && $0.rule == rule }
     }
 
-    func addAlwaysAllow(_ rule: AuditAllowRule) {
-        if !alwaysAllowed.contains(rule) { alwaysAllowed.append(rule); saveAlwaysAllowed() }
+    func addAlwaysAllow(_ rule: AuditAllowRule, then added: @escaping () -> Void = {}) {
+        guard !alwaysAllowed.contains(rule) else { added(); return }
+        confirmOwner("总是允许这类 AI 操作") { [weak self] confirmed in
+            guard let self, confirmed, !self.alwaysAllowed.contains(rule) else { return }
+            self.alwaysAllowed.append(rule); self.saveAlwaysAllowed()
+            added()
+        }
     }
 
-    private func saveAlwaysAllowed() {
-        if let data = try? JSONEncoder().encode(alwaysAllowed) { defaults.set(data, forKey: Self.alwaysAllowKey) }
-    }
+    private func saveAlwaysAllowed() { store(try? JSONEncoder().encode(alwaysAllowed), forKey: Self.alwaysAllowKey) }
 
     // MARK: Connection
 

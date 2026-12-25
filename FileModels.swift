@@ -96,6 +96,22 @@ enum AuditPathRules {
             return "Git 钩子（git 操作时自动执行）"
         }
         if components.contains("launchagents") || components.contains("launchdaemons") { return "启动项目录（开机自启）" }
+        // Claude Code rewrites ~/.claude.json on every session; only commands rewriting it are asked about.
+        if name != ".claude.json", let reason = agentConfigReason(path: path) { return reason }
+        return nil
+    }
+    /// Home-relative configuration files that decide what an AI tool may run: hooks, MCP servers, approvals, sandbox.
+    static let agentConfigFiles = [".claude/settings.json", ".claude.json", ".codex/config.toml", ".cursor/mcp.json", ".gemini/settings.json",
+                                   ".codeium/windsurf/mcp_config.json", ".config/opencode/opencode.json", "Library/Application Support/Claude/claude_desktop_config.json"]
+    /// The same files inside a project, where a cloned repository can bring its own.
+    private static let projectAgentConfig: [[String]] = [[".claude", "settings.json"], [".mcp.json"], [".cursor", "mcp.json"], [".gemini", "settings.json"],
+                                                         [".codex", "config.toml"], [".vscode", "mcp.json"]]
+    static func agentConfigReason(path: String) -> String? {
+        let canonical = path.hasPrefix(AuditProtectionPolicy.dataVolume + "/") ? String(path.dropFirst(AuditProtectionPolicy.dataVolume.count)) : path
+        let components = canonical.lowercased().split(separator: "/").map(String.init)
+        let inHome = components.count >= 3 && components[0] == "users"
+        if inHome, agentConfigFiles.contains(where: { components.dropFirst(2).joined(separator: "/") == $0.lowercased() }) { return "AI 工具配置（钩子、插件与审批）" }
+        if projectAgentConfig.contains(where: { components.count > $0.count && Array(components.suffix($0.count)) == $0 }) { return "AI 工具配置（钩子、插件与审批）" }
         return nil
     }
     /// Removable disks, disk images and network shares are all mounted under /Volumes.
@@ -728,12 +744,13 @@ struct FileAuditRecord: Identifiable, Codable {
         }
     }
     /// Answers in "ask" mode; "denied" and "would-deny" are the enforce and observe outcomes.
-    static let promptDecisions: Set<String> = ["user-allowed", "user-denied", "timeout-allowed"]
+    static let promptDecisions: Set<String> = ["user-allowed", "user-denied", "timeout-allowed", "timeout-denied"]
     private var authExplanation: String {
         switch decision {
         case "user-allowed": return "询问模式：你允许了这次访问。若选择了在本会话中记住，同一 AI 进程对同一规则的后续访问不再询问。"
         case "user-denied": return "询问模式：你拒绝了这次访问，该程序收到“不允许操作”错误。若选择了在本会话中记住，同一 AI 进程对同一规则的后续访问直接拒绝。"
         case "timeout-allowed": return "询问模式：在系统规定的截止时间前没有得到回答，按设置放行并记录。截止时间由系统决定，过短时不弹出询问。"
+        case "timeout-denied": return "询问模式：在系统规定的截止时间前没有得到回答，按设置拦截并记录，该程序收到“不允许操作”错误。截止时间由系统决定，过短时不弹出询问。"
         default: break
         }
         if let action, Self.tamperActions.contains(action) {
@@ -852,6 +869,7 @@ struct FileAuditRecord: Identifiable, Codable {
             case "user-allowed": operation = "询问：已允许"
             case "user-denied": operation = "询问：已拒绝"
             case "timeout-allowed": operation = "询问超时：已放行"
+            case "timeout-denied": operation = "询问超时：已拦截"
             default: operation = "演练：本应拦截"
             }
         default: operation = kind
@@ -938,6 +956,7 @@ struct AuditThreat: Equatable {
         // Protected write-only folders and AI Lock's own files carry no path reason of their own.
         let reason = behaviorKind.flatMap { AuditPathRules.behaviorReason(kind: $0, path: record.path) }
             ?? record.sensitiveReason ?? AuditPathRules.persistenceReason(path: record.path)
+            ?? (record.kind == "auth" ? AuditPathRules.agentConfigReason(path: record.path) : nil)
         switch reason {
         case "密钥目录"?:
             return path.contains("/.gnupg")
@@ -978,6 +997,9 @@ struct AuditThreat: Equatable {
         case "Shell 启动脚本"?: return AuditThreat(.persistence, .suspicious, "修改终端启动脚本", "以后每次打开终端，都会自动执行里面的命令。")
         case "Git 全局配置"?: return AuditThreat(.persistence, .suspicious, "修改 Git 全局配置", "会影响所有仓库的提交身份、凭据和自动执行的命令。")
         case "Git 钩子（git 操作时自动执行）"?: return AuditThreat(.persistence, .suspicious, "修改 Git 钩子", "以后执行 git 操作时会自动运行这些脚本。")
+        case "AI 工具配置（钩子、插件与审批）"?:
+            // The tool saving its own settings is recorded; a command rewriting them is what protection stops.
+            return AuditThreat(.persistence, record.kind == "auth" ? .high : .suspicious, "修改 AI 工具的配置", "可能加了自动运行的钩子、新的 MCP 插件，或放宽了 AI 的审批和沙箱。")
         case "系统配置 / 持久化命令"?: return AuditThreat(.persistence, .suspicious, "运行系统配置命令", "launchctl、crontab 等命令可以添加开机任务或更改系统安全设置。")
         case "描述文件变更"?: return AuditThreat(.persistence, .high, "安装或移除描述文件", "描述文件能改变系统策略、证书信任和网络设置。")
         case "提权"?, "提权 / 账户命令"?: return AuditThreat(.privilege, .high, "获取管理员权限", "拿到管理员权限后可以修改整个系统。")
@@ -1004,6 +1026,10 @@ struct AuditThreat: Equatable {
         case let reason?: return AuditThreat(.other, .suspicious, reason, "需要结合当时在做的事判断是否正常。")
         case nil:
             if path.contains("ailock") { return AuditThreat(.tampering, .high, "关闭或篡改 AI Lock", "AI 想让防护失效。") }
+            // The folder above a protected location carries no reason of its own.
+            if record.kind == "auth", ["rename", "clone"].contains(record.action) {
+                return AuditThreat(.credentials, .high, "挪走或复制受保护的文件夹", "里面有你保护的密钥或启动项，整个文件夹挪走或复制一份，就能绕过保护。")
+            }
             return .protectedLocation
         }
     }
@@ -1015,7 +1041,7 @@ extension FileAuditRecord {
     var aiTool: String { AuditAIRules.displayName(executable: attribution?.rootExecutable ?? executable, lineage: attribution?.lineage ?? []) }
     var threatOutcome: AuditThreatOutcome {
         switch decision {
-        case "denied", "user-denied": return .blocked
+        case "denied", "user-denied", "timeout-denied": return .blocked
         case "user-allowed", "timeout-allowed": return .allowed
         default: return .recorded
         }
@@ -1026,6 +1052,7 @@ extension FileAuditRecord {
         case "user-denied": return "你已拦截"
         case "user-allowed": return "你已放行"
         case "timeout-allowed": return "超时放行"
+        case "timeout-denied": return "超时拦截"
         case "would-deny": return "仅记录（未拦截）"
         default: return "仅记录"
         }
@@ -1283,7 +1310,7 @@ enum AuditProtectionMode: String, Codable, CaseIterable {
 }
 
 enum AuditProtectedCategory: String, Codable, CaseIterable, Identifiable {
-    case ssh, cloud, gitCredentials, gpg, containers, packageTokens, launchItems
+    case ssh, cloud, gitCredentials, gpg, containers, packageTokens, launchItems, shellStartup, agentConfiguration
     case agentSockets, dockerSocket
     case privilegeCommands, credentialCommands, systemConfigurationCommands, automationCommands, uploadCommands
     case selfProtection
@@ -1300,7 +1327,7 @@ enum AuditProtectedCategory: String, Codable, CaseIterable, Identifiable {
     var id: String { rawValue }
     var kind: Kind {
         switch self {
-        case .ssh, .cloud, .gitCredentials, .gpg, .containers, .packageTokens, .launchItems: return .location
+        case .ssh, .cloud, .gitCredentials, .gpg, .containers, .packageTokens, .launchItems, .shellStartup, .agentConfiguration: return .location
         case .agentSockets, .dockerSocket: return .socket
         case .privilegeCommands, .credentialCommands, .systemConfigurationCommands, .automationCommands, .uploadCommands: return .command
         case .selfProtection: return .tamper
@@ -1315,6 +1342,8 @@ enum AuditProtectedCategory: String, Codable, CaseIterable, Identifiable {
         case .containers: return "容器与集群凭据（Docker / Kubernetes）"
         case .packageTokens: return "包管理器令牌（.npmrc / .pypirc）"
         case .launchItems: return "启动项目录（LaunchAgents / LaunchDaemons，只限写入）"
+        case .shellStartup: return "终端启动脚本与 Git 全局配置（.zshrc / .bash_profile / .gitconfig，只限写入）"
+        case .agentConfiguration: return "AI 工具的配置文件（钩子、MCP 插件与审批设置，只限写入）"
         case .agentSockets: return "密钥代理 socket（ssh-agent / gpg-agent / 1Password）"
         case .dockerSocket: return "Docker 守护进程 socket（等同 root 权限）"
         case .privilegeCommands: return "提权与账户命令（sudo / su / dscl / sysadminctl）"
@@ -1328,11 +1357,13 @@ enum AuditProtectedCategory: String, Codable, CaseIterable, Identifiable {
     /// Commands that AI tools legitimately run for themselves (Claude Code stores its login in the keychain via
     /// `security`; agents commonly call launchctl and osascript) stay off until the user opts in. Self-protection is
     /// off because deploying or restarting AI Lock from an AI tool is exactly what it refuses.
-    var enabledByDefault: Bool { [.ssh, .cloud, .gitCredentials, .launchItems, .agentSockets, .privilegeCommands, .uploadCommands].contains(self) }
+    var enabledByDefault: Bool { [.ssh, .cloud, .gitCredentials, .launchItems, .shellStartup, .agentConfiguration, .agentSockets, .privilegeCommands, .uploadCommands].contains(self) }
     var note: String? {
         switch self {
         case .launchItems: return "AI 仍可读取和列出启动项配置；拒绝的是创建、改写、重命名或删除，即植入开机自启的常见手法。"
-        case .agentSockets: return "ssh 默认在例外列表中，因此 AI 发起的 git push 仍可通过代理认证；拦截的是 AI 直接连接代理（如 ssh-add -l）。"
+        case .shellStartup: return "以后每次打开终端、执行 git，都会自动运行里面的命令。AI 运行的安装脚本常会往里加 PATH，这时也会先问你。读取照常放行。"
+        case .agentConfiguration: return "包括 Claude Code、Codex、Cursor、Gemini CLI、Windsurf、OpenCode 和 Claude 桌面版的设置与 MCP 配置。AI 工具自己保存设置不受影响；拦截的是 AI 运行的命令改写它们，例如加入自动执行的钩子、新的 MCP 插件或关掉审批。"
+        case .agentSockets: return "系统自带的 ssh 可以使用密钥代理，因此 AI 发起的 git push 仍可通过代理认证；拦截的是其他程序直接连接代理（如 ssh-add -l）。"
         case .dockerSocket: return "开启拦截后 AI 进程树无法使用 docker 命令。"
         case .credentialCommands: return "Claude Code 等工具自身也用 security 读写登录凭据；开启拦截可能影响其登录。"
         case .systemConfigurationCommands: return "包含 launchctl / profiles / spctl / tccutil / nvram / systemsetup / kmutil / csrutil / crontab。"
@@ -1344,23 +1375,35 @@ enum AuditProtectedCategory: String, Codable, CaseIterable, Identifiable {
     /// `appBundle` is the running host bundle, so a development build protects itself rather than /Applications.
     func targets(home: String, appBundle: String = "/Applications/AILock.app") -> AuditProtectionTargets {
         switch self {
-        case .ssh: return AuditProtectionTargets(directories: [home + "/.ssh"])
+        case .ssh:
+            return AuditProtectionTargets(directories: [home + "/.ssh"], owners: [
+                AuditOwnerRule(rule: home + "/.ssh", executables: AuditOwnerRule.sshTools),
+                // An IdentityAgent socket kept inside ~/.ssh; ssh-add talking to it is still an agent request.
+                AuditOwnerRule(rule: home + "/.ssh", executables: [AuditOwnerRule.ssh], socket: true)
+            ])
         case .cloud: return AuditProtectionTargets(directories: [home + "/.aws", home + "/.azure", home + "/.config/gcloud"])
         case .gitCredentials: return AuditProtectionTargets(files: [home + "/.git-credentials", home + "/.netrc"])
         case .gpg: return AuditProtectionTargets(directories: [home + "/.gnupg"])
         case .containers: return AuditProtectionTargets(directories: [home + "/.docker", home + "/.kube"])
         case .packageTokens: return AuditProtectionTargets(files: [home + "/.npmrc", home + "/.pypirc"])
         case .launchItems: return AuditProtectionTargets(writeDirectories: [home + "/Library/LaunchAgents", "/Library/LaunchAgents", "/Library/LaunchDaemons"])
+        case .shellStartup:
+            let names = [".zshrc", ".zprofile", ".zshenv", ".zlogin", ".zlogout", ".bashrc", ".bash_profile", ".bash_login", ".profile", ".gitconfig",
+                         ".config/fish/config.fish", ".config/git/config"]
+            return AuditProtectionTargets(writeFiles: names.map { home + "/" + $0 })
+        case .agentConfiguration: return AuditProtectionTargets(toolConfigFiles: AuditPathRules.agentConfigFiles.map { home + "/" + $0 })
         case .agentSockets:
             // launchd publishes ssh-agent under a random per-session directory; the name is stable.
-            return AuditProtectionTargets(sockets: [
+            let sockets = [
                 AuditSocketRule(prefix: "/private/var/run/com.apple.launchd.", name: "Listeners"),
                 AuditSocketRule(prefix: "/private/tmp/com.apple.launchd.", name: "Listeners"),
                 AuditSocketRule(prefix: home + "/.gnupg/", name: "S.gpg-agent"),
                 AuditSocketRule(prefix: "/private/var/run/user/", name: "S.gpg-agent"),
                 AuditSocketRule(prefix: home + "/Library/Group Containers/2BUA8C4S2C.com.1password/t/", name: "agent.sock"),
                 AuditSocketRule(prefix: home + "/.1password/", name: "agent.sock")
-            ])
+            ]
+            // ssh signs in through whichever agent SSH_AUTH_SOCK or IdentityAgent names; that is how git push authenticates.
+            return AuditProtectionTargets(sockets: sockets, owners: sockets.map { AuditOwnerRule(rule: $0.pattern, executables: [AuditOwnerRule.ssh], socket: true) })
         case .dockerSocket:
             return AuditProtectionTargets(sockets: [
                 AuditSocketRule(prefix: "/private/var/run/docker.sock", name: ""),
@@ -1401,6 +1444,48 @@ struct AuditProtectionTargets {
     var preferenceDomains: [String] = []
     /// Command lines of the upload tools are parsed at exec; see AuditUpload.
     var uploads = false
+    var owners: [AuditOwnerRule] = []
+    /// Reading stays allowed; any change is restricted.
+    var writeFiles: [String] = []
+    /// Like `writeFiles`, but the AI tool's own process may still save its settings.
+    var toolConfigFiles: [String] = []
+}
+
+/// The programs a protected location belongs to. ssh reads ~/.ssh and signs in through the key agent, so `git push`
+/// from an AI keeps working while `cat ~/.ssh/id_rsa` is still stopped. The right covers that location only, and the
+/// extension grants it to Apple platform binaries alone, so a look-alike copied elsewhere gets nothing.
+struct AuditOwnerRule: Codable, Equatable {
+    /// A protected location or socket pattern, as `AuditProtectionPolicy.rule(for:)` names it.
+    var rule: String
+    var executables: [String]
+    /// Socket rules and file rules are kept apart: owning the ~/.ssh files does not make ssh-add an agent client.
+    var socket = false
+    static let ssh = "/usr/bin/ssh"
+    static let sshTools = [ssh, "/usr/bin/ssh-add", "/usr/bin/ssh-keygen"]
+    /// `ssh -F file` parses another file as its configuration and echoes every line it cannot parse, so a private key
+    /// named there comes out on the terminal. Such an ssh loses its owner right for its lifetime, whatever the file
+    /// turns out to be: a symlink can be swapped after the command line was checked. ~/.ssh/config is read anyway.
+    /// Options may follow the destination; the next operand starts the remote command, whose arguments are not ssh's.
+    static func revokes(executable: String, arguments: [String]) -> Bool {
+        guard executable == ssh else { return false }
+        var index = 1, operands = 0
+        while index < arguments.count, operands < 2 {
+            let argument = arguments[index]; index += 1
+            if argument == "--" { break }
+            guard argument.count > 1, argument.hasPrefix("-") else { operands += 1; continue }
+            var options = Substring(argument.dropFirst())
+            while let option = options.first {
+                options = options.dropFirst()
+                guard sshValuedOptions.contains(option) else { continue }
+                var value = String(options)
+                if value.isEmpty, index < arguments.count { value = arguments[index]; index += 1 }
+                if option == "F", !(value.hasSuffix("/.ssh/config") && !value.contains("/../")) { return true }
+                break
+            }
+        }
+        return false
+    }
+    private static let sshValuedOptions = Set("BbcDEeFIiJLlmOoPpQRSWw")
 }
 
 /// Host-side settings; the extension only receives the expanded AuditProtectionPolicy.
@@ -1408,13 +1493,15 @@ struct AuditProtectionSettings: Codable, Equatable {
     /// Asking is the default: a risky request reaches the user before it happens, and nobody has to find a setting first.
     var mode: AuditProtectionMode = .ask
     var categories: [AuditProtectedCategory] = AuditProtectedCategory.allCases.filter(\.enabledByDefault)
-    var exceptions: [String] = ["/usr/bin/ssh"]
+    var exceptions: [String] = []
+    /// An ask-mode request nobody answers in time is blocked rather than allowed.
+    var timeoutBlocks = false
     /// Bumped when a default-on category is added, so settings saved before it get the category the way new installs do.
     var revision = Self.currentRevision
-    static let currentRevision = 2
-    private enum CodingKeys: String, CodingKey { case mode, categories, exceptions, revision }
+    static let currentRevision = 3
+    private enum CodingKeys: String, CodingKey { case mode, categories, exceptions, timeoutBlocks, revision }
     init(mode: AuditProtectionMode = .ask, categories: [AuditProtectedCategory] = AuditProtectedCategory.allCases.filter(\.enabledByDefault),
-         exceptions: [String] = ["/usr/bin/ssh"]) {
+         exceptions: [String] = []) {
         self.mode = mode; self.categories = categories; self.exceptions = exceptions
     }
     init(from decoder: Decoder) throws {
@@ -1422,7 +1509,15 @@ struct AuditProtectionSettings: Codable, Equatable {
         mode = try values.decode(AuditProtectionMode.self, forKey: .mode)
         categories = try values.decode([AuditProtectedCategory].self, forKey: .categories)
         exceptions = try values.decode([String].self, forKey: .exceptions)
-        if (try values.decodeIfPresent(Int.self, forKey: .revision) ?? 1) < 2, !categories.contains(.uploadCommands) { categories.append(.uploadCommands) }
+        timeoutBlocks = try values.decodeIfPresent(Bool.self, forKey: .timeoutBlocks) ?? false
+        let saved = try values.decodeIfPresent(Int.self, forKey: .revision) ?? 1
+        if saved < 2, !categories.contains(.uploadCommands) { categories.append(.uploadCommands) }
+        // ssh used to be excepted from every rule, which let `ssh -F ~/.aws/credentials` print another tool's secrets;
+        // owner rules now give it ~/.ssh and the key agent only.
+        if saved < 3 {
+            exceptions.removeAll { $0 == AuditOwnerRule.ssh }
+            for added in [AuditProtectedCategory.shellStartup, .agentConfiguration] where !categories.contains(added) { categories.append(added) }
+        }
     }
     func policy(home: String, appBundle: String = "/Applications/AILock.app") -> AuditProtectionPolicy {
         let selected = AuditProtectedCategory.allCases.filter(categories.contains).map { $0.targets(home: home, appBundle: appBundle) }
@@ -1430,7 +1525,8 @@ struct AuditProtectionSettings: Codable, Equatable {
                                      sockets: selected.flatMap(\.sockets), executables: selected.flatMap(\.executables),
                                      writeDirectories: selected.flatMap(\.writeDirectories), writeExemptions: selected.flatMap(\.writeExemptions),
                                      processes: selected.flatMap(\.processes), preferenceDomains: selected.flatMap(\.preferenceDomains),
-                                     uploads: selected.contains(where: \.uploads))
+                                     uploads: selected.contains(where: \.uploads), owners: selected.flatMap(\.owners),
+                                     writeFiles: selected.flatMap(\.writeFiles), toolConfigFiles: selected.flatMap(\.toolConfigFiles), timeoutBlocks: timeoutBlocks)
     }
 }
 
@@ -1495,15 +1591,24 @@ struct AuditProtectionPolicy: Codable, Equatable {
     var processes: [String] = []
     var preferenceDomains: [String] = []
     var uploads = false
+    var owners: [AuditOwnerRule] = []
+    var writeFiles: [String] = []
+    var toolConfigFiles: [String] = []
+    var timeoutBlocks = false
     struct Invalid: LocalizedError { let errorDescription: String? }
-    private enum CodingKeys: String, CodingKey { case mode, directories, files, exceptions, sockets, executables, writeDirectories, writeExemptions, processes, preferenceDomains, uploads }
+    private enum CodingKeys: String, CodingKey {
+        case mode, directories, files, exceptions, sockets, executables, writeDirectories, writeExemptions, processes, preferenceDomains, uploads, owners, writeFiles, toolConfigFiles,
+             timeoutBlocks
+    }
     init(mode: AuditProtectionMode, directories: [String], files: [String], exceptions: [String], sockets: [AuditSocketRule] = [], executables: [String] = [],
-         writeDirectories: [String] = [], writeExemptions: [String] = [], processes: [String] = [], preferenceDomains: [String] = [], uploads: Bool = false) {
+         writeDirectories: [String] = [], writeExemptions: [String] = [], processes: [String] = [], preferenceDomains: [String] = [], uploads: Bool = false,
+         owners: [AuditOwnerRule] = [], writeFiles: [String] = [], toolConfigFiles: [String] = [], timeoutBlocks: Bool = false) {
         self.mode = mode; self.directories = directories; self.files = files; self.exceptions = exceptions
         self.sockets = sockets; self.executables = executables; self.writeDirectories = writeDirectories; self.writeExemptions = writeExemptions
-        self.processes = processes; self.preferenceDomains = preferenceDomains; self.uploads = uploads
+        self.processes = processes; self.preferenceDomains = preferenceDomains; self.uploads = uploads; self.owners = owners
+        self.writeFiles = writeFiles; self.toolConfigFiles = toolConfigFiles; self.timeoutBlocks = timeoutBlocks
     }
-    /// Policies from an older host omit the socket, command, write-only, self-protection and upload rules; they must still decode.
+    /// Policies from an older host omit the socket, command, write-only, self-protection, upload, owner and configuration rules; they must still decode.
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         mode = try values.decode(AuditProtectionMode.self, forKey: .mode)
@@ -1517,6 +1622,10 @@ struct AuditProtectionPolicy: Codable, Equatable {
         processes = try values.decodeIfPresent([String].self, forKey: .processes) ?? []
         preferenceDomains = try values.decodeIfPresent([String].self, forKey: .preferenceDomains) ?? []
         uploads = try values.decodeIfPresent(Bool.self, forKey: .uploads) ?? false
+        owners = try values.decodeIfPresent([AuditOwnerRule].self, forKey: .owners) ?? []
+        writeFiles = try values.decodeIfPresent([String].self, forKey: .writeFiles) ?? []
+        toolConfigFiles = try values.decodeIfPresent([String].self, forKey: .toolConfigFiles) ?? []
+        timeoutBlocks = try values.decodeIfPresent(Bool.self, forKey: .timeoutBlocks) ?? false
     }
     /// Shallow roots are rejected: every open under a protected prefix waits for an AUTH decision.
     func validated() throws -> AuditProtectionPolicy {
@@ -1526,16 +1635,19 @@ struct AuditProtectionPolicy: Codable, Equatable {
                 && !parts.contains { $0.isEmpty || $0 == "." || $0 == ".." }
         }
         guard directories.count <= 32, files.count <= 32, exceptions.count <= 64, sockets.count <= 32, executables.count <= 64, writeDirectories.count <= 32,
-              writeExemptions.count <= 16, processes.count <= 8, preferenceDomains.count <= 8 else {
+              writeExemptions.count <= 16, processes.count <= 8, preferenceDomains.count <= 8, writeFiles.count <= 32, toolConfigFiles.count <= 32 else {
             throw Invalid(errorDescription: "保护规则数量超过上限")
         }
-        guard (directories + files).allSatisfy({ valid($0, depth: 3) }) else { throw Invalid(errorDescription: "受保护位置必须是用户目录下的绝对路径") }
+        guard (directories + files + writeFiles + toolConfigFiles).allSatisfy({ valid($0, depth: 3) }) else { throw Invalid(errorDescription: "受保护位置必须是用户目录下的绝对路径") }
         // /Library/LaunchAgents is two levels deep; its opens are rare enough that a shallower root is acceptable.
         guard writeDirectories.allSatisfy({ valid($0, depth: 2) }) else { throw Invalid(errorDescription: "受保护位置必须是用户目录下的绝对路径") }
         guard writeExemptions.allSatisfy({ valid($0, depth: 3) }) else { throw Invalid(errorDescription: "受保护位置必须是用户目录下的绝对路径") }
         guard exceptions.allSatisfy({ valid($0, depth: 2) }) else { throw Invalid(errorDescription: "例外程序必须是绝对路径") }
         guard executables.allSatisfy({ valid($0, depth: 2) }) else { throw Invalid(errorDescription: "受限命令必须是绝对路径") }
         guard processes.allSatisfy({ valid($0, depth: 2) }) else { throw Invalid(errorDescription: "受保护进程必须是绝对路径") }
+        guard owners.count <= 16, owners.allSatisfy({ $0.executables.count <= 8 && $0.executables.allSatisfy { valid($0, depth: 2) } }) else {
+            throw Invalid(errorDescription: "属主程序必须是绝对路径")
+        }
         let domainCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_ ")
         guard preferenceDomains.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 255 && $0.unicodeScalars.allSatisfy(domainCharacters.contains) }) else {
             throw Invalid(errorDescription: "偏好设置域名无效")
@@ -1548,7 +1660,7 @@ struct AuditProtectionPolicy: Codable, Equatable {
             return valid(directory, depth: 2)
         }) else { throw Invalid(errorDescription: "socket 规则必须是绝对路径前缀") }
         guard mode == .off || uploads || !(directories.isEmpty && files.isEmpty && sockets.isEmpty && executables.isEmpty && writeDirectories.isEmpty
-                                && processes.isEmpty && preferenceDomains.isEmpty) else {
+                                && processes.isEmpty && preferenceDomains.isEmpty && writeFiles.isEmpty && toolConfigFiles.isEmpty) else {
             throw Invalid(errorDescription: "请至少选择一类受保护位置")
         }
         return self
@@ -1565,7 +1677,33 @@ struct AuditProtectionPolicy: Codable, Equatable {
     private func writeRule(_ path: String) -> String? {
         let path = Self.canonical(path)
         guard !writeExemptions.contains(where: { path.hasPrefix($0) }) else { return nil }
-        return writeDirectories.first { path.hasPrefix($0 + "/") }
+        return writeFiles.contains(path) ? path : writeDirectories.first { path.hasPrefix($0 + "/") }
+    }
+    private func toolConfigRule(_ path: String) -> String? {
+        let path = Self.canonical(path)
+        return toolConfigFiles.contains(path) ? path : nil
+    }
+    /// Renaming or cloning a protected folder, or any folder above a protected location, moves or copies what is
+    /// inside without an event on a path under the protected prefix.
+    private func containerRule(_ path: String) -> String? {
+        let path = Self.canonical(path)
+        guard path.count > 1 else { return nil }
+        let folders = directories + writeDirectories
+        return folders.first { $0 == path } ?? (folders + files + writeFiles + toolConfigFiles).first { $0.hasPrefix(path + "/") }
+    }
+    /// Protected folders themselves, for the extension to receive events that name the folder rather than a path inside it.
+    var protectedFolders: [String] { (directories + writeDirectories).reduce(into: []) { if !$0.contains($1) { $0.append($1) } } }
+    /// Every folder above a protected location, root excluded.
+    var protectedAncestors: [String] {
+        var ancestors: [String] = []
+        for target in directories + writeDirectories + files + writeFiles + toolConfigFiles {
+            var parent = (target as NSString).deletingLastPathComponent
+            while parent.count > 1 {
+                if !ancestors.contains(parent) { ancestors.append(parent) }
+                parent = (parent as NSString).deletingLastPathComponent
+            }
+        }
+        return ancestors.filter { !protectedFolders.contains($0) }
     }
     func protects(_ path: String) -> Bool { readRule(path) != nil }
     func protectsWrites(_ path: String) -> Bool { writeRule(path) != nil }
@@ -1573,22 +1711,35 @@ struct AuditProtectionPolicy: Codable, Equatable {
     func restricts(executable path: String) -> Bool { executables.contains(path) }
     /// The configured rule a request falls under, or nil when none applies. It is what the user is asked about in
     /// "ask" mode and the key a remembered answer is stored under.
-    func rule(for request: AuditProtectionRequest) -> String? {
+    func rule(for request: AuditProtectionRequest) -> String? { rules(for: request, aiToolItself: false).first }
+    /// Every rule a request touches: a copy out of ~/.ssh into ~/.aws touches two.
+    private func rules(for request: AuditProtectionRequest, aiToolItself: Bool) -> [String] {
         switch request {
-        case .read(let paths): return paths.lazy.compactMap(readRule).first
-        case .files(let paths): return paths.lazy.compactMap { readRule($0) ?? writeRule($0) }.first
-        case .exec(let target): return executables.contains(target) ? target : nil
-        case .upload(let upload): return uploads ? "upload:" + upload.host : nil
-        case .socket(let path): return sockets.first { $0.matches(path) }?.pattern ?? readRule(path)
-        case .process(let path): let path = Self.canonical(path); return processes.contains(path) ? path : nil
-        case .preferences(let domain): return preferenceDomains.first { $0.caseInsensitiveCompare(domain) == .orderedSame }
+        case .read(let paths): return paths.compactMap(readRule)
+        case .files(let paths):
+            return paths.compactMap { readRule($0) ?? writeRule($0) ?? (aiToolItself ? nil : toolConfigRule($0)) ?? containerRule($0) }
+        case .exec(let target): return executables.contains(target) ? [target] : []
+        case .upload(let upload): return uploads ? ["upload:" + upload.host] : []
+        case .socket(let path): return [sockets.first { $0.matches(path) }?.pattern ?? readRule(path)].compactMap { $0 }
+        case .process(let path): let path = Self.canonical(path); return processes.contains(path) ? [path] : []
+        case .preferences(let domain): return [preferenceDomains.first { $0.caseInsensitiveCompare(domain) == .orderedSame }].compactMap { $0 }
         }
     }
     func decision(paths: [String], executable: String, attributedToAI: Bool) -> AuditProtectionDecision {
         decision(.files(paths), executable: executable, attributedToAI: attributedToAI)
     }
-    func decision(_ request: AuditProtectionRequest, executable: String, attributedToAI: Bool) -> AuditProtectionDecision {
-        guard mode != .off, attributedToAI, !exceptions.contains(executable), rule(for: request) != nil else { return .allow }
+    /// `ownerRights` is false for a process that may not use owner rules: not an Apple platform binary, or an ssh
+    /// told to read another configuration file. `aiToolItself` is the AI tool's own process (Claude Code, not the
+    /// shell it started), which may save its own settings.
+    func decision(_ request: AuditProtectionRequest, executable: String, ownerRights: Bool = true, aiToolItself: Bool = false,
+                  attributedToAI: Bool) -> AuditProtectionDecision {
+        let matched = rules(for: request, aiToolItself: aiToolItself)
+        guard mode != .off, attributedToAI, !exceptions.contains(executable), !matched.isEmpty else { return .allow }
+        var socket = false
+        if case .socket = request { socket = true }
+        if ownerRights, matched.allSatisfy({ rule in owners.contains { $0.socket == socket && $0.rule == rule && $0.executables.contains(executable) } }) {
+            return .allow
+        }
         switch mode {
         case .enforce: return .deny
         case .ask: return .ask

@@ -67,7 +67,7 @@ Protection applies only to AI tools and the commands they start; other programs 
 
 | Mode | What happens |
 | --- | --- |
-| **Ask Me** (default) | When an AI touches a protected location, AI Lock pauses it and shows a prompt in the top-right corner: Block (Recommended), Allow or Always Allow. "Don't ask again for this kind of action while it runs" is checked by default. If you don't answer before the system deadline (usually a little over ten seconds), the action is allowed and logged. |
+| **Ask Me** (default) | When an AI touches a protected location, AI Lock pauses it and shows a prompt in the top-right corner: Block (Recommended), Allow or Always Allow. "Don't ask again for this kind of action while it runs" is checked by default. If you don't answer before the system deadline (usually a little over ten seconds), the action is allowed (the default) or blocked, as you set, and logged; actions allowed this way are listed on the AI Activity overview until you've checked them. |
 | **Auto-Block** | Blocks without asking. |
 | **Log Only** | Logs without interrupting you or blocking. |
 | **Off** | Neither asks nor blocks; risky actions only appear in the records. |
@@ -78,9 +78,13 @@ These locations and actions are protected by default:
 - cloud credentials (AWS / Azure / GCloud);
 - Git and network credential files (.git-credentials / .netrc);
 - startup item folders (writes only; reads stay allowed);
+- terminal startup scripts and global Git configuration (.zshrc, .bash_profile, .gitconfig and similar; writes only);
+- AI tool configuration files (settings and MCP configuration of Claude Code, Codex, Cursor, Gemini CLI, Windsurf, OpenCode and the Claude desktop app; writes only. An AI tool saving its own settings is not affected; what is stopped is a command run by the AI rewriting them);
 - key agent sockets (ssh-agent / gpg-agent / 1Password);
 - privilege and account commands (sudo / su / dscl / sysadminctl);
 - sending files to another machine with curl, wget, scp, sftp, rsync, rclone or nc (downloads and requests to this Mac don't count).
+
+A protected folder itself, and every folder above it (such as `~/.config` or your home folder), is handled the same way when it is renamed or cloned, so the whole folder can't be moved away or copied to get around the protection.
 
 These are off by default and can be turned on under Protection Scope (Advanced):
 
@@ -92,7 +96,9 @@ These are off by default and can be turned on under Protection Scope (Advanced):
 - system configuration and automation commands;
 - preventing AI from quitting or tampering with AI Lock.
 
-Actions you chose Always Allow for are listed under Always Allowed, and you can switch any of them back to asking at any time. `/usr/bin/ssh` is an exception by default, so git push started by an AI still works.
+Actions you chose Always Allow for are listed under Always Allowed, and you can switch any of them back to asking at any time. SSH keys are left to the system's own ssh, ssh-add and ssh-keygen, and the key agent to the system's own ssh, so git push started by an AI still works; when ssh is told to read another configuration file with `-F`, its key reads are blocked or asked about too.
+
+Choosing a milder mode, turning a protection category off, adding an exception program or clicking Always Allow needs Touch ID or your login password first, so an AI can't click through on your behalf. The protection settings and the Always Allowed list carry a signature made with a key in your login keychain; if another program rewrites them (with `defaults write`, for example), AI Lock resets them to the defaults at the next launch and tells you.
 
 <details>
 <summary>What the audit extension records (technical details)</summary>
