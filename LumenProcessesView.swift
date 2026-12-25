@@ -13,11 +13,14 @@ import UserNotifications
 extension Notification.Name {
     static let showAIProcesses = Notification.Name("ailock.ai-activity.show-processes")
     static let showAIIncident = Notification.Name("ailock.ai-activity.show-incident")
+    static let showAIBehavior = Notification.Name("ailock.ai-activity.show-behavior")
 }
 
 enum AIActivityNavigation {
     /// Kept until the AI 活动 page reads it: a page created by this open appears after the notification is posted.
     static var pendingIncident: UUID?
+    /// The behaviour kind to filter by (nil = all) and the event to expand, kept the same way.
+    static var pendingBehavior: (kind: AIBehaviorKind?, focus: String?)?
 
     static func showProcesses() {
         _ = DashboardWindow.open(.files)
@@ -28,6 +31,12 @@ enum AIActivityNavigation {
         pendingIncident = id
         _ = DashboardWindow.open(.files)
         NotificationCenter.default.post(name: .showAIIncident, object: nil)
+    }
+
+    static func showBehavior(_ kind: AIBehaviorKind?, focus: String? = nil) {
+        pendingBehavior = (kind, focus)
+        _ = DashboardWindow.open(.files)
+        NotificationCenter.default.post(name: .showAIBehavior, object: nil)
     }
 }
 

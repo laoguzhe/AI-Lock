@@ -160,10 +160,6 @@ enum AuditAIRules {
         }
         return FileAuditRecord.applicationName(for: executable)
     }
-    /// One of the AI products these rules name, as opposed to the program name `displayName` falls back to.
-    static func isKnownTool(_ name: String) -> Bool {
-        matches(name) || toolNames.contains { $0.name == name }
-    }
     static func evidence(executable: String, signingID: String, script: String?, environment: String? = nil) -> String? {
         if matches(executable) { return "executable" }
         if matches(signingID) { return "signingID" }
@@ -346,8 +342,7 @@ struct AuditUpload: Equatable {
         return !operand[..<colon].contains("/")
     }
     private static func rsyncRemote(_ operand: String) -> Bool { operand.hasPrefix("rsync://") || scpRemote(operand) }
-    /// Copy tools: the last operand is the destination. Data leaves the machine when it is remote and a source is local.
-    private static func transfer(_ args: [String], valued: String, longValued: Set<String>, remote: (String) -> Bool) -> (files: [String], host: String)? {
+    private static func copyOperands(_ args: [String], valued: String, longValued: Set<String>) -> [String] {
         var operands: [String] = []
         var index = 0
         while index < args.count {
@@ -364,6 +359,11 @@ struct AuditUpload: Equatable {
             }
             operands.append(arg)
         }
+        return operands
+    }
+    /// Copy tools: the last operand is the destination. Data leaves the machine when it is remote and a source is local.
+    private static func transfer(_ args: [String], valued: String, longValued: Set<String>, remote: (String) -> Bool) -> (files: [String], host: String)? {
+        let operands = copyOperands(args, valued: valued, longValued: longValued)
         guard operands.count >= 2, let destination = operands.last, remote(destination) else { return nil }
         let local = operands.dropLast().filter { !remote($0) }
         guard !local.isEmpty else { return nil }
@@ -443,6 +443,112 @@ struct AuditUpload: Equatable {
         }
         guard let host = operands.first else { return nil }
         return ([], host)
+    }
+}
+
+/// The receiving direction of the same tools, for the AI behaviour log. Uploads stay with `parse`.
+extension AuditUpload {
+    /// The URL a curl command line fetches and the file it saves to; `output` is nil when the body goes to standard output.
+    static func curlRequest(_ args: [String]) -> (url: String, output: String?) {
+        var urls: [String] = [], operands: [String] = [], output: String?, remoteName = false
+        var index = 0
+        while index < args.count {
+            let arg = args[index]; index += 1
+            if arg == "--" { operands += args[index...]; break }
+            if arg.hasPrefix("--") {
+                let name = String(arg.dropFirst(2))
+                if name == "remote-name" || name == "remote-name-all" { remoteName = true }
+                guard curlLongValued.contains(name), index < args.count else { continue }
+                if name == "output" { output = args[index] } else if name == "url" { urls.append(args[index]) }
+                index += 1
+                continue
+            }
+            if arg.hasPrefix("-"), arg.count > 1 {
+                var characters = Substring(arg.dropFirst())
+                while let option = characters.first {
+                    characters = characters.dropFirst()
+                    if option == "O" { remoteName = true }
+                    guard curlShortValued.contains(option) else { continue }
+                    let value = !characters.isEmpty ? String(characters) : (index < args.count ? args[index] : "")
+                    if characters.isEmpty { index += 1 }
+                    if option == "o" { output = value }
+                    break
+                }
+                continue
+            }
+            operands.append(arg)
+        }
+        let url = (urls + operands).first { $0.contains("://") } ?? (urls + operands).first ?? ""
+        if output == "-" { output = nil }
+        if output == nil, remoteName { output = savedName(url) }
+        return (url, output)
+    }
+
+    private static let wgetShortValued = Set("OoaPtTUeiBwQlADXIRLY")
+    private static let wgetLongValued: Set<String> = ["output-document", "output-file", "append-output", "directory-prefix", "tries", "timeout",
+        "user-agent", "input-file", "header", "user", "password", "post-data", "post-file", "body-data", "body-file", "method", "referer",
+        "load-cookies", "save-cookies", "execute", "wait", "quota", "level", "accept", "reject", "domains"]
+
+    /// wget saves to a file unless told to write to standard output with `-O -`.
+    static func wgetRequest(_ args: [String]) -> (url: String, output: String?) {
+        var operands: [String] = [], output: String?
+        var index = 0
+        while index < args.count {
+            let arg = args[index]; index += 1
+            if arg.hasPrefix("--") {
+                if let equals = arg.firstIndex(of: "=") {
+                    if arg[..<equals] == "--output-document" { output = String(arg[arg.index(after: equals)...]) }
+                } else if wgetLongValued.contains(String(arg.dropFirst(2))), index < args.count {
+                    if arg == "--output-document" { output = args[index] }
+                    index += 1
+                }
+                continue
+            }
+            if arg.hasPrefix("-"), arg.count > 1 {
+                var characters = Substring(arg.dropFirst())
+                while let option = characters.first {
+                    characters = characters.dropFirst()
+                    guard wgetShortValued.contains(option) else { continue }
+                    let value = !characters.isEmpty ? String(characters) : (index < args.count ? args[index] : "")
+                    if characters.isEmpty { index += 1 }
+                    if option == "O" { output = value }
+                    break
+                }
+                continue
+            }
+            operands.append(arg)
+        }
+        let url = operands.first { $0.contains("://") } ?? operands.first ?? ""
+        guard let chosen = output else { return (url, savedName(url)) }
+        return (url, chosen == "-" ? nil : chosen)
+    }
+
+    private static func savedName(_ url: String) -> String {
+        let name = URLComponents(string: url)?.path.split(separator: "/").last.map(String.init) ?? ""
+        return name.isEmpty ? "index.html" : name
+    }
+
+    /// A copy that brings remote files here: `scp host:file .`, `rsync host:dir/ local/`, `rclone copy remote:x y`.
+    static func download(executable: String, arguments: [String]) -> (source: String, destination: String)? {
+        let args = Array(arguments.dropFirst())
+        let operands: [String]
+        let remote: (String) -> Bool
+        switch executable.split(separator: "/").last.map({ $0.lowercased() }) ?? "" {
+        case "scp":
+            operands = copyOperands(args, valued: "cDFiJloPSX", longValued: []); remote = scpRemote
+        case "rsync":
+            operands = copyOperands(args, valued: "efBTM", longValued: rsyncLongValued); remote = rsyncRemote
+        case "rclone":
+            let words = args.filter { !$0.hasPrefix("-") }
+            guard let verb = words.first, ["copy", "copyto", "move", "moveto", "sync"].contains(verb) else { return nil }
+            operands = Array(words.dropFirst())
+            remote = { value in value.firstIndex(of: ":").map { $0 != value.startIndex && !value[..<$0].contains("/") } ?? false }
+        default:
+            return nil
+        }
+        guard operands.count >= 2, let destination = operands.last, !remote(destination),
+              let source = operands.dropLast().first(where: remote) else { return nil }
+        return (source, destination)
     }
 }
 
@@ -1521,5 +1627,488 @@ struct AuditPrompt: Identifiable, Equatable {
         lineage = record.attribution?.lineage ?? []
         threat = record.threat ?? .protectedLocation
         upload = record.action == "upload" ? record.detail : nil
+    }
+}
+
+// MARK: - AI behaviour
+
+/// One tool call an AI agent reported through its hook. Metadata only: tool output and file contents are never kept.
+struct AgentHookRecord: Identifiable {
+    let id: String
+    let date: Date
+    let provider: String
+    let sessionID: String
+    let callID: String
+    let tool: String
+    let workingDirectory: String
+    let path: String
+    let command: String
+    /// URL, search query or search pattern the call named.
+    let target: String
+    let outcome: String
+    let decision: String
+    let reason: String
+}
+
+/// What an AI tool did, in words that need no knowledge of tool names.
+enum AIBehaviorKind: String, CaseIterable, Identifiable {
+    case read, modify, delete, command, install, plugin, web, download, upload
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .read: return "读取文件"
+        case .modify: return "修改文件"
+        case .delete: return "删除文件"
+        case .command: return "运行命令"
+        case .install: return "安装软件"
+        case .plugin: return "调用插件"
+        case .web: return "访问网页"
+        case .download: return "下载文件"
+        case .upload: return "上传文件"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .read: return "doc.text"
+        case .modify: return "square.and.pencil"
+        case .delete: return "trash"
+        case .command: return "terminal"
+        case .install: return "shippingbox"
+        case .plugin: return "puzzlepiece.extension"
+        case .web: return "globe"
+        case .download: return "arrow.down.circle"
+        case .upload: return "arrow.up.circle"
+        }
+    }
+}
+
+struct AIBehaviorEvent: Identifiable, Equatable {
+    enum Source: String { case hook, audit }
+    let id: String
+    let date: Date
+    let tool: String
+    let kind: AIBehaviorKind
+    /// What was acted on: a path, a command line, a URL, package names or a host. User content, never translated.
+    let subject: String
+    /// Chinese template for L10n.format and its arguments; empty when the subject says it all.
+    var detail = ""
+    var detailArguments: [String] = []
+    /// The command line the event came from.
+    var command = ""
+    var workingDirectory = ""
+    /// Chinese status for L10n.text ("失败", "未完成", "你已拦截"…); empty when it simply happened.
+    var outcome = ""
+    var source = Source.hook
+}
+
+/// Turns an agent's tool call into behaviour. Tool names differ per agent (Read, read_file, view, pre_read_code), so
+/// they are matched by the words in them; shell commands are parsed for the deletes, transfers and installs inside.
+enum AIBehaviorClassifier {
+    struct Effect: Equatable {
+        let kind: AIBehaviorKind
+        let subject: String
+        var detail = ""
+        var arguments: [String] = []
+    }
+
+    static func effects(tool: String, path: String, command: String, target: String, workingDirectory: String) -> [Effect] {
+        guard let kind = toolKind(tool, command: command) else { return [] }
+        switch kind {
+        case .command:
+            guard !command.isEmpty else { return [] }
+            return [Effect(kind: .command, subject: command)] + commandEffects(command, workingDirectory: workingDirectory)
+        case .plugin:
+            return [Effect(kind: .plugin, subject: pluginName(tool))]
+        case .web:
+            let value = target.isEmpty ? path : target
+            if value.isEmpty { return [Effect(kind: .web, subject: tool)] }
+            return [value.contains("://") || value.hasPrefix("www.") ? Effect(kind: .web, subject: value) : Effect(kind: .web, subject: value, detail: "搜索")]
+        case .read:
+            let subject = path.isEmpty ? (workingDirectory.isEmpty ? tool : workingDirectory) : path
+            return [target.isEmpty ? Effect(kind: .read, subject: subject) : Effect(kind: .read, subject: subject, detail: "查找「%{0}」", arguments: [target])]
+        default:
+            return [Effect(kind: kind, subject: path.isEmpty ? tool : path)]
+        }
+    }
+
+    private static let shellTools: Set<String> = ["bash", "sh", "zsh", "shell", "terminal", "exec", "exec_command", "local_shell", "unified_exec",
+        "run_shell_command", "run_terminal_cmd", "run_command", "execute_command", "command", "container.exec"]
+    /// Planning, delegation and bookkeeping tools touch neither files nor the network themselves.
+    private static let ignoredPrefixes = ["todo", "task", "agent", "skill", "slashcommand", "ask", "enterplan", "exitplan", "update_plan", "cron",
+        "worktree", "workflow", "schedule", "monitor", "sendmessage", "listagents", "pushnotification", "toolsearch", "bashoutput", "killshell",
+        "killbash", "save_memory", "think", "report", "write_stdin", "write_todos"]
+
+    static func toolKind(_ tool: String, command: String) -> AIBehaviorKind? {
+        let name = tool.lowercased()
+        if name.contains("mcp") { return .plugin }
+        if ignoredPrefixes.contains(where: name.hasPrefix) { return nil }
+        if shellTools.contains(name) || name.contains("shell") || name.contains("terminal") || name.contains("run_command") { return .command }
+        if name.contains("web") || name.contains("fetch") || name.contains("url") || name.contains("brows") { return .web }
+        if name.contains("delete") || name.contains("remove") { return .delete }
+        if ["write", "edit", "patch", "replace", "create", "insert", "rename", "move"].contains(where: name.contains) { return .modify }
+        if ["read", "view", "grep", "glob", "search", "list", "find", "cat"].contains(where: name.contains) || name == "ls" { return .read }
+        return command.isEmpty ? nil : .command
+    }
+
+    /// `mcp__daoshi__memory_recall` → `daoshi · memory_recall`.
+    static func pluginName(_ tool: String) -> String {
+        var name = Substring(tool)
+        for prefix in ["mcp__", "mcp_", "MCP:", "mcp:"] where name.hasPrefix(prefix) { name = name.dropFirst(prefix.count); break }
+        let parts = name.components(separatedBy: "__").filter { !$0.isEmpty }
+        return parts.count > 1 ? parts[0] + " · " + parts.dropFirst().joined(separator: "__") : String(name)
+    }
+
+    // ------------------------------------------------------------------ shell commands
+
+    private static let pipeToShell = try! NSRegularExpression(pattern: #"\b(?:curl|wget)\b[^|;&\n]*\|\s*(?:sudo\s+)?(?:(?:ba|z|da|k)?sh|python3?|node|ruby|perl)\b"#)
+
+    /// The deletes, transfers, installs and web requests inside a command line. Running the command itself is not included.
+    static func commandEffects(_ command: String, workingDirectory: String, depth: Int = 0) -> [Effect] {
+        var cwd = workingDirectory
+        var effects: [Effect] = []
+        let range = NSRange(command.startIndex..<command.endIndex, in: command)
+        let runsDownload = pipeToShell.firstMatch(in: command, range: range) != nil
+        for words in simpleCommands(command) where effects.count < 24 {
+            var argv: [String] = [], outputs: [String] = []
+            var index = 0
+            while index < words.count {
+                let word = words[index]; index += 1
+                if word == ">" || word == ">>" {
+                    if index < words.count { outputs.append(resolve(words[index], in: cwd)); index += 1 }
+                } else if word == "<" || word == "<<" {
+                    index += 1
+                } else {
+                    argv.append(word)
+                }
+            }
+            let call = unwrapped(argv)
+            guard let first = call.first else { continue }
+            let name = (first.split(separator: "/").last.map(String.init) ?? first).lowercased()
+            let args = Array(call.dropFirst())
+            let text = call.joined(separator: " ")
+            let operands = args.filter { !$0.hasPrefix("-") }
+            switch name {
+            case "cd":
+                if let directory = operands.first { cwd = resolve(directory, in: cwd) }
+            case "bash", "sh", "zsh", "dash", "ksh":
+                if depth < 2, let flag = args.firstIndex(where: { $0.hasPrefix("-") && !$0.hasPrefix("--") && $0.contains("c") }), flag + 1 < args.count {
+                    effects += commandEffects(args[flag + 1], workingDirectory: cwd, depth: depth + 1)
+                }
+            case "rm", "rmdir", "unlink", "trash", "srm":
+                effects.append(Effect(kind: .delete, subject: operands.isEmpty ? text : list(operands.map { resolve($0, in: cwd) })))
+            case "find":
+                if args.contains("-delete") || args.contains("-exec") && args.contains(where: { $0 == "rm" || $0 == "/bin/rm" }) {
+                    effects.append(Effect(kind: .delete, subject: resolve(operands.first ?? ".", in: cwd), detail: "按条件批量删除"))
+                }
+            case "git":
+                effects += gitEffects(args, cwd: cwd)
+            case "curl":
+                if let upload = AuditUpload.parse(executable: name, arguments: call, cwd: cwd) {
+                    effects.append(Effect(kind: .upload, subject: upload.summary))
+                } else {
+                    let request = AuditUpload.curlRequest(args)
+                    effects.append(fetch(request.url.isEmpty ? text : request.url, saving: request.output.map { resolve($0, in: cwd) } ?? outputs.first, runs: runsDownload))
+                }
+            case "wget", "wget2":
+                if let upload = AuditUpload.parse(executable: name, arguments: call, cwd: cwd) {
+                    effects.append(Effect(kind: .upload, subject: upload.summary))
+                } else {
+                    let request = AuditUpload.wgetRequest(args)
+                    effects.append(fetch(request.url.isEmpty ? text : request.url, saving: request.output.map { resolve($0, in: cwd) } ?? outputs.first, runs: runsDownload))
+                }
+            case "scp", "rsync", "sftp", "rclone", "nc", "ncat", "netcat", "socat":
+                if let upload = AuditUpload.parse(executable: name, arguments: call, cwd: cwd) {
+                    effects.append(Effect(kind: .upload, subject: upload.summary))
+                } else if let copy = AuditUpload.download(executable: name, arguments: call) {
+                    effects.append(Effect(kind: .download, subject: copy.source, detail: "保存到 %{0}", arguments: [resolve(copy.destination, in: cwd)]))
+                }
+            case "docker", "podman":
+                if operands.count > 1, operands[0] == "push" { effects.append(Effect(kind: .upload, subject: operands[1], detail: "上传容器镜像")) }
+                if operands.count > 1, operands[0] == "pull" { effects.append(Effect(kind: .download, subject: operands[1], detail: "下载容器镜像")) }
+            case "gh":
+                if operands.starts(with: ["release", "upload"]) {
+                    effects.append(Effect(kind: .upload, subject: text, detail: "上传到 GitHub"))
+                } else if operands.starts(with: ["gist", "create"]) {
+                    effects.append(Effect(kind: .upload, subject: text, detail: "上传到 GitHub"))
+                } else if operands.starts(with: ["release", "download"]) {
+                    effects.append(Effect(kind: .download, subject: text, detail: "从 GitHub 下载"))
+                } else if operands.starts(with: ["repo", "clone"]) {
+                    effects.append(Effect(kind: .download, subject: operands.count > 2 ? operands[2] : text, detail: "克隆代码仓库"))
+                }
+            case "aws", "gsutil":
+                let scheme = name == "aws" ? "s3://" : "gs://"
+                let verbs = name == "aws" ? (operands.first == "s3" ? Array(operands.dropFirst()) : []) : operands
+                if verbs.count >= 3, ["cp", "mv", "sync", "rsync"].contains(verbs[0]), let destination = verbs.last {
+                    let source = verbs[1]
+                    if destination.hasPrefix(scheme) && !source.hasPrefix(scheme) {
+                        effects.append(Effect(kind: .upload, subject: source + " → " + destination, detail: "上传到云存储"))
+                    } else if source.hasPrefix(scheme) && !destination.hasPrefix(scheme) {
+                        effects.append(Effect(kind: .download, subject: source, detail: "保存到 %{0}", arguments: [resolve(destination, in: cwd)]))
+                    }
+                }
+            case "huggingface-cli", "hf", "ollama":
+                if operands.first == "download" || operands.first == "pull" {
+                    effects.append(Effect(kind: .download, subject: operands.count > 1 ? operands[1] : text, detail: "下载 AI 模型"))
+                } else if operands.first == "upload" || operands.first == "push" {
+                    effects.append(Effect(kind: .upload, subject: text, detail: "上传 AI 模型"))
+                }
+            case "twine":
+                if operands.first == "upload" { effects.append(Effect(kind: .upload, subject: text, detail: "发布软件包")) }
+            default:
+                if let effect = packageEffect(name, args, text: text) { effects.append(effect) }
+            }
+        }
+        return effects
+    }
+
+    private static func fetch(_ url: String, saving output: String?, runs: Bool) -> Effect {
+        if let output, output != "/dev/null" { return Effect(kind: .download, subject: url, detail: "保存到 %{0}", arguments: [output]) }
+        return runs ? Effect(kind: .download, subject: url, detail: "下载后直接运行") : Effect(kind: .web, subject: url)
+    }
+
+    private static func gitEffects(_ args: [String], cwd: String) -> [Effect] {
+        var rest = args[...], cwd = cwd
+        while let option = rest.first, option.hasPrefix("-") {
+            rest = rest.dropFirst()
+            if option == "-C", let directory = rest.first { cwd = resolve(directory, in: cwd); rest = rest.dropFirst() }
+            else if option == "-c" { rest = rest.dropFirst() }
+        }
+        guard let verb = rest.first else { return [] }
+        let flags = rest.dropFirst().filter { $0.hasPrefix("-") }
+        let operands = rest.dropFirst().filter { !$0.hasPrefix("-") }
+        let text = (["git"] + rest).joined(separator: " ")
+        if flags.contains("-n") || flags.contains("--dry-run") { return [] }
+        switch verb {
+        case "push": return [Effect(kind: .upload, subject: text, detail: "推送代码到远程仓库")]
+        case "clone": return [Effect(kind: .download, subject: operands.first ?? text, detail: "克隆代码仓库")]
+        case "pull", "fetch": return [Effect(kind: .download, subject: text, detail: "拉取代码更新")]
+        case "rm": return operands.isEmpty ? [] : [Effect(kind: .delete, subject: list(operands.map { resolve($0, in: cwd) }))]
+        case "clean":
+            // git refuses to clean without --force unless configured otherwise.
+            let forced = flags.contains("--force") || flags.contains { !$0.hasPrefix("--") && $0.contains("f") }
+            return forced ? [Effect(kind: .delete, subject: cwd, detail: "删除未跟踪的文件")] : []
+        default: return []
+        }
+    }
+
+    private static let installVerbs: [String: Set<String>] = [
+        "npm": ["install", "i", "add", "ci", "in"], "pnpm": ["install", "i", "add"], "yarn": ["install", "add"], "bun": ["install", "i", "add"],
+        "cnpm": ["install", "i"], "pip": ["install"], "pip3": ["install"], "pipx": ["install"], "uv": ["install", "add", "sync"],
+        "poetry": ["add", "install"], "conda": ["install"], "mamba": ["install"], "brew": ["install", "reinstall", "upgrade"], "gem": ["install"],
+        "bundle": ["install", "add"], "cargo": ["install", "add"], "go": ["install", "get"], "composer": ["require", "install"],
+        "apt": ["install"], "apt-get": ["install"], "port": ["install"], "mas": ["install"], "dnf": ["install"], "yum": ["install"], "apk": ["add"]]
+    private static let publishVerbs: [String: String] = ["npm": "publish", "pnpm": "publish", "yarn": "publish", "bun": "publish",
+        "cargo": "publish", "gem": "push", "poetry": "publish", "uv": "publish"]
+    /// Options whose value is a file, URL or directory rather than a package name.
+    private static let packageValuedOptions: Set<String> = ["-r", "--requirement", "-c", "--constraint", "-e", "--editable", "-i", "--index-url",
+        "--extra-index-url", "-t", "--target", "--prefix", "--registry", "-w", "--workspace", "--filter", "-C", "--dir", "--cwd", "-p", "--python"]
+
+    private static func packageEffect(_ name: String, _ args: [String], text: String) -> Effect? {
+        var manager = name, rest = args[...]
+        if name.hasPrefix("python"), rest.first == "-m", rest.count > 1 { manager = rest[rest.startIndex + 1]; rest = rest.dropFirst(2) }
+        if name == "uv", rest.first == "pip" || rest.first == "tool" { rest = rest.dropFirst() }
+        guard installVerbs[manager] != nil || publishVerbs[manager] != nil else { return nil }
+        var operands: [String] = [], skip = false
+        for arg in rest {
+            if skip { skip = false; continue }
+            if packageValuedOptions.contains(arg) { skip = true; continue }
+            if !arg.hasPrefix("-") { operands.append(arg) }
+        }
+        guard let verb = operands.first else {
+            return manager == "yarn" || manager == "bundle" ? Effect(kind: .install, subject: text, detail: "安装项目依赖") : nil
+        }
+        if publishVerbs[manager] == verb { return Effect(kind: .upload, subject: text, detail: "发布软件包") }
+        guard installVerbs[manager]?.contains(verb) == true else { return nil }
+        let packages = operands.dropFirst()
+        if packages.isEmpty { return Effect(kind: .install, subject: text, detail: manager == "brew" ? "更新已安装的软件" : "安装项目依赖") }
+        return Effect(kind: .install, subject: packages.joined(separator: ", "), detail: "用 %{0} 安装", arguments: [manager])
+    }
+
+    private static let wrapperValuedOptions: [String: Set<Character>] = ["sudo": Set("ugCDhprtU"), "doas": Set("uC"), "env": Set("uCS"),
+        "xargs": Set("IJnLPsER"), "nice": Set("n"), "timeout": Set("sk"), "gtimeout": Set("sk"), "caffeinate": Set("tw"), "time": [],
+        "nohup": [], "command": [], "exec": [], "stdbuf": [], "builtin": [], "noglob": []]
+
+    /// `sudo -u me env A=1 rm x` → `rm x`.
+    private static func unwrapped(_ argv: [String]) -> [String] {
+        var rest = argv[...]
+        while let first = rest.first {
+            if let equals = first.firstIndex(of: "="), equals != first.startIndex,
+               first[..<equals].allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }) { rest = rest.dropFirst(); continue }
+            let name = first.split(separator: "/").last.map(String.init) ?? first
+            guard let valued = wrapperValuedOptions[name] else { break }
+            rest = rest.dropFirst()
+            while let option = rest.first, option.hasPrefix("-"), option.count > 1 {
+                rest = rest.dropFirst()
+                if option.count == 2, let letter = option.last, valued.contains(letter) { rest = rest.dropFirst() }
+            }
+            if name == "timeout" || name == "gtimeout", rest.first?.first?.isNumber == true { rest = rest.dropFirst() }
+        }
+        return Array(rest)
+    }
+
+    private static func resolve(_ path: String, in directory: String) -> String {
+        var path = path
+        if path == "~" || path.hasPrefix("~/") { path = NSHomeDirectory() + path.dropFirst() }
+        guard !path.hasPrefix("/"), !directory.isEmpty, !path.contains("://") else { return path }
+        return URL(fileURLWithPath: directory).appendingPathComponent(path).standardizedFileURL.path
+    }
+
+    /// One full path, or up to three names: "a.txt, b.txt, c +2".
+    private static func list(_ paths: [String]) -> String {
+        guard paths.count > 1 else { return paths.first ?? "" }
+        let names = paths.prefix(3).map { $0.split(separator: "/").last.map(String.init) ?? $0 }
+        return names.joined(separator: ", ") + (paths.count > 3 ? " +\(paths.count - 3)" : "")
+    }
+
+    private static let heredocStart = try! NSRegularExpression(pattern: #"(?<!<)<<(?!<)-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?"#)
+
+    /// Here-document bodies are data (commit messages, file contents), not commands.
+    private static func withoutHeredocBodies(_ text: String) -> String {
+        guard text.contains("<<") else { return text }
+        var kept: [Substring] = [], terminator: String?
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            if let end = terminator {
+                if line.trimmingCharacters(in: .whitespaces) == end { terminator = nil }
+                continue
+            }
+            kept.append(line)
+            let value = String(line)
+            if let match = heredocStart.firstMatch(in: value, range: NSRange(value.startIndex..<value.endIndex, in: value)),
+               let name = Range(match.range(at: 1), in: value) { terminator = String(value[name]) }
+        }
+        return kept.joined(separator: "\n")
+    }
+
+    /// Splits a shell command line into simple commands. Quotes and escapes are honoured; pipes, `;`, `&&`, `||`,
+    /// newlines, subshells and command substitutions separate commands; comments and here-document bodies are skipped.
+    /// Output and input redirections stay as their own words (">", ">>", "<", "<<") followed by their target.
+    static func simpleCommands(_ line: String) -> [[String]] {
+        let characters = Array(withoutHeredocBodies(line))
+        var commands: [[String]] = [], words: [String] = [], word = "", inWord = false
+        var quote: Character?
+        func endWord() { if inWord { words.append(word); word = ""; inWord = false } }
+        func endCommand() { endWord(); if !words.isEmpty { commands.append(words); words = [] } }
+        var index = 0
+        while index < characters.count {
+            let character = characters[index]
+            defer { index += 1 }
+            if let open = quote {
+                if character == open { quote = nil }
+                else if character == "\\", open == "\"", index + 1 < characters.count { index += 1; word.append(characters[index]) }
+                else { word.append(character) }
+                continue
+            }
+            switch character {
+            case "'", "\"":
+                quote = character; inWord = true
+            case "\\":
+                if index + 1 < characters.count { index += 1; if characters[index] != "\n" { word.append(characters[index]); inWord = true } }
+            case " ", "\t":
+                endWord()
+            case "\n", ";", "|", "&", "(", ")", "`":
+                endCommand()
+            case ">", "<":
+                if inWord, word.allSatisfy(\.isNumber) { word = ""; inWord = false }
+                endWord()
+                var operation = String(character)
+                if index + 1 < characters.count, characters[index + 1] == character { operation.append(character); index += 1 }
+                if index + 1 < characters.count, characters[index + 1] == "&" {
+                    index += 1
+                    while index + 1 < characters.count, characters[index + 1].isNumber || characters[index + 1] == "-" { index += 1 }
+                    continue
+                }
+                if index + 1 < characters.count, characters[index + 1] == "|" { index += 1 }
+                words.append(operation)
+            case "#" where !inWord:
+                while index + 1 < characters.count, characters[index + 1] != "\n" { index += 1 }
+            case "$" where index + 1 < characters.count && characters[index + 1] == "(":
+                endCommand(); index += 1
+            default:
+                word.append(character); inWord = true
+            }
+        }
+        endCommand()
+        return commands
+    }
+}
+
+enum AIBehaviorDigest {
+    /// A call still without its "after" report this long is shown as not completed: declined, interrupted or crashed.
+    static let staleAfter: TimeInterval = 600
+    /// Programs whose file writes inside an AI tree are downloads.
+    static let downloadTools: Set<String> = ["curl", "wget", "wget2", "aria2c", "scp", "sftp", "ftp", "tftp"]
+
+    /// Hooks without a call id report "before" and "after" as separate rows; each "after" closes the latest open "before".
+    static func pairedCalls(_ calls: [AgentHookRecord]) -> [AgentHookRecord] {
+        var result: [AgentHookRecord] = []
+        var open: [String: [Int]] = [:]
+        for call in calls.sorted(by: { $0.date < $1.date }) {
+            guard call.callID.isEmpty else { result.append(call); continue }
+            let key = [call.provider, call.sessionID, call.tool, call.path, call.command, call.target].joined(separator: "\u{1f}")
+            if call.outcome == "执行中" {
+                open[key, default: []].append(result.count)
+            } else if let index = open[key]?.popLast() {
+                result[index] = call
+                continue
+            }
+            result.append(call)
+        }
+        return result
+    }
+
+    static func effects(of call: AgentHookRecord) -> [AIBehaviorClassifier.Effect] {
+        AIBehaviorClassifier.effects(tool: call.tool, path: call.path, command: call.command, target: call.target, workingDirectory: call.workingDirectory)
+    }
+
+    static func events(for call: AgentHookRecord, effects: [AIBehaviorClassifier.Effect], now: Date = Date()) -> [AIBehaviorEvent] {
+        let outcome: String
+        switch call.outcome {
+        case "失败": outcome = "失败"
+        case "执行中": outcome = now.timeIntervalSince(call.date) > staleAfter ? "未完成" : "进行中"
+        default: outcome = ""
+        }
+        return effects.enumerated().map { index, effect in
+            AIBehaviorEvent(id: call.id + "#" + String(index), date: call.date, tool: call.provider, kind: effect.kind, subject: effect.subject,
+                            detail: effect.detail, detailArguments: effect.arguments, command: call.command,
+                            workingDirectory: call.workingDirectory, outcome: outcome)
+        }
+    }
+
+    /// Uploads the extension decided on and files download tools wrote, for AI tools without a hook and as a cross-check.
+    static func event(audit record: FileAuditRecord) -> AIBehaviorEvent? {
+        guard record.isAI else { return nil }
+        let base = (id: "audit:" + record.id.uuidString, cwd: record.processMetadata["cwd"] ?? "")
+        if record.kind == "auth", record.action == "upload" {
+            let summary = record.detail.flatMap { $0.contains("→") ? $0 : nil } ?? record.path + " → " + (record.destination ?? "?")
+            return AIBehaviorEvent(id: base.id, date: record.date, tool: record.aiTool, kind: .upload, subject: summary, workingDirectory: base.cwd,
+                                   outcome: record.threatOutcome == .recorded ? "" : record.outcomeTitle, source: .audit)
+        }
+        guard ["create", "write", "rename", "clone", "copyfile"].contains(record.kind) || record.operation == "修改后关闭" else { return nil }
+        let program = (record.executable.split(separator: "/").last.map(String.init) ?? "").lowercased()
+        guard downloadTools.contains(program) else { return nil }
+        return AIBehaviorEvent(id: base.id, date: record.date, tool: record.aiTool, kind: .download, subject: record.destination ?? record.path,
+                               detail: "由 %{0} 下载", detailArguments: [program], workingDirectory: base.cwd, source: .audit)
+    }
+
+    /// Audit events a hook already explains are dropped, and so are the create/write/close repeats of one download.
+    static func merge(hook: [AIBehaviorEvent], audit: [AIBehaviorEvent]) -> [AIBehaviorEvent] {
+        let transfers = hook.filter { $0.kind == .upload || $0.kind == .download }
+        var kept: [AIBehaviorEvent] = []
+        var seen: [String: Date] = [:]
+        for event in audit.sorted(by: { $0.date > $1.date }) {
+            // The hook row carries the time its "after" report arrived, so it can trail the system event by the whole transfer.
+            if transfers.contains(where: { $0.tool == event.tool && $0.kind == event.kind
+                && $0.date >= event.date.addingTimeInterval(-10) && $0.date <= event.date.addingTimeInterval(900) }) { continue }
+            let key = event.tool + "|" + event.kind.rawValue + "|" + event.subject
+            if let later = seen[key], later.timeIntervalSince(event.date) <= 60 { continue }
+            seen[key] = event.date
+            kept.append(event)
+        }
+        return (hook + kept).sorted { $0.date > $1.date }
+    }
+
+    static func events(calls: [AgentHookRecord], audit: [FileAuditRecord], now: Date = Date()) -> [AIBehaviorEvent] {
+        let hook = pairedCalls(calls).flatMap { events(for: $0, effects: effects(of: $0), now: now) }
+        return merge(hook: hook, audit: audit.compactMap(event(audit:)))
     }
 }

@@ -43,30 +43,22 @@ enum AgentHookProvider: String, CaseIterable, Identifiable, Hashable {
         case .opencode: return home.appendingPathComponent(".config/opencode/plugins/ailock-security-monitor.ts")
         }
     }
-}
-
-struct AgentHookRecord: Identifiable {
-    let id: String
-    let date: Date
-    let provider: String
-    let sessionID: String
-    let callID: String
-    let tool: String
-    let workingDirectory: String
-    let path: String
-    let command: String
-    let outcome: String
-    let decision: String
-    let reason: String
+    /// The tool's own settings folder, created the first time the tool runs on this Mac.
+    var homeURL: URL {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return self == .opencode ? home.appendingPathComponent(".config/opencode") : configURL.deletingLastPathComponent()
+    }
 }
 
 /// Local, metadata-only hook history. Tool output and file contents are never persisted.
-private enum AgentHookHistory {
+/// Targets live in a side table: hooks installed by earlier versions insert positional rows into the main table and
+/// would fail on an extra column, and the hook always runs whichever AI Lock binary the agent's settings name.
+enum AgentHookHistory {
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-    static var url: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("AILock/agent-hook-history.sqlite3")
-    }
+    private static let columns = "e.id,e.event_date,e.provider,e.session_id,e.call_id,e.tool,e.working_directory,e.path,e.command,COALESCE(t.target,''),e.outcome,e.decision,e.reason"
+    static let retention: TimeInterval = 8 * 86400
+    static var url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("AILock/agent-hook-history.sqlite3")
 
     private static func database<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
         let directory = url.deletingLastPathComponent()
@@ -79,39 +71,65 @@ private enum AgentHookHistory {
         }
         defer { sqlite3_close(pointer) }
         sqlite3_busy_timeout(pointer, 3000)
-        guard sqlite3_exec(pointer, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE IF NOT EXISTS agent_hook_events (id TEXT PRIMARY KEY, event_date REAL NOT NULL, provider TEXT NOT NULL, session_id TEXT NOT NULL, call_id TEXT NOT NULL, tool TEXT NOT NULL, working_directory TEXT NOT NULL, path TEXT NOT NULL, command TEXT NOT NULL, outcome TEXT NOT NULL, decision TEXT NOT NULL, reason TEXT NOT NULL); CREATE INDEX IF NOT EXISTS agent_hook_events_date ON agent_hook_events(event_date DESC);", nil, nil, nil) == SQLITE_OK else {
+        guard sqlite3_exec(pointer, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE IF NOT EXISTS agent_hook_events (id TEXT PRIMARY KEY, event_date REAL NOT NULL, provider TEXT NOT NULL, session_id TEXT NOT NULL, call_id TEXT NOT NULL, tool TEXT NOT NULL, working_directory TEXT NOT NULL, path TEXT NOT NULL, command TEXT NOT NULL, outcome TEXT NOT NULL, decision TEXT NOT NULL, reason TEXT NOT NULL); CREATE INDEX IF NOT EXISTS agent_hook_events_date ON agent_hook_events(event_date DESC); CREATE TABLE IF NOT EXISTS agent_hook_targets (id TEXT PRIMARY KEY, event_date REAL NOT NULL, target TEXT NOT NULL);", nil, nil, nil) == SQLITE_OK else {
             throw NSError(domain: "AILock.AgentHooks", code: 2, userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(pointer))])
         }
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         return try body(pointer)
     }
 
+    private static func run(_ db: OpaquePointer, _ sql: String, _ values: [String], date: Date) -> Bool {
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else { return false }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, values[0], -1, transient)
+        sqlite3_bind_double(statement, 2, date.timeIntervalSince1970)
+        for (offset, value) in values.dropFirst().enumerated() {
+            sqlite3_bind_text(statement, Int32(offset + 3), value, -1, transient)
+        }
+        return sqlite3_step(statement) == SQLITE_DONE
+    }
+
     static func upsert(_ record: AgentHookRecord) {
         try? database { db in
-            let sql = "INSERT INTO agent_hook_events VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET event_date=excluded.event_date, working_directory=CASE WHEN excluded.working_directory='' THEN working_directory ELSE excluded.working_directory END, path=CASE WHEN excluded.path='' THEN path ELSE excluded.path END, command=CASE WHEN excluded.command='' THEN command ELSE excluded.command END, outcome=excluded.outcome, decision=excluded.decision, reason=excluded.reason"
-            var statement: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else { return }
-            defer { sqlite3_finalize(statement) }
+            let sql = "INSERT INTO agent_hook_events (id,event_date,provider,session_id,call_id,tool,working_directory,path,command,outcome,decision,reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET event_date=excluded.event_date, working_directory=CASE WHEN excluded.working_directory='' THEN working_directory ELSE excluded.working_directory END, path=CASE WHEN excluded.path='' THEN path ELSE excluded.path END, command=CASE WHEN excluded.command='' THEN command ELSE excluded.command END, outcome=excluded.outcome, decision=excluded.decision, reason=excluded.reason"
             let values = [record.id, record.provider, record.sessionID, record.callID, record.tool,
                           record.workingDirectory, record.path, record.command, record.outcome,
                           record.decision, record.reason]
-            sqlite3_bind_text(statement, 1, record.id, -1, transient)
-            sqlite3_bind_double(statement, 2, record.date.timeIntervalSince1970)
-            for (offset, value) in values.dropFirst().enumerated() {
-                sqlite3_bind_text(statement, Int32(offset + 3), value, -1, transient)
+            guard run(db, sql, values, date: record.date) else { return }
+            if !record.target.isEmpty {
+                _ = run(db, "INSERT OR REPLACE INTO agent_hook_targets (id,event_date,target) VALUES(?,?,?)", [record.id, record.target], date: record.date)
             }
-            guard sqlite3_step(statement) == SQLITE_DONE else { return }
-            sqlite3_exec(db, "DELETE FROM agent_hook_events WHERE id IN (SELECT id FROM agent_hook_events ORDER BY event_date DESC LIMIT -1 OFFSET 5000)", nil, nil, nil)
+            let cutoff = Date().timeIntervalSince1970 - retention
+            sqlite3_exec(db, "DELETE FROM agent_hook_events WHERE event_date < \(cutoff); DELETE FROM agent_hook_targets WHERE event_date < \(cutoff)", nil, nil, nil)
+            sqlite3_exec(db, "DELETE FROM agent_hook_events WHERE id IN (SELECT id FROM agent_hook_events ORDER BY event_date DESC LIMIT -1 OFFSET 50000)", nil, nil, nil)
         }
     }
 
     static func recent(limit: Int = 300) -> [AgentHookRecord] {
+        select("ORDER BY e.event_date DESC LIMIT ?") { statement in sqlite3_bind_int(statement, 1, Int32(clamping: limit)) }
+    }
+
+    /// Rows added or updated after `date`, oldest first; an "after" report moves its row forward in time.
+    static func records(after date: Date) -> [AgentHookRecord] {
+        select("WHERE e.event_date > ? ORDER BY e.event_date") { statement in sqlite3_bind_double(statement, 1, date.timeIntervalSince1970) }
+    }
+
+    static func records(from start: Date, to end: Date, limit: Int) -> [AgentHookRecord] {
+        select("WHERE e.event_date >= ? AND e.event_date < ? ORDER BY e.event_date DESC LIMIT ?") { statement in
+            sqlite3_bind_double(statement, 1, start.timeIntervalSince1970)
+            sqlite3_bind_double(statement, 2, end.timeIntervalSince1970)
+            sqlite3_bind_int(statement, 3, Int32(clamping: limit))
+        }
+    }
+
+    private static func select(_ clause: String, bind: (OpaquePointer) -> Void) -> [AgentHookRecord] {
         (try? database { db in
             var statement: OpaquePointer?
-            guard sqlite3_prepare_v2(db, "SELECT id,event_date,provider,session_id,call_id,tool,working_directory,path,command,outcome,decision,reason FROM agent_hook_events ORDER BY event_date DESC LIMIT ?", -1, &statement, nil) == SQLITE_OK,
-                  let statement else { return [] }
+            let sql = "SELECT \(columns) FROM agent_hook_events e LEFT JOIN agent_hook_targets t ON t.id = e.id \(clause)"
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else { return [] }
             defer { sqlite3_finalize(statement) }
-            sqlite3_bind_int(statement, 1, Int32(clamping: limit))
+            bind(statement)
             func string(_ index: Int32) -> String {
                 guard let value = sqlite3_column_text(statement, index) else { return "" }
                 return String(cString: value)
@@ -120,15 +138,15 @@ private enum AgentHookHistory {
             while sqlite3_step(statement) == SQLITE_ROW {
                 result.append(AgentHookRecord(id: string(0), date: Date(timeIntervalSince1970: sqlite3_column_double(statement, 1)),
                     provider: string(2), sessionID: string(3), callID: string(4), tool: string(5),
-                    workingDirectory: string(6), path: string(7), command: string(8), outcome: string(9),
-                    decision: string(10), reason: string(11)))
+                    workingDirectory: string(6), path: string(7), command: string(8), target: string(9), outcome: string(10),
+                    decision: string(11), reason: string(12)))
             }
             return result
         }) ?? []
     }
 
     static func clear() {
-        _ = try? database { db in sqlite3_exec(db, "DELETE FROM agent_hook_events", nil, nil, nil) }
+        _ = try? database { db in sqlite3_exec(db, "DELETE FROM agent_hook_events; DELETE FROM agent_hook_targets", nil, nil, nil) }
     }
 }
 
@@ -174,6 +192,14 @@ final class AgentHookManager: ObservableObject {
             try Self.editConfig(provider, install: false, monitorOnly: false)
             statuses[provider] = "已移除 · 重启 \(provider.executable) 后生效"
         } catch { statuses[provider] = "移除失败：\(error.localizedDescription)" }
+    }
+
+    /// Hooked tools whose calls reach the history, monitor-only or installed by an older version.
+    func isConnected(_ provider: AgentHookProvider) -> Bool { statuses[provider]?.contains("已接入") == true }
+
+    /// Supported tools that have run on this Mac.
+    var detected: [AgentHookProvider] {
+        AgentHookProvider.allCases.filter { FileManager.default.fileExists(atPath: $0.homeURL.path) }
     }
 
     private static func isInstalled(_ provider: AgentHookProvider) -> Bool {
@@ -390,6 +416,7 @@ private struct AgentHookInput {
     let cwd: String
     let path: String
     let command: String
+    let target: String
     let outcome: String
     let duration: String
     let input: [String: Any]
@@ -410,7 +437,14 @@ private struct AgentHookInput {
         let executionID = text("execution_id")
         let eventTool = text("tool_name", "toolName", "name")
         let nestedTool = detailText("tool_name", "mcp_tool_name", "toolName", "name")
-        tool = !eventTool.isEmpty ? eventTool : (!nestedTool.isEmpty ? nestedTool : eventName)
+        let named = !eventTool.isEmpty ? eventTool : (!nestedTool.isEmpty ? nestedTool : eventName)
+        // Windsurf reports MCP calls by the bare tool name; other agents already prefix it (mcp__server__tool).
+        let server = detailText("mcp_server_name", "server_name", "serverName")
+        if !named.lowercased().contains("mcp"), !server.isEmpty || eventName.lowercased().contains("mcp") {
+            tool = "mcp__" + (server.isEmpty ? "" : server + "__") + named
+        } else {
+            tool = named
+        }
         cwd = !text("cwd", "working_directory", "workingDirectory").isEmpty
             ? text("cwd", "working_directory", "workingDirectory")
             : detailText("cwd", "working_directory", "workingDirectory")
@@ -430,6 +464,12 @@ private struct AgentHookInput {
         command = (args["command"] as? String) ?? (args["command_line"] as? String) ?? (args["cmd"] as? String)
             ?? (args["shell_command"] as? String) ?? (details["command_line"] as? String)
             ?? (object["command"] as? String) ?? ""
+        let targetKeys = ["url", "uri", "query", "search_query", "pattern", "glob", "regex"]
+        let lowerTool = tool.lowercased()
+        target = targetKeys.compactMap { args[$0] as? String }.first(where: { !$0.isEmpty })
+            // Gemini's web_fetch takes the URLs inside a prompt; elsewhere a prompt is instructions, not a target.
+            ?? (lowerTool.contains("web") || lowerTool.contains("fetch") ? args["prompt"] as? String : nil)
+            ?? ""
         let rawOutcome = text("outcome", "status").lowercased()
         if eventName.lowercased().contains("failure") || rawOutcome.contains("error") || rawOutcome.contains("fail") { outcome = "失败" }
         else if eventName.lowercased().contains("post") || eventName.lowercased().contains("after") { outcome = "已完成" }
@@ -476,6 +516,7 @@ enum AgentHookRuntime {
             id: "\(provider.argument):\(event.sessionID.isEmpty ? "unknown-session" : event.sessionID):\(key)",
             date: Date(), provider: provider.rawValue, sessionID: event.sessionID, callID: event.callID,
             tool: event.tool, workingDirectory: event.cwd, path: event.path, command: safeCommand,
+            target: redact(String(event.target.prefix(300))),
             outcome: status, decision: "仅记录；允许继续", reason: warning ?? ""
         )
         AgentHookHistory.upsert(record)

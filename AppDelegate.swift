@@ -364,6 +364,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             DashboardWindow.hideFunctionalWindows()
             overviewPopover.behavior = .transient
             overviewPopover.animates = true
+            // The popover is sized once from its content, so today's AI behaviour must be loaded before that.
+            AIBehaviorLog.shared.refresh()
             let overview = LumenOverviewView()
             let hostingController = NSHostingController(rootView: AnyView(overview))
             hostingController.view.appearance = DashboardWindow.preferredAppearance

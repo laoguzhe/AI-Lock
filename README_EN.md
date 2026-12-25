@@ -25,13 +25,13 @@ On first launch, AI Lock installs its audit extension automatically. Approve the
 
 ## Menu bar: the verdict at a glance
 
-<p align="center"><img src="screenshots/menubar-popover.png" alt="Menu bar popover with today's blocked and unblocked high-risk actions, AI tools on this Mac, feature switches and search" width="380"></p>
+<p align="center"><img src="screenshots/menubar-popover.png" alt="Menu bar popover with today's blocked and unblocked high-risk actions, today's AI behavior, feature switches and search" width="380"></p>
 
 Click the AI Lock icon in the menu bar. The top of the popover shows today's verdict: how many high-risk actions were blocked and how many were not, with the matching records listed below. Click a record to jump straight to its details in AI Activity.
 
 Further down, in order:
 
-- the AI tools installed on this Mac;
+- today's AI behavior: how many files were read, edited and deleted, how many commands were run, how many times software was installed, plugins were used, web pages were visited and files were downloaded or uploaded, plus the latest 3 records. Click any category to open its full log;
 - the status of AI Activity and Network Activity;
 - switches for Dock Lock and Menu Bar Organizer;
 - a search field;
@@ -53,7 +53,7 @@ AI Activity is the first page of the main window. It gives the verdict first, th
   - counts by AI tool;
   - counts by risk type: Keys & Privacy, Files Leaving, Startup Items, Admin Rights, Download & Run, Tampering and Other.
 - **Recent risky actions:** plain-language notes on which AI did what, what it could lead to, and whether it was blocked, allowed or only logged. Click Details for the process chain, paths and other technical information.
-- **All Records:** for deeper digging, with five tabs: File Events, Running Processes, AI Calls, Security Timeline, and Apps & Network. Filter by program, app, operation and time.
+- **All Records:** for deeper digging, with five tabs: AI Behavior, File Events, Running Processes, Security Timeline, and Apps & Network. Filter by program, app, operation and time.
 
 AI Lock sends a notification in two cases: programs an AI started are still running after the AI quits, or a program started by AI stays above 80% CPU for 2 minutes. From the notification you can end the program or stop further reminders.
 
@@ -111,11 +111,10 @@ Actions you chose Always Allow for are listed under Always Allowed, and you can 
 
   These events are not limited to AI processes; events started by an AI process tree carry an AI tag. Metadata only, kept on this Mac for 7 days.
 - **Running Processes:** lists only AI process trees and unsigned or ad-hoc signed programs, with signing ID, Team ID, lineage, command line, working directory and listening ports. A background sample runs every 5 seconds. Before ending a program, AI Lock rechecks its PID, start time and path, asks it to quit, and force-ends it only if it is still running 3 seconds later. Use the built-in Activity Monitor for ordinary processes.
-- **AI Calls (Agent Hooks):** under AI Activity › Settings › AI Call Monitoring, you can install hooks for Claude Code, Codex, Cursor, Windsurf, Gemini CLI and OpenCode.
-  - Records sessions, tools, paths or commands, and completion, failure or block status for calls that pass through the hooks.
-  - Rules can block some writes to sensitive paths or dangerous commands.
-  - Event metadata and rules stay on the Mac; file contents and tool output are not stored.
-  - Hooks cover only calls that trigger them; they are not a system-wide monitor.
+- **AI Behavior:** for today, yesterday or the last 7 days, lists which files each AI tool read and edited, which commands it ran, which web pages it visited and which plugins it used, plus the deletes, software installs, downloads and uploads found inside its commands (such as rm, pip install, curl -o, scp, git push). Filter by category or AI tool, or search.
+  - File reads and edits, commands, web visits and plugins come from the AI tools' own hooks, supported for Claude Code, Codex, Cursor, Windsurf, Gemini CLI and OpenCode. When one of these tools is on the Mac but not connected yet, the popover and this tab say so; click Set Up to connect it (record-only, never blocks, the original settings are backed up first, and it takes effect after restarting that tool).
+  - Uploads and downloads are also picked up by the audit extension, so they show even for AI tools without hooks.
+  - Only paths, commands and URLs are kept, never file contents or tool output, on this Mac for 8 days.
 - Requires installing the audit extension, approving it in System Settings and giving it Full Disk Access. **Only release builds packaged with the approved profile include the extension.** See the [extension notes](extensions/README.md) for status and limitations.
 
 </details>

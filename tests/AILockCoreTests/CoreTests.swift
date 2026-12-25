@@ -569,9 +569,6 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(AuditAIRules.displayName(executable: "/Users/test/.local/share/claude/versions/2.0.1"), "Claude Code")
         XCTAssertEqual(AuditAIRules.displayName(executable: "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper (Plugin).app/Contents/MacOS/Cursor Helper (Plugin)"), "Cursor")
         XCTAssertEqual(AuditAIRules.displayName(executable: "/opt/homebrew/bin/node", lineage: ["node"]), "node", "Unknown tools keep their program name")
-        XCTAssertTrue(AuditAIRules.isKnownTool("Claude Code"))
-        XCTAssertTrue(AuditAIRules.isKnownTool("OpenCode"), "Product names without a matching keyword still count")
-        XCTAssertFalse(AuditAIRules.isKnownTool("curl"), "A fallback program name is not an AI tool")
 
         let ssh = event("open", path: "/Users/test/.ssh/id_rsa", age: 10)
         XCTAssertEqual(ssh.threat?.title, "访问你的 SSH 密钥")

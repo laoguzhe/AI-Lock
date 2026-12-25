@@ -3,7 +3,7 @@ import SwiftUI
 
 // ============================================================================
 //  菜单栏总览弹窗
-//  按杀毒软件的思路：先给今天拦住、没拦住和数据外泄的数量，紧跟着列出对应的操作，然后是本机 AI 工具、功能开关和搜索。
+//  按杀毒软件的思路：先给今天拦住、没拦住和数据外泄的数量，紧跟着列出对应的操作，然后是今天的 AI 行为、功能开关和搜索。
 //  资源读数只留底部一行小字，超过预警阈值时变色。
 // ============================================================================
 
@@ -14,7 +14,6 @@ struct LumenOverviewView: View {
     @ObservedObject private var badgeCenter = ModuleBadgeCenter.shared
     @ObservedObject private var audit = AuditExtensionClient.shared
     @ObservedObject private var extensions = SystemExtensionController.shared
-    @ObservedObject private var aiProcesses = AIProcessWatcher.shared
 
     @AppStorage("overview.fontScale.v1") private var fontSize = 1.0
     @AppStorage("overview.language") private var selectedEnglish = false
@@ -26,7 +25,6 @@ struct LumenOverviewView: View {
     @State private var needsDiskAccess = false
     @State private var dockLockEnabled = DashboardWindow.dockLockEnabled
     @State private var dragging: String?
-    @State private var installedAIApps: [(name: String, path: String)] = []
     /// 不直接观察网络记录器：它每 2 秒更新一次速率，弹窗只关心今天的上传记录。
     @State private var aiUploads: [OverviewUpload] = []
 
@@ -52,7 +50,7 @@ struct LumenOverviewView: View {
             .hairlineBottom()
 
             VStack(alignment: .leading, spacing: 12) {
-                aiToolsSection(stats)
+                AIBehaviorSection()
                 if !featureModules.isEmpty { featureSection }
                 footer
             }
@@ -66,11 +64,6 @@ struct LumenOverviewView: View {
         .preferredColorScheme(DashboardWindow.preferredColorScheme)
         .onAppear {
             Lumen.scale = resolvedScale
-            installedAIApps = Self.findInstalledAIApps()
-            ApplicationCatalog.shared.refreshIfNeeded()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: ApplicationCatalog.didUpdate)) { _ in
-            installedAIApps = Self.findInstalledAIApps()
         }
         .onReceive(NetworkActivityRecorder.shared.$programs) { programs in
             let next = OverviewUpload.today(programs)
@@ -247,75 +240,6 @@ struct LumenOverviewView: View {
 
     private var rowDivider: some View {
         Rectangle().fill(Lumen.Palette.hairlineSoft).frame(height: 1).padding(.leading, 34)
-    }
-
-    // ---------------------------------------------------------------- 本机 AI 工具
-
-    private func aiToolsSection(_ stats: AuditThreatStats) -> some View {
-        let tools = localAITools(stats)
-        return VStack(alignment: .leading, spacing: 6) {
-            sectionHeader("本机 AI 工具") { EmptyView() }
-            Group {
-                if tools.isEmpty {
-                    Text(L10n.text("还没有发现本机的 AI 工具"))
-                        .font(.system(size: 11.5 * Lumen.scale))
-                        .foregroundStyle(Lumen.Palette.textMuted)
-                        .padding(.horizontal, 4)
-                        .frame(height: 24)
-                } else {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 62), spacing: 4)], spacing: 4) {
-                        ForEach(tools, id: \.name) { tool in
-                            AIToolTile(name: tool.name, icon: tool.icon) { open(.files) }
-                        }
-                    }
-                }
-            }
-            .padding(6)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .lumenPanel(radius: 10)
-        }
-    }
-
-    /// 装在本机的 AI 应用，加上近 7 天有记录或正在运行的 AI（命令行工具没有应用包，只能这样发现）。
-    private func localAITools(_ stats: AuditThreatStats) -> [(name: String, icon: NSImage?)] {
-        var icons: [String: NSImage] = [:]
-        var names = Set<String>()
-        for app in installedAIApps {
-            names.insert(app.name)
-            icons[app.name] = icons[app.name] ?? AIProcessWatcher.icon(bundle: app.path)
-        }
-        // 认不出产品时工具名会退回成命令名（如 curl），这种不列。
-        func addObserved(_ name: String, root: String?) {
-            let bundle = Self.appBundle(root, named: name)
-            guard bundle != nil || AuditAIRules.isKnownTool(name) else { return }
-            names.insert(name)
-            if icons[name] == nil, let bundle { icons[name] = AIProcessWatcher.icon(bundle: bundle) }
-        }
-        for group in aiProcesses.groups {
-            addObserved(group.tool, root: group.processes.first?.identity.map { $0.aiRootExecutable ?? $0.executable })
-        }
-        for tool in stats.tools {
-            let record = audit.incidents.first { $0.tool == tool.name }?.records.first
-            addObserved(tool.name, root: record.map { $0.attribution?.rootExecutable ?? $0.executable })
-        }
-        return names.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }.map { (name: $0, icon: icons[$0]) }
-    }
-
-    /// 归属根所在、且与工具同名的应用包。命令行 AI 的根可能是启动它的终端或编辑器（比如在 Devin 里跑 Claude Code），名字对不上就不算。
-    private static func appBundle(_ root: String?, named name: String) -> String? {
-        guard let root, let range = root.range(of: ".app/") else { return nil }
-        let bundle = String(root[..<range.lowerBound]) + ".app"
-        return URL(fileURLWithPath: bundle).deletingPathExtension().lastPathComponent == name ? bundle : nil
-    }
-
-    /// 按应用包名匹配，和 AI 活动里显示的工具名一致。纯后台的辅助程序（如 Claude Code URL Handler）不算。
-    private static func findInstalledAIApps() -> [(name: String, path: String)] {
-        ApplicationCatalog.shared.entries.compactMap { entry in
-            let name = entry.url.deletingPathExtension().lastPathComponent
-            guard AuditAIRules.matches(name),
-                  Bundle(url: entry.url)?.object(forInfoDictionaryKey: "LSBackgroundOnly") as? Bool != true else { return nil }
-            return (name: name, path: entry.url.path)
-        }
     }
 
     private func sectionHeader<Trailing: View>(_ title: String, @ViewBuilder trailing: () -> Trailing) -> some View {
@@ -708,36 +632,159 @@ private struct OverviewUploadRow: View {
 }
 
 // ============================================================================
-// MARK: - 本机 AI 工具
+// MARK: - AI 行为
 // ============================================================================
 
-private struct AIToolTile: View {
-    let name: String
-    /// 命令行工具没有应用图标，用名字首字母代替。
-    let icon: NSImage?
+/// 今天各类行为的次数，加最近 3 条。点类别或记录打开「全部记录 › AI 行为」；弹窗打开后高度固定，不在里面展开。
+private struct AIBehaviorSection: View {
+    @ObservedObject private var log = AIBehaviorLog.shared
+    @ObservedObject private var hooks = AgentHookManager.shared
+
+    var body: some View {
+        let events = log.events
+        let counts = Dictionary(grouping: events, by: \.kind).mapValues(\.count)
+        let recent = Array(events.prefix(3))
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(L10n.text("AI 行为"))
+                    .font(.system(size: 11.5 * Lumen.scale, weight: .semibold))
+                    .foregroundStyle(Lumen.Palette.text)
+                Spacer(minLength: 0)
+                Text(L10n.text("今天"))
+                    .font(.system(size: 10.5 * Lumen.scale))
+                    .foregroundStyle(Lumen.Palette.textFaint)
+            }
+            .padding(.horizontal, 2)
+            VStack(spacing: 0) {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 3), spacing: 2) {
+                    ForEach(AIBehaviorKind.allCases) { kind in
+                        BehaviorTile(kind: kind, count: counts[kind] ?? 0) { AIActivityNavigation.showBehavior(kind) }
+                    }
+                }
+                .padding(6)
+                VStack(spacing: 0) {
+                    if recent.isEmpty {
+                        Text(L10n.text(hooks.detected.contains(where: { hooks.isConnected($0) })
+                                       ? "今天 AI 还没有操作" : "接入 AI 工具后，这里会记录它读写了哪些文件、运行了哪些命令"))
+                            .font(.system(size: 11 * Lumen.scale))
+                            .foregroundStyle(Lumen.Palette.textMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                    } else {
+                        ForEach(Array(recent.enumerated()), id: \.element.id) { index, event in
+                            BehaviorRow(event: event) { AIActivityNavigation.showBehavior(nil, focus: event.id) }
+                                .overlay(alignment: .top) { if index > 0 { divider.padding(.leading, 34) } }
+                        }
+                        if events.count > recent.count {
+                            Button { AIActivityNavigation.showBehavior(nil) } label: {
+                                HStack(spacing: 2) {
+                                    Text(L10n.format("查看全部 %{0} 条", arguments: [String(events.count)]))
+                                    Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
+                                    Spacer(minLength: 0)
+                                }
+                                .font(.system(size: 10.5 * Lumen.scale))
+                                .foregroundStyle(Lumen.Palette.textMuted)
+                                .padding(.leading, 34)
+                                .frame(height: 26)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .overlay(alignment: .top) { divider.padding(.leading, 34) }
+                        }
+                    }
+                }
+                .overlay(alignment: .top) { divider }
+                AgentHookConnectPrompt(compact: true)
+                    .overlay(alignment: .top) { divider }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .lumenPanel(radius: 10)
+        }
+        .onAppear { log.acquire("overview") }
+        .onDisappear { log.release("overview") }
+    }
+
+    private var divider: some View {
+        Rectangle().fill(Lumen.Palette.hairlineSoft).frame(height: 1)
+    }
+}
+
+private struct BehaviorTile: View {
+    let kind: AIBehaviorKind
+    let count: Int
     let action: () -> Void
     @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 4) {
-                AppGlyph(name: name, image: icon, size: 30)
-                Text(name)
-                    .font(.system(size: 10 * Lumen.scale))
-                    .foregroundStyle(Lumen.Palette.textMuted)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-                    .truncationMode(.tail)
+            HStack(spacing: 7) {
+                Image(systemName: kind.symbol)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(count > 0 ? kind.ink : Lumen.Palette.textGhost)
+                    .frame(width: 24, height: 24)
+                    .background(count > 0 ? kind.wash : Lumen.Palette.fill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(String(count))
+                        .font(.system(size: 14 * Lumen.scale, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(count > 0 ? (kind == .upload ? Lumen.Palette.cautionInk : Lumen.Palette.text) : Lumen.Palette.textFaint)
+                    Text(L10n.text(kind.title))
+                        .font(.system(size: 10 * Lumen.scale))
+                        .foregroundStyle(Lumen.Palette.textMuted)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
+                Spacer(minLength: 0)
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 6)
-            .padding(.horizontal, 2)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
             .background(hovering ? Lumen.Palette.fill : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .help(name)
+        .help(L10n.text("查看明细"))
+    }
+}
+
+private struct BehaviorRow: View {
+    let event: AIBehaviorEvent
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: event.kind.symbol)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(event.kind.ink)
+                    .frame(width: 16)
+                Text(event.tool)
+                    .fontWeight(.semibold)
+                    .fixedSize()
+                Text(event.shortSubject)
+                    .foregroundStyle(Lumen.Palette.textMuted)
+                    .truncationMode(.middle)
+                Spacer(minLength: 4)
+                if !event.outcome.isEmpty { Pill(event.outcome, tone: event.outcomeTone) }
+                Text(event.date.formatted(.dateTime.hour().minute().locale(Locale(identifier: L10n.isEnglish ? "en_US" : "zh_CN"))))
+                    .font(Lumen.Typo.mono(10))
+                    .foregroundStyle(Lumen.Palette.textFaint)
+                    .fixedSize()
+            }
+            .font(.system(size: 11.5 * Lumen.scale))
+            .foregroundStyle(Lumen.Palette.text)
+            .lineLimit(1)
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(hovering ? Lumen.Palette.fill : .clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help(L10n.text(event.kind.title) + (L10n.isEnglish ? ": " : "：") + event.subject)
     }
 }
 

@@ -12,7 +12,7 @@ import SwiftUI
 struct LumenFileActivityView: View {
     private let audit = AuditExtensionClient.shared
     @State private var advanced = false
-    @State private var section: AIActivitySection = .files
+    @State private var section: AIActivitySection = .ai
     @State private var suspended = false
 
     var body: some View {
@@ -29,12 +29,19 @@ struct LumenFileActivityView: View {
         .moduleActivity(module: .files, onResume: { suspended = false }, onSuspend: { suspended = true })
         .onAppear { if !audit.active && !audit.busy { audit.start(root: URL(fileURLWithPath: "/")) } }
         .onAppear { reportBadge(audit.incidents) }
+        .onAppear { if AIActivityNavigation.pendingBehavior != nil { showBehavior() } }
         .onReceive(audit.$incidents) { reportBadge($0) }
         .onReceive(NotificationCenter.default.publisher(for: .showAIProcesses)) { _ in
             section = .processes
             advanced = true
         }
         .onReceive(NotificationCenter.default.publisher(for: .showAIIncident)) { _ in advanced = false }
+        .onReceive(NotificationCenter.default.publisher(for: .showAIBehavior)) { _ in showBehavior() }
+    }
+
+    private func showBehavior() {
+        section = .ai
+        advanced = true
     }
 
     /// The sidebar badge counts today's risky AI actions, not raw events.
@@ -648,7 +655,7 @@ private struct ThreatIncidentRow: View {
 // ============================================================================
 
 enum AIActivitySection: String, CaseIterable, Identifiable {
-    case files = "文件记录", processes = "运行中的进程", ai = "AI 调用", system = "安全时间线", apps = "应用与网络"
+    case ai = "AI 行为", files = "文件记录", processes = "运行中的进程", system = "安全时间线", apps = "应用与网络"
     var id: String { rawValue }
 }
 
@@ -658,7 +665,7 @@ private struct AIActivityAdvancedView: View {
     @ObservedObject private var localizationState = LumenLanguageState.shared
     @ObservedObject private var audit = AuditExtensionClient.shared
     @ObservedObject private var extensions = SystemExtensionController.shared
-    @ObservedObject private var agentEvents = AgentHookStore.shared
+    @ObservedObject private var behavior = AIBehaviorLog.shared
     @ObservedObject private var timeline = SecurityTimeline.shared
     @ObservedObject private var telemetry = ProcessTelemetryClient.shared
     @StateObject private var activity = SecurityActivityMonitor()
@@ -710,7 +717,7 @@ private struct AIActivityAdvancedView: View {
     var body: some View {
         let _ = localizationState.revision
         // Filter once per render; the page redraws on every extension delivery.
-        let records = (section == .ai || section == .files) ? filteredRecords() : []
+        let records = section == .files ? filteredRecords() : []
         let selectedRecord = records.first { $0.id == selected } ?? timeline.events.first { $0.id == selected }
         ModulePage(
             module: .files,
@@ -724,7 +731,7 @@ private struct AIActivityAdvancedView: View {
             Button(L10n.text("清空历史"), role: .destructive) {
                 audit.clearHistory()
                 activity.clearHistory()
-                agentEvents.clearHistory()
+                behavior.clearHistory()
                 timeline.clear()
                 frozen = []
                 selected = nil
@@ -753,8 +760,8 @@ private struct AIActivityAdvancedView: View {
                     if !paused { frozen = audit.events }
                     paused.toggle()
                 }
-                Button(L10n.text("导出 JSON…")) { exportRecords(records) }.disabled(records.isEmpty && activity.events.isEmpty && agentEvents.events.isEmpty && timeline.events.isEmpty)
-                Button(L10n.text("清空历史…")) { confirmClear = true }.disabled(audit.events.isEmpty && activity.events.isEmpty && agentEvents.events.isEmpty && timeline.events.isEmpty)
+                Button(L10n.text("导出 JSON…")) { exportRecords(records) }.disabled(records.isEmpty && activity.events.isEmpty && behavior.events.isEmpty && timeline.events.isEmpty)
+                Button(L10n.text("清空历史…")) { confirmClear = true }.disabled(audit.events.isEmpty && activity.events.isEmpty && behavior.events.isEmpty && timeline.events.isEmpty)
                 Divider()
                 Button(L10n.text("查询审计扩展")) { extensions.queryAudit() }.disabled(extensions.busy)
                 Button(L10n.text("安装 / 更新审计扩展")) { extensions.activateAudit() }.disabled(extensions.busy)
@@ -789,13 +796,10 @@ private struct AIActivityAdvancedView: View {
                 .id(localizationState.revision)
 
                 switch section {
+                case .ai:
+                    AIBehaviorPage()
                 case .processes:
                     AIProcessTable()
-                case .ai:
-                    aiBehaviorPanel
-                    filterPanel
-                    eventTable(records.filter(\.isAI))
-                    if let record = selectedRecord { detailPanel(record) }
                 case .system:
                     securityPanel
                     if let record = timeline.events.first(where: { $0.id == selected }) { detailPanel(record) }
@@ -826,61 +830,6 @@ private struct AIActivityAdvancedView: View {
     private func detailPanel(_ record: FileAuditRecord) -> some View {
         LumenPanel("选中事件详情", code: "DETAIL") {
             AuditEventDetail(record: record)
-        }
-    }
-
-    private var aiBehaviorPanel: some View {
-        LumenPanel("AI 调用记录", code: "AI ACTIVITY") {
-            VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
-                Text(L10n.text("通过本机 Agent 工具钩子记录调用时间、工具、命令和目标路径。风险提示只供人工核对，监视模式不会阻止操作；提示词和模型回复正文不会保存。"))
-                    .font(Lumen.Typo.caption())
-                    .foregroundStyle(Lumen.Palette.textMuted)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if agentEvents.events.isEmpty {
-                    Text(L10n.text("尚无 AI 工具调用记录。可在设置 › AI 活动中选择要监视的工具。"))
-                        .font(Lumen.Typo.caption())
-                        .foregroundStyle(Lumen.Palette.textFaint)
-                        .padding(.vertical, 5)
-                } else {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(agentEvents.events.prefix(12)) { event in
-                            HStack(alignment: .top, spacing: 9) {
-                                Image(systemName: event.reason.isEmpty ? "checkmark.circle" : "exclamationmark.triangle.fill")
-                                    .foregroundStyle(event.reason.isEmpty ? Lumen.Palette.activeInk : Lumen.Palette.cautionInk)
-                                    .frame(width: 15)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack {
-                                        Text(event.provider).font(.system(size: 11, weight: .semibold))
-                                        Text("· \(event.tool) · \(event.outcome)")
-                                            .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textMuted)
-                                        Spacer()
-                                        Text(event.date.formatted(date: .omitted, time: .shortened))
-                                            .font(Lumen.Typo.mono(10)).foregroundStyle(Lumen.Palette.textFaint)
-                                    }
-                                    if !event.reason.isEmpty {
-                                        Text(L10n.text(event.reason)).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.cautionInk)
-                                    }
-                                    let target = !event.path.isEmpty ? event.path : event.command
-                                    if !target.isEmpty {
-                                        Text(target).font(Lumen.Typo.mono(10)).foregroundStyle(Lumen.Palette.textMuted)
-                                            .lineLimit(2).textSelection(.enabled)
-                                    }
-                                    if !event.workingDirectory.isEmpty {
-                                        Text(L10n.format("工作目录：%{0}", arguments: [event.workingDirectory])).font(Lumen.Typo.mono(9)).foregroundStyle(Lumen.Palette.textFaint)
-                                            .lineLimit(1).textSelection(.enabled)
-                                    }
-                                }
-                            }
-                            .padding(.vertical, 6)
-                            if event.id != agentEvents.events.prefix(12).last?.id {
-                                Divider().overlay(Lumen.Palette.hairlineSoft)
-                            }
-                        }
-                    }
-                }
-                NoticeBar(level: .info, text: "风险标签是基于命令片段、工具名称或敏感路径的启发式提示。工具钩子记录的是 Agent 发起的调用，不保证操作已经成功，也不涵盖未接入的程序；需和下方系统文件审计、进程网络活动交叉核实。")
-            }
         }
     }
 
@@ -1257,7 +1206,7 @@ private struct AIActivityAdvancedView: View {
             if let attribution = event.attribution { row["attribution"] = attribution.kind; row["lineage"] = attribution.lineage }
             return row
         }
-        let agentRows: [[String: Any]] = agentEvents.events.map { event in
+        let agentRows: [[String: Any]] = AgentHookHistory.recent(limit: 50000).map { event in
             [
                 "time": ISO8601DateFormatter().string(from: event.date),
                 "provider": event.provider,
@@ -1267,6 +1216,7 @@ private struct AIActivityAdvancedView: View {
                 "workingDirectory": event.workingDirectory,
                 "path": event.path,
                 "command": event.command,
+                "target": event.target,
                 "outcome": event.outcome,
                 "decision": event.decision,
                 "warningHeuristic": event.reason
@@ -1684,5 +1634,386 @@ private struct FileEventRow: View {
                     .help(record.path)
             }
         }
+    }
+}
+
+// ============================================================================
+// MARK: - AI 行为
+//  菜单栏弹窗和「全部记录 › AI 行为」共用：AI 工具钩子报告的每次调用（读写文件、运行命令、访问网页、调用插件），
+//  加上审计扩展看到的上传和下载，按大白话归类。只有路径、命令和网址，没有文件内容。
+// ============================================================================
+
+/// Today's AI behaviour. Hook rows are read incrementally while someone is looking; uploads and downloads the audit
+/// extension saw come from its in-memory history. Main thread only.
+final class AIBehaviorLog: ObservableObject {
+    static let shared = AIBehaviorLog()
+    /// Newest first.
+    @Published private(set) var events: [AIBehaviorEvent] = []
+
+    private var day = Calendar.current.startOfDay(for: Date())
+    private var rows: [String: AgentHookRecord] = [:]
+    private var classified: [String: (signature: String, effects: [AIBehaviorClassifier.Effect])] = [:]
+    private var watermark = Date.distantPast
+    private var auditMark = ""
+    private var dirty = true
+    private var users = Set<String>()
+    private var timer: Timer?
+
+    func acquire(_ owner: String) {
+        users.insert(owner)
+        refresh()
+        guard timer == nil else { return }
+        let timer = Timer(timeInterval: 3, repeats: true) { [weak self] _ in self?.refresh() }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    func release(_ owner: String) {
+        users.remove(owner)
+        guard users.isEmpty else { return }
+        timer?.invalidate()
+        timer = nil
+    }
+
+    func refresh() {
+        let today = Calendar.current.startOfDay(for: Date())
+        if today != day { day = today; rows = [:]; classified = [:]; watermark = .distantPast; dirty = true }
+        for row in AgentHookHistory.records(after: max(watermark, day)) {
+            rows[row.id] = row
+            watermark = max(watermark, row.date)
+            dirty = true
+        }
+        let audit = AuditExtensionClient.shared.events
+        let mark = "\(audit.count)|\(audit.first?.id.uuidString ?? "")|\(audit.last?.id.uuidString ?? "")"
+        if mark != auditMark { auditMark = mark; dirty = true }
+        // A call still waiting for its "after" report turns into "not completed" with time alone.
+        guard dirty || events.contains(where: { $0.outcome == "进行中" }) else { return }
+        dirty = false
+        let now = Date()
+        var hook: [AIBehaviorEvent] = []
+        for call in AIBehaviorDigest.pairedCalls(Array(rows.values)) {
+            let signature = [call.tool, call.path, call.command, call.target].joined(separator: "\u{1f}")
+            let effects: [AIBehaviorClassifier.Effect]
+            if let cached = classified[call.id], cached.signature == signature {
+                effects = cached.effects
+            } else {
+                effects = AIBehaviorDigest.effects(of: call)
+                classified[call.id] = (signature, effects)
+            }
+            hook += AIBehaviorDigest.events(for: call, effects: effects, now: now)
+        }
+        let seen = audit.filter { $0.isAI && $0.date >= today }.compactMap(AIBehaviorDigest.event(audit:))
+        let merged = AIBehaviorDigest.merge(hook: hook, audit: seen)
+        if merged != events { events = merged }
+    }
+
+    func clearHistory() {
+        AgentHookHistory.clear()
+        rows = [:]; classified = [:]; watermark = .distantPast; dirty = true
+        refresh()
+    }
+
+    /// A past period, read once off the main thread.
+    static func load(from start: Date, to end: Date, completion: @escaping ([AIBehaviorEvent]) -> Void) {
+        let audit = AuditExtensionClient.shared.events.filter { $0.isAI && $0.date >= start && $0.date < end }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let events = AIBehaviorDigest.events(calls: AgentHookHistory.records(from: start, to: end, limit: 30000), audit: audit)
+            DispatchQueue.main.async { completion(events) }
+        }
+    }
+}
+
+extension AIBehaviorKind {
+    /// Uploads are the one kind worth a second look; the rest stay neutral.
+    var ink: Color { self == .upload ? Lumen.Palette.cautionInk : Lumen.Palette.textMuted }
+    var wash: Color { self == .upload ? Lumen.Palette.cautionWash : Lumen.Palette.fill }
+}
+
+extension AIBehaviorEvent {
+    private static let leadingDirectoryChange = try! NSRegularExpression(pattern: #"^\s*cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*&&\s*"#)
+
+    var detailText: String { detail.isEmpty ? "" : L10n.format(detail, arguments: detailArguments) }
+    /// Agents start most commands with `cd <project> &&`; the row shows what follows, the details the whole line.
+    var displaySubject: String {
+        guard kind == .command else { return subject }
+        let range = NSRange(subject.startIndex..<subject.endIndex, in: subject)
+        let stripped = Self.leadingDirectoryChange.stringByReplacingMatches(in: subject, range: range, withTemplate: "")
+        return stripped.isEmpty ? subject : stripped
+    }
+    /// The file name instead of the whole path, and the first line of a multi-line command, for tight rows.
+    var shortSubject: String {
+        if [.read, .modify, .delete].contains(kind), subject.hasPrefix("/"), !subject.contains(", ") {
+            return subject.split(separator: "/").last.map(String.init) ?? subject
+        }
+        return displaySubject.split(separator: "\n", omittingEmptySubsequences: true).first.map(String.init) ?? subject
+    }
+    var outcomeTone: PillTone {
+        switch outcome {
+        case "失败": return .danger
+        case "已拦截", "你已拦截": return .active
+        case "你已放行", "超时放行": return .caution
+        default: return .neutral
+        }
+    }
+    /// A file the event names that still exists, for "Show in Finder".
+    var existingFile: String? {
+        ([subject] + detailArguments).first { $0.hasPrefix("/") && FileManager.default.fileExists(atPath: $0) }
+    }
+}
+
+/// Supported AI tools found on this Mac whose calls are not recorded yet, with one button that connects them all.
+struct AgentHookConnectPrompt: View {
+    @ObservedObject private var hooks = AgentHookManager.shared
+    @State private var restart: [String] = []
+    var compact = false
+
+    var body: some View {
+        let missing = hooks.detected.filter { !hooks.isConnected($0) }
+        let separator = L10n.isEnglish ? ", " : "、"
+        if !restart.isEmpty || !missing.isEmpty {
+            HStack(spacing: 8) {
+                Image(systemName: restart.isEmpty ? "exclamationmark.circle" : "checkmark.circle")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(restart.isEmpty ? Lumen.Palette.cautionInk : Lumen.Palette.activeInk)
+                Text(restart.isEmpty
+                     ? L10n.format("%{0} 还没接入，操作不会被记录", arguments: [missing.map(\.rawValue).joined(separator: separator)])
+                     : L10n.format("已接入，重启 %{0} 后开始记录", arguments: [restart.joined(separator: separator)]))
+                    .font(.system(size: (compact ? 10.5 : 11.5) * Lumen.scale))
+                    .foregroundStyle(Lumen.Palette.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                if restart.isEmpty {
+                    Button(L10n.text("接入")) {
+                        for provider in missing { hooks.installMonitor(provider) }
+                        restart = missing.filter { hooks.isConnected($0) }.map(\.rawValue)
+                    }
+                    .lumenButton(.secondary, compact: true)
+                    .help(L10n.text("在这些 AI 工具的设置里加入只记录、不拦截的钩子，原设置会先备份"))
+                }
+            }
+            .padding(.horizontal, compact ? 10 : 0)
+            .padding(.vertical, compact ? 7 : 0)
+        }
+    }
+}
+
+struct AIBehaviorPage: View {
+    @ObservedObject private var localizationState = LumenLanguageState.shared
+    @ObservedObject private var log = AIBehaviorLog.shared
+    @ObservedObject private var hooks = AgentHookManager.shared
+    @State private var period = 0
+    @State private var past: [AIBehaviorEvent] = []
+    @State private var loading = false
+    @State private var kind: AIBehaviorKind?
+    @State private var tool = ""
+    @State private var query = ""
+    @State private var expanded: String?
+    @State private var limit = 100
+
+    private static let periods: [(String, Int)] = [("今天", 0), ("昨天", 1), ("近 7 天", 7)]
+
+    var body: some View {
+        let _ = localizationState.revision
+        let source = period == 0 ? log.events : past
+        let tools = Array(Set(source.map(\.tool))).sorted()
+        let scoped = source.filter { (tool.isEmpty || $0.tool == tool) && matches($0) }
+        let counts = Dictionary(grouping: scoped, by: \.kind).mapValues(\.count)
+        let shown = kind.map { selected in scoped.filter { $0.kind == selected } } ?? scoped
+        VStack(alignment: .leading, spacing: Lumen.Metrics.s3) {
+            HStack(spacing: Lumen.Metrics.s2) {
+                SegmentedBar(options: Self.periods, selection: $period)
+                Picker("", selection: $tool) {
+                    Text(L10n.text("全部 AI")).tag("")
+                    ForEach(tools, id: \.self) { Text($0).tag($0) }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .fixedSize()
+                Spacer(minLength: 0)
+                SearchBox(placeholder: "搜索文件、命令或网址", text: $query, width: 230)
+            }
+            AdaptiveGrid(minimum: 168, spacing: 8) {
+                chip(nil, count: scoped.count)
+                ForEach(AIBehaviorKind.allCases) { chip($0, count: counts[$0] ?? 0) }
+            }
+            LumenPanel("AI 行为记录", code: "AI BEHAVIOR") {
+                if loading {
+                    ProgressView().controlSize(.small).frame(maxWidth: .infinity).padding(.vertical, Lumen.Metrics.s6)
+                } else if shown.isEmpty {
+                    EmptyState(symbol: "sparkles.rectangle.stack",
+                               title: source.isEmpty ? (period == 0 ? "今天 AI 还没有操作" : "这段时间没有 AI 操作记录") : "没有符合筛选条件的记录")
+                        .padding(.vertical, Lumen.Metrics.s4)
+                } else {
+                    LazyVStack(spacing: 0) {
+                        ForEach(shown.prefix(limit)) { event in
+                            AIBehaviorLogRow(event: event, expanded: expanded == event.id) {
+                                expanded = expanded == event.id ? nil : event.id
+                            }
+                            if event.id != shown.prefix(limit).last?.id { Divider().overlay(Lumen.Palette.hairlineSoft) }
+                        }
+                    }
+                    if shown.count > limit {
+                        Button(L10n.format("显示更多（还有 %{0} 条）", arguments: [String(shown.count - limit)])) { limit += 100 }
+                            .lumenButton(.plain, compact: true)
+                            .padding(.top, Lumen.Metrics.s2)
+                    }
+                }
+            }
+            coverage
+        }
+        .onAppear { log.acquire("activity"); consumePending() }
+        .onDisappear { log.release("activity") }
+        .onReceive(NotificationCenter.default.publisher(for: .showAIBehavior)) { _ in consumePending() }
+        .onChange(of: period) { _, value in load(value) }
+        .onChange(of: kind) { _, _ in limit = 100 }
+    }
+
+    private func chip(_ value: AIBehaviorKind?, count: Int) -> some View {
+        let selected = kind == value
+        return Button { kind = value } label: {
+            HStack(spacing: 7) {
+                Image(systemName: value?.symbol ?? "square.grid.2x2")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(count > 0 ? (value?.ink ?? Lumen.Palette.textMuted) : Lumen.Palette.textGhost)
+                    .frame(width: 16)
+                Text(L10n.text(value?.title ?? "全部"))
+                    .font(Lumen.Typo.dense())
+                    .foregroundStyle(Lumen.Palette.text)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                Text(String(count))
+                    .font(.system(size: 12 * Lumen.scale, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(count > 0 ? Lumen.Palette.text : Lumen.Palette.textFaint)
+                    .fixedSize()
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(selected ? Lumen.Palette.rowSelected : Lumen.Palette.raised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(selected ? Lumen.Palette.active.opacity(0.5) : Lumen.Palette.hairlineSoft))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var coverage: some View {
+        let connected = hooks.detected.filter { hooks.isConnected($0) }.map(\.rawValue)
+        return VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
+            NoticeBar(level: .info, text: L10n.format("读写文件、运行命令、访问网页来自 AI 工具自己的记录（已接入：%{0}）；上传和下载另由系统审计补充，没接入的 AI 也能看到。只保存路径、命令和网址，不保存文件内容。",
+                                                      arguments: [connected.isEmpty ? L10n.text("无") : connected.joined(separator: L10n.isEnglish ? ", " : "、")]))
+            AgentHookConnectPrompt()
+        }
+    }
+
+    private func matches(_ event: AIBehaviorEvent) -> Bool {
+        guard !query.isEmpty else { return true }
+        return [event.subject, event.command, event.tool, L10n.text(event.kind.title)].contains { $0.localizedCaseInsensitiveContains(query) }
+    }
+
+    private func consumePending() {
+        guard let pending = AIActivityNavigation.pendingBehavior else { return }
+        AIActivityNavigation.pendingBehavior = nil
+        if period != 0 { period = 0 }
+        tool = ""
+        query = ""
+        kind = pending.kind
+        expanded = pending.focus
+    }
+
+    private func load(_ value: Int) {
+        limit = 100
+        guard value != 0 else { past = []; loading = false; return }
+        let today = Calendar.current.startOfDay(for: Date())
+        let start = Calendar.current.date(byAdding: .day, value: value == 1 ? -1 : -6, to: today) ?? today
+        loading = true
+        AIBehaviorLog.load(from: start, to: value == 1 ? today : Date().addingTimeInterval(60)) { events in
+            guard period == value else { return }
+            past = events
+            loading = false
+        }
+    }
+}
+
+private struct AIBehaviorLogRow: View {
+    let event: AIBehaviorEvent
+    let expanded: Bool
+    let onToggle: () -> Void
+
+    private var time: String {
+        Calendar.current.isDateInToday(event.date)
+            ? event.date.formatted(.dateTime.hour().minute().second().locale(appLocale))
+            : event.date.formatted(.dateTime.month().day().hour().minute().locale(appLocale))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: event.kind.symbol)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(event.kind.ink)
+                    .frame(width: 28, height: 28)
+                    .background(event.kind.wash, in: Circle())
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(event.tool).fontWeight(.semibold)
+                        Text(L10n.text(event.kind.title))
+                        if !event.detail.isEmpty {
+                            Text(event.detailText).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textMuted)
+                        }
+                    }
+                    .font(.system(size: 12.5 * Lumen.scale))
+                    .foregroundStyle(Lumen.Palette.text)
+                    .lineLimit(1)
+                    Text(expanded ? event.subject : event.displaySubject)
+                        .font(Lumen.Typo.mono(10.5))
+                        .foregroundStyle(Lumen.Palette.textMuted)
+                        .lineLimit(expanded ? 8 : 1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
+                Spacer(minLength: Lumen.Metrics.s2)
+                if !event.outcome.isEmpty { Pill(event.outcome, tone: event.outcomeTone) }
+                Text(time)
+                    .font(Lumen.Typo.mono(10.5))
+                    .foregroundStyle(Lumen.Palette.textFaint)
+                    .frame(minWidth: 64, alignment: .trailing)
+            }
+            .padding(.vertical, 8)
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onToggle)
+
+            if expanded { details }
+        }
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if !event.command.isEmpty && event.command != event.subject {
+                DetailPair(key: "命令", value: event.command, mono: true)
+            }
+            if !event.workingDirectory.isEmpty {
+                DetailPair(key: "工作目录", value: event.workingDirectory, mono: true)
+            }
+            DetailPair(key: "时间", value: event.date.formatted(.dateTime.year().month().day().hour().minute().second().locale(appLocale)))
+            DetailPair(key: "来源", value: L10n.text(event.source == .hook ? "AI 工具自己的记录" : "系统审计"))
+            HStack(spacing: Lumen.Metrics.s2) {
+                if let file = event.existingFile {
+                    Button(L10n.text("在访达中显示")) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: file)]) }
+                        .lumenButton(.secondary, compact: true)
+                }
+                Button(L10n.text("拷贝")) {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(event.command.isEmpty ? event.subject : event.command, forType: .string)
+                }
+                .lumenButton(.secondary, compact: true)
+            }
+            .padding(.top, 4)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Lumen.Palette.sunken, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(.leading, 40)
+        .padding(.bottom, 10)
     }
 }
