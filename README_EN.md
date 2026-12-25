@@ -10,7 +10,7 @@ It requires macOS 14 or later. Only Apple Silicon Macs (M-series chips, arm64) a
 
 Records stay on your Mac. At launch, the app contacts GitHub to check for updates and to refresh the public speed-test node catalog. Network diagnostics connect to external services when you use them.
 
-Screenshots show the Chinese interface. The app has a full English interface; switch it in Settings › General › Language.
+Screenshots show the Chinese interface. The app has a full English interface; switch it in Settings › General Settings › Language.
 
 # If you're interested in cross-model permanent memory, check out my other project [DAOSHI](https://daoshi.me)
 
@@ -37,7 +37,7 @@ Further down, in order:
 - a search field;
 - a bottom row with CPU, memory, disk and network readings.
 
-Choose which feature cards appear in the popover, and in what order, under Settings › Home Icons.
+Drag the feature cards in the popover to change their order.
 
 ## AI Activity
 
@@ -179,7 +179,7 @@ You can copy or export a report.
 
 ![Quick action bar showing Network Activity and Network Diagnostics for the “网络” (network) query](screenshots/quick-search.png)
 
-Double-press ⌘ to open it, or set another shortcut under Settings › Keyboard Shortcuts. With the quick action bar you can:
+Double-press ⌘ to open it. With the quick action bar you can:
 
 - search local apps, files and folders indexed by Spotlight, and AI Lock pages;
 - navigate with the keyboard; results are sorted by recent use;
@@ -213,27 +213,23 @@ Settings normally reload within a few seconds.
 
 ## Settings
 
-![Settings › General with theme, text size, language, menu bar metrics and launch at login](screenshots/settings.png)
+![Settings › General Settings with theme, text size, language, menu bar metrics and launch at login](screenshots/settings.png)
 
 Settings no longer open in a separate window; each section is listed directly in the main window sidebar:
 
-- **General:**
-  - General: theme, text size, language, menu bar metrics, launch at login;
-  - Keyboard Shortcuts: the global shortcut for the quick action bar;
-  - Home Icons: which feature cards the menu bar popover shows, and their order.
+- **General:** General Settings — theme, text size, language, menu bar metrics, launch at login, plus version, update check and data locations.
 - **Monitoring:**
   - Alert Thresholds;
   - AI Protection: protection mode, always-allowed actions, protection scope and AI Call Monitoring;
   - System Extensions: install and run status of the audit extension.
 - **Quick Tools:** Dock Lock, Menu Bar Organizer.
-- **System:** About.
 
 Alert Thresholds has two parts:
 
 - **AI risk alerts:** one switch that sends system notifications when an AI's risky action is detected or blocked, when an AI leaves programs running after it quits, or when a program started by AI keeps the CPU busy for a long time.
 - **Resource thresholds:** CPU, memory, free disk space, network rate, battery level and temperature, with a notification when a threshold is crossed. Camera and microphone use reminders are here too, off by default.
 
-Readings you tick under General › Menu Bar Metrics appear in the menu bar and turn red when they cross a threshold.
+Readings you tick under General Settings › Menu Bar Metrics appear in the menu bar and turn red when they cross a threshold.
 
 The app log is at `~/Library/Logs/AILock.log`.
 
@@ -243,7 +239,7 @@ AI Lock's records stay on your Mac and are not uploaded. Some features need your
 
 - **Audit extension (Endpoint Security):** required for AI Activity, blocking and system-wide network records. It installs on first launch; approve it in System Settings and give AI Lock Audit Extension Full Disk Access. The extension must be signed with a provisioning profile that carries the capability and embedded in the app; ordinary privacy permissions alone cannot enable it.
 - **Accessibility:** required for DockLock and some global shortcut actions.
-- **Input Monitoring:** required for some global shortcut listeners. Open the system authorization page from Settings › Keyboard Shortcuts.
+- **Input Monitoring:** required to open the quick action bar by double-pressing ⌘ while another app is active. macOS asks on first launch; you can also allow AI Lock under System Settings › Privacy & Security › Input Monitoring.
 - **Full Disk Access (main app):** extends file search. App and action search remain available without it.
 - **Network Extension:** needed only for system-wide network filtering, which the default release does not enable.
 

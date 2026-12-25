@@ -410,7 +410,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
     }
 
     @objc private func openHelpFromStatusMenu(_ sender: NSMenuItem) {
-        DashboardWindow.openPreferences(section: "帮助/关于")
+        DashboardWindow.openPreferences(section: "通用设置")
     }
 
     @objc private func quitFromStatusMenu(_ sender: NSMenuItem) {

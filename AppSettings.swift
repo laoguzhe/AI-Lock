@@ -70,10 +70,8 @@ final class AppSettings {
             }
             defaults.set(SearchHotkey(title: defaults.string(forKey: "search.hotkey") ?? "⌥ Space").rawValue, forKey: "search.hotkey.v1")
         }
-        for (legacy, stable) in [("overview.visibleModules", "overview.visibleModules.v1"), ("overview.moduleOrder", "overview.moduleOrder.v1")] {
-            if defaults.object(forKey: stable) == nil, let raw = defaults.string(forKey: legacy), !raw.isEmpty {
-                defaults.set(Self.stableModuleCSV(raw), forKey: stable)
-            }
+        if defaults.object(forKey: "overview.moduleOrder.v1") == nil, let raw = defaults.string(forKey: "overview.moduleOrder"), !raw.isEmpty {
+            defaults.set(Self.stableModuleCSV(raw), forKey: "overview.moduleOrder.v1")
         }
         if defaults.object(forKey: "overview.fontScale.v1") == nil {
             let legacy = defaults.object(forKey: "overview.fontSize") as? Double ?? 1
@@ -90,14 +88,6 @@ final class AppSettings {
         }
         var seen = Set<String>()
         return identifiers.filter { seen.insert($0).inserted }.joined(separator: ",")
-    }
-    static func moduleTitleCSV(_ identifiers: String) -> String {
-        if identifiers == "__none__" { return identifiers }
-        return identifiers.split(separator: ",").compactMap { moduleNames[String($0)] }.joined(separator: ",")
-    }
-    var visibleModuleIDs: [String]? {
-        get { guard let raw = defaults.string(forKey: "overview.visibleModules.v1"), !raw.isEmpty else { return nil }; return raw.split(separator: ",").map(String.init).filter { Self.moduleNames[$0] != nil } }
-        set { guard supportsWrites else { return }; defaults.set(newValue.map { $0.isEmpty ? "__none__" : $0.filter { Self.moduleNames[$0] != nil }.joined(separator: ",") } ?? "", forKey: "overview.visibleModules.v1") }
     }
     var orderedModuleIDs: [String] {
         get { (defaults.string(forKey: "overview.moduleOrder.v1") ?? "").split(separator: ",").map(String.init).filter { Self.moduleNames[$0] != nil } }

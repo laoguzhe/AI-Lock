@@ -82,7 +82,7 @@ for english in [true, false, true] {
         window.orderOut(nil)
     }
 }
-defaults.set("通用", forKey: keys[2])
+defaults.set("通用设置", forKey: keys[2])
 DashboardWindow.openPreferences()
 RunLoop.main.run(until: Date().addingTimeInterval(0.3))
 guard let preferences = app.windows.first(where: { $0.title == "Settings" }) else { fatalError("Settings window not localized") }
@@ -94,7 +94,7 @@ try save(preferences, name: "settings")
 try save(preferences, name: "General")
 // SwiftUI's virtual accessibility tree is not exposed to this standalone test process.
 // Set each stored section directly so this test does not depend on sidebar geometry.
-for (section, sectionValue) in [("Resource Alerts", "预警阈值"), ("System Extensions", "系统扩展"), ("DockLock", "程序坞锁定"), ("Home Icons", "首页图标"), ("Keyboard Shortcuts", "快捷键"), ("Help-About", "关于")] {
+for (section, sectionValue) in [("Resource Alerts", "预警阈值"), ("System Extensions", "系统扩展"), ("DockLock", "程序坞锁定")] {
     defaults.set(sectionValue, forKey: keys[2])
     RunLoop.main.run(until: Date().addingTimeInterval(0.15))
     preferences.contentView?.layoutSubtreeIfNeeded()

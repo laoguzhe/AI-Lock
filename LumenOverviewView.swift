@@ -404,10 +404,8 @@ struct LumenOverviewView: View {
 
     /// 设置已在顶栏，不再占一张卡片。
     private var featureModules: [DashboardWindow.Module] {
-        // nil = 用户从未配置（默认全显）；空数组 = 用户明确隐藏全部。
-        let visible = Set(AppSettings.shared.visibleModuleIDs ?? ModuleCatalog.all.map(\.rawValue))
         let byID = Dictionary(uniqueKeysWithValues: ModuleCatalog.all.map { ($0.rawValue, $0) })
-        return orderedModuleIDs.compactMap { visible.contains($0) ? byID[$0] : nil }.filter { $0 != .preferences }
+        return orderedModuleIDs.compactMap { byID[$0] }.filter { $0 != .preferences }
     }
 
     // ---------------------------------------------------------------- 搜索与资源

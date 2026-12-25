@@ -159,21 +159,16 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(index.resumeCursor(root: root), 20)
     }
 
-    func testModuleVisibilityOrderAndFontMigration() {
+    func testModuleOrderAndFontMigration() {
         let suite = "ailock.core-tests." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(1, forKey: "ailock.settings.schemaVersion")
-        defaults.set("网络活动,文件活动,网络活动", forKey: "overview.visibleModules")
-        defaults.set("文件活动,网络活动", forKey: "overview.moduleOrder")
+        defaults.set("文件活动,网络活动,文件活动", forKey: "overview.moduleOrder")
         defaults.set(13.0, forKey: "overview.fontSize")
         let settings = AppSettings(defaults: defaults)
-        XCTAssertEqual(settings.visibleModuleIDs, ["network", "files"])
         XCTAssertEqual(settings.orderedModuleIDs, ["files", "network"])
         XCTAssertEqual(settings.fontScale, 1)
-        settings.visibleModuleIDs = []
-        XCTAssertEqual(AppSettings(defaults: defaults).visibleModuleIDs, [])
-        XCTAssertEqual(defaults.string(forKey: "overview.visibleModules.v1"), "__none__")
         XCTAssertEqual(defaults.integer(forKey: "ailock.settings.schemaVersion"), 2)
     }
 

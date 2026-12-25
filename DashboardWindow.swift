@@ -258,74 +258,10 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
     private static let quickActionShortcutEnabledKey = "quickAction.shortcut.customEnabled"
     private static let quickActionShortcutKeyCodeKey = "quickAction.shortcut.keyCode"
     private static let quickActionShortcutModifiersKey = "quickAction.shortcut.modifiers"
-    private static let commandInputMonitoringError = "双击 Command 未启用：需要输入监控权限，请在快捷键设置中开启。"
-
-    static var quickActionShortcutTitle: String {
-        guard UserDefaults.standard.bool(forKey: quickActionShortcutEnabledKey) else { return "⌘ 两次" }
-        let modifiers = UserDefaults.standard.integer(forKey: quickActionShortcutModifiersKey)
-        let keyCode = UInt16(clamping: UserDefaults.standard.integer(forKey: quickActionShortcutKeyCodeKey))
-        return shortcutModifierTitle(modifiers) + shortcutKeyTitle(keyCode: keyCode, fallback: "?")
-    }
+    private static let commandInputMonitoringError = "双击 Command 未启用：需要输入监控权限。"
 
     static var hasCustomQuickActionShortcut: Bool {
         UserDefaults.standard.bool(forKey: quickActionShortcutEnabledKey)
-    }
-
-    static func saveQuickActionShortcut(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) {
-        let flags = modifiers.intersection(.deviceIndependentFlagsMask)
-        var mask = 0
-        if flags.contains(.command) { mask |= 1 }
-        if flags.contains(.option) { mask |= 2 }
-        if flags.contains(.control) { mask |= 4 }
-        if flags.contains(.shift) { mask |= 8 }
-        UserDefaults.standard.set(Int(keyCode), forKey: quickActionShortcutKeyCodeKey)
-        UserDefaults.standard.set(mask, forKey: quickActionShortcutModifiersKey)
-        UserDefaults.standard.set(true, forKey: quickActionShortcutEnabledKey)
-        commandDetector.reset()
-    }
-
-    static func resetQuickActionShortcut() {
-        UserDefaults.standard.removeObject(forKey: quickActionShortcutEnabledKey)
-        UserDefaults.standard.removeObject(forKey: quickActionShortcutKeyCodeKey)
-        UserDefaults.standard.removeObject(forKey: quickActionShortcutModifiersKey)
-        commandDetector.reset()
-    }
-
-    private static func shortcutModifierTitle(_ modifiers: Int) -> String {
-        var title = ""
-        if modifiers & 4 != 0 { title += "⌃" }
-        if modifiers & 2 != 0 { title += "⌥" }
-        if modifiers & 8 != 0 { title += "⇧" }
-        if modifiers & 1 != 0 { title += "⌘" }
-        return title
-    }
-
-    private static func shortcutKeyTitle(keyCode: UInt16, fallback: String) -> String {
-        switch Int(keyCode) {
-        case kVK_Space: return "空格"
-        case kVK_Return, kVK_ANSI_KeypadEnter: return "↩"
-        case kVK_Tab: return "⇥"
-        case kVK_Delete: return "⌫"
-        case kVK_Escape: return "Esc"
-        case kVK_LeftArrow: return "←"
-        case kVK_RightArrow: return "→"
-        case kVK_UpArrow: return "↑"
-        case kVK_DownArrow: return "↓"
-        default:
-            guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
-                  let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return fallback }
-            let layout = unsafeBitCast(raw, to: CFData.self)
-            guard let bytes = CFDataGetBytePtr(layout) else { return fallback }
-            var deadKeyState: UInt32 = 0
-            var length = 0
-            var characters = [UniChar](repeating: 0, count: 8)
-            let status = UCKeyTranslate(UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self),
-                UInt16(keyCode), UInt16(kUCKeyActionDisplay), 0, UInt32(LMGetKbdType()),
-                OptionBits(kUCKeyTranslateNoDeadKeysBit), &deadKeyState, characters.count,
-                &length, &characters)
-            guard status == noErr, length > 0 else { return fallback }
-            return String(utf16CodeUnits: characters, count: length).uppercased()
-        }
     }
 
     private static func eventModifierMask(_ flags: CGEventFlags) -> Int {
@@ -445,19 +381,6 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
         _ = CGRequestListenEventAccess()
     }
 
-    /// Adds AI Lock to the Input Monitoring list and opens that page of System Settings.
-    static func requestInputMonitoringAccess() {
-        _ = CGRequestListenEventAccess()
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
-    static var hasInputMonitoringAccess: Bool { CGPreflightListenEventAccess() }
-
-    /// True once the global event tap is running, i.e. shortcuts also work while other apps are active.
-    static var globalShortcutsActive: Bool { commandEventTap != nil }
-
     private static func handleInputEvent(isKeyDown: Bool, keyCode: Int64, modifiers: Int, isRepeat: Bool,
                                          isCommandKey: Bool, commandDown: Bool, otherKey: Bool, timestamp: TimeInterval,
                                          detectDoubleTap: Bool = true) {
@@ -520,62 +443,6 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
 
 
 
-}
-
-struct QuickActionShortcutRecorder: NSViewRepresentable {
-    let title: String
-    let isCapturing: Bool
-    let recordingChanged: (Bool) -> Void
-    let onCapture: (UInt16, NSEvent.ModifierFlags) -> Void
-    let onCancel: () -> Void
-
-    func makeNSView(context: Context) -> QuickActionShortcutCaptureButton {
-        let button = QuickActionShortcutCaptureButton(title: title, target: nil, action: nil)
-        button.bezelStyle = .rounded
-        button.controlSize = .large
-        button.font = .systemFont(ofSize: 13, weight: .semibold)
-        button.contentTintColor = .controlAccentColor
-        button.recordingChanged = recordingChanged
-        button.onCapture = onCapture
-        button.onCancel = onCancel
-        return button
-    }
-
-    func updateNSView(_ button: QuickActionShortcutCaptureButton, context: Context) {
-        button.title = title
-        button.isCapturing = isCapturing
-        button.recordingChanged = recordingChanged
-        button.onCapture = onCapture
-        button.onCancel = onCancel
-    }
-}
-
-final class QuickActionShortcutCaptureButton: NSButton {
-    var isCapturing = false
-    var recordingChanged: ((Bool) -> Void)?
-    var onCapture: ((UInt16, NSEvent.ModifierFlags) -> Void)?
-    var onCancel: (() -> Void)?
-
-    override var acceptsFirstResponder: Bool { true }
-
-    override func mouseDown(with event: NSEvent) {
-        isCapturing = true
-        recordingChanged?(true)
-        window?.makeFirstResponder(self)
-    }
-
-    override func keyDown(with event: NSEvent) {
-        guard isCapturing else { return super.keyDown(with: event) }
-        if event.keyCode == UInt16(kVK_Escape) {
-            isCapturing = false
-            onCancel?()
-            return
-        }
-        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        guard !modifiers.intersection([.command, .option, .control, .shift]).isEmpty else { return }
-        isCapturing = false
-        onCapture?(event.keyCode, modifiers)
-    }
 }
 
 extension Notification.Name {

@@ -1,26 +1,23 @@
 import UserNotifications
 import AppKit
-import Carbon.HIToolbox
 import ServiceManagement
 import SwiftUI
 
 // ============================================================================
 //  设置
-//  各设置项读写的 key、阈值校验、快捷键存储与热键重建方式保持不变。
+//  各设置项读写的 key 与阈值校验方式保持不变。
 // ============================================================================
 
 struct LumenPreferencesView: View {
     @ObservedObject private var localizationState = LumenLanguageState.shared
     @ObservedObject private var language = LumenLanguageState.shared
-    @AppStorage(LumenPreferencesView.sectionKey) private var storedSection = "通用"
+    @AppStorage(LumenPreferencesView.sectionKey) private var storedSection = "通用设置"
     @AppStorage("overview.language") private var selectedEnglish = false
     @AppStorage("overview.followSystemLanguage") private var followSystemLanguage = true
     @AppStorage("appearance.mode") private var appearanceMode = "system"
     @AppStorage("overview.fontScale.v1") private var fontScale = 1.0
     @AppStorage("overview.statusMetrics") private var statusMetricsRaw = ""
 
-    @State private var hotkeyMessage: String?
-    @State private var capturingQuickAction = false
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var loginMessage: String?
 
@@ -28,36 +25,30 @@ struct LumenPreferencesView: View {
 
     /// 设置分节直接列在主窗口侧栏里，排在 AI 安全模块之后。
     static let groups: [(String, [String])] = [
-        ("常规", ["通用", "快捷键", "首页图标"]),
+        ("常规", ["通用设置"]),
         ("监控", ["预警阈值", "AI 防护", "系统扩展"]),
-        ("快捷工具", ["程序坞锁定", "菜单栏收纳"]),
-        ("系统", ["关于"])
+        ("快捷工具", ["程序坞锁定", "菜单栏收纳"])
     ]
 
-    /// 旧版本写入的分节名到这里统一归一，避免升级后落到空白页。
+    /// 旧版本写入的分节名到这里统一归一，避免升级后落到空白页；已删除的分节回落到通用设置。
     private static let legacyNames: [String: String] = [
-        "通用设置": "通用",
         "监控预警": "预警阈值",
         "AI 活动": "AI 防护",
-        "DockLock": "程序坞锁定",
-        "帮助/关于": "关于"
+        "DockLock": "程序坞锁定"
     ]
 
     static func normalized(_ stored: String) -> String {
         let name = legacyNames[stored] ?? stored
-        return groups.contains { $0.1.contains(name) } ? name : "通用"
+        return groups.contains { $0.1.contains(name) } ? name : "通用设置"
     }
 
     static func symbol(_ section: String) -> String {
         switch section {
-        case "快捷键": return "command"
-        case "首页图标": return "square.grid.2x2"
         case "预警阈值": return "bell.badge"
         case "AI 防护": return "shield.lefthalf.filled"
         case "系统扩展": return "puzzlepiece.extension"
         case "程序坞锁定": return "dock.rectangle"
         case "菜单栏收纳": return "menubar.rectangle"
-        case "关于": return "info.circle"
         default: return "gearshape"
         }
     }
@@ -86,14 +77,11 @@ struct LumenPreferencesView: View {
     @ViewBuilder
     private var sectionContent: some View {
         switch selection {
-        case "快捷键": hotkeySection
-        case "首页图标": homeIconsSection
         case "预警阈值": thresholdsSection
         case "AI 防护": LumenAIAuditSettingsView()
         case "系统扩展": ExtensionSettingsView()
         case "程序坞锁定": dockLockSection
         case "菜单栏收纳": menuBarSection
-        case "关于": aboutSection
         default: generalSection
         }
     }
@@ -110,11 +98,11 @@ struct LumenPreferencesView: View {
         .padding(.bottom, Lumen.Metrics.s3)
     }
 
-    // ---------------------------------------------------------------- 通用
+    // ---------------------------------------------------------------- 通用设置
 
     private var generalSection: some View {
         VStack(alignment: .leading, spacing: 0) {
-            sectionTitle("通用", "界面语言、外观与启动行为。改动立即生效，无需重启。")
+            sectionTitle("通用设置", "外观、语言、开机启动与版本信息。改动立即生效，无需重启。")
 
             LumenPanel("外观", code: "APPEARANCE") {
                 VStack(spacing: 0) {
@@ -188,6 +176,48 @@ struct LumenPreferencesView: View {
                 NoticeBar(level: .caution, text: loginMessage)
                     .padding(.top, Lumen.Metrics.s2)
             }
+
+            LumenPanel("关于", code: "VERSION") {
+                VStack(alignment: .leading, spacing: 3) {
+                    DetailPair(key: "名称", value: "AI Lock")
+                    DetailPair(key: "版本", value: version, mono: true)
+                    DetailPair(key: "系统", value: ProcessInfo.processInfo.operatingSystemVersionString)
+                }
+            }
+            .padding(.top, Lumen.Metrics.s3)
+
+            Button(L10n.text("检查更新")) {
+                UpdateService.shared.checkForUpdate(showUpToDate: true)
+            }
+            .lumenButton(.secondary, icon: "arrow.clockwise")
+            .padding(.top, Lumen.Metrics.s3)
+
+            LumenPanel("数据位置", code: "STORAGE") {
+                VStack(alignment: .leading, spacing: 3) {
+                    DetailPair(key: "应用日志", value: "~/Library/Logs/AILock.log", mono: true)
+                    DetailPair(key: "Agent Hooks", value: "agent-hook-history.sqlite3", mono: true)
+                }
+            }
+            .padding(.top, Lumen.Metrics.s3)
+
+            NoticeBar(level: .info,
+                      text: "文件活动与 Agent Hooks 数据均保存在本机。删除可在对应模块中操作。")
+                .padding(.top, Lumen.Metrics.s3)
+
+            HStack(spacing: Lumen.Metrics.s3) {
+                Button(L10n.text("打开日志目录")) {
+                    NSWorkspace.shared.open(URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Logs"))
+                }
+                .lumenButton(.secondary, icon: "folder")
+
+                Button(L10n.text("查看项目主页")) {
+                    if let url = URL(string: "https://github.com/laoguzhe/AI-Lock") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                .lumenButton(.secondary, icon: "link")
+            }
+            .padding(.top, Lumen.Metrics.s3)
 
             HStack {
                 Spacer()
@@ -271,78 +301,6 @@ struct LumenPreferencesView: View {
         }
     }
 
-    // ---------------------------------------------------------------- 快捷键
-
-    private var hotkeySection: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            sectionTitle("快捷键", "配置快捷操作条的全局快捷键。若组合被其他程序占用，设置后会提示注册失败。")
-
-            LumenPanel("全局快捷键", code: "HOTKEY") {
-                VStack(spacing: 0) {
-                    SettingRow("快捷操作条", detail: capturingQuickAction ? "请按下快捷键组合，Esc 取消" : DashboardWindow.quickActionShortcutTitle) {
-                        HStack(spacing: Lumen.Metrics.s2) {
-                            QuickActionShortcutRecorder(
-                                title: capturingQuickAction ? L10n.text("正在录制…") : L10n.text("录制快捷键"),
-                                isCapturing: capturingQuickAction,
-                                recordingChanged: { capturingQuickAction = $0 },
-                                onCapture: { keyCode, modifiers in
-                                    DashboardWindow.saveQuickActionShortcut(keyCode: keyCode, modifiers: modifiers)
-                                    capturingQuickAction = false
-                                    hotkeyMessage = DashboardWindow.refreshGlobalHotkeys().joined(separator: "\n")
-                                },
-                                onCancel: { capturingQuickAction = false }
-                            )
-                            .frame(width: 128, height: 27)
-
-                            Button(L10n.text("重置")) { DashboardWindow.resetQuickActionShortcut() }
-                                .lumenButton(.secondary, compact: true)
-                                .disabled(!DashboardWindow.hasCustomQuickActionShortcut)
-                        }
-                    }
-                }
-            }
-
-            NoticeBar(level: .info,
-                      text: "部分全局快捷键需要「输入监控」权限。授权后需重新打开应用或重启快捷键注册。")
-                .padding(.top, Lumen.Metrics.s3)
-
-            if !DashboardWindow.hasInputMonitoringAccess {
-                NoticeBar(level: .caution,
-                          text: "双击 Command 与快捷键需要「输入监控」权限，才能在其它应用中生效。")
-                    .padding(.top, Lumen.Metrics.s3)
-                Button(L10n.text("打开输入监控设置")) {
-                    DashboardWindow.requestInputMonitoringAccess()
-                    hotkeyMessage = "已打开系统设置。请允许 AI Lock 的输入监控后，等待几秒或重新打开应用。"
-                }
-                .lumenButton(.primary, icon: "lock.open")
-                .padding(.top, Lumen.Metrics.s2)
-            } else if !DashboardWindow.globalShortcutsActive {
-                NoticeBar(level: .caution,
-                          text: "权限已授予，但全局监听尚未启动。请点击「重新注册全局快捷键」，或重新打开 AI Lock。")
-                    .padding(.top, Lumen.Metrics.s3)
-            }
-
-            Button(L10n.text("重新注册全局快捷键")) {
-                let errors = DashboardWindow.refreshGlobalHotkeys()
-                hotkeyMessage = errors.isEmpty ? "全局快捷键已重新注册。" : errors.joined(separator: "；")
-            }
-            .lumenButton(.secondary, icon: "arrow.clockwise")
-            .padding(.top, Lumen.Metrics.s3)
-
-            if let hotkeyMessage {
-                NoticeBar(level: hotkeyMessage.contains("失败") || hotkeyMessage.contains("占用") ? .caution : .info,
-                          text: hotkeyMessage)
-                    .padding(.top, Lumen.Metrics.s2)
-            }
-        }
-    }
-
-    // ---------------------------------------------------------------- 首页图标
-
-    private var homeIconsSection: some View {
-        HomeIconSettings()
-    }
-
     // ---------------------------------------------------------------- 阈值
 
     private var thresholdsSection: some View {
@@ -362,55 +320,6 @@ struct LumenPreferencesView: View {
         VStack(alignment: .leading, spacing: 0) {
             sectionTitle("菜单栏收纳", "把不常用的菜单栏图标折叠到箭头左侧，让菜单栏保持整洁。")
             LumenMenuBarOrganizerView()
-        }
-    }
-
-    // ---------------------------------------------------------------- 关于
-
-    private var aboutSection: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            sectionTitle("关于", "AI Lock 的版本信息、数据位置与开源许可。")
-
-            LumenPanel("版本", code: "VERSION") {
-                VStack(alignment: .leading, spacing: 3) {
-                    DetailPair(key: "名称", value: "AI Lock")
-                    DetailPair(key: "版本", value: version, mono: true)
-                    DetailPair(key: "系统", value: ProcessInfo.processInfo.operatingSystemVersionString)
-                }
-            }
-
-            Button(L10n.text("检查更新")) {
-                UpdateService.shared.checkForUpdate(showUpToDate: true)
-            }
-            .lumenButton(.secondary, icon: "arrow.clockwise")
-            .padding(.top, Lumen.Metrics.s3)
-
-            LumenPanel("数据位置", code: "STORAGE") {
-                VStack(alignment: .leading, spacing: 3) {
-                    DetailPair(key: "应用日志", value: "~/Library/Logs/AILock.log", mono: true)
-                    DetailPair(key: "Agent Hooks", value: "agent-hook-history.sqlite3", mono: true)
-                }
-            }
-            .padding(.top, Lumen.Metrics.s3)
-
-            NoticeBar(level: .info,
-                      text: "文件活动与 Agent Hooks 数据均保存在本机。删除可在对应模块中操作。")
-                .padding(.top, Lumen.Metrics.s3)
-
-            HStack(spacing: Lumen.Metrics.s3) {
-                Button(L10n.text("打开日志目录")) {
-                    NSWorkspace.shared.open(URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Logs"))
-                }
-                .lumenButton(.secondary, icon: "folder")
-
-                Button(L10n.text("查看项目主页")) {
-                    if let url = URL(string: "https://github.com/laoguzhe/AI-Lock") {
-                        NSWorkspace.shared.open(url)
-                    }
-                }
-                .lumenButton(.secondary, icon: "link")
-            }
-            .padding(.top, Lumen.Metrics.s3)
         }
     }
 
@@ -693,120 +602,5 @@ struct LumenAlertsThresholdsView: View {
                 NumberField(value: value, width: 58, unit: unit)
             }
         }
-    }
-}
-
-// ============================================================================
-// MARK: - 首页图标设置
-// ============================================================================
-
-private struct HomeIconSettings: View {
-    @State private var visible: [String] = AppSettings.shared.visibleModuleIDs ?? ModuleCatalog.all.map(\.rawValue)
-    @State private var order: [String] = {
-        let stored = AppSettings.shared.orderedModuleIDs
-        let known = Set(ModuleCatalog.all.map(\.rawValue))
-        var result = stored.filter { known.contains($0) }
-        for module in ModuleCatalog.all where !result.contains(module.rawValue) {
-            result.append(module.rawValue)
-        }
-        return result
-    }()
-
-    private var byID: [String: DashboardWindow.Module] {
-        Dictionary(uniqueKeysWithValues: ModuleCatalog.all.map { ($0.rawValue, $0) })
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(L10n.text("首页图标"))
-                    .font(.system(size: 16.5 * Lumen.scale, weight: .semibold))
-                Text(L10n.text("选择总览弹窗中显示的模块，并调整它们的顺序。"))
-                    .font(Lumen.Typo.caption())
-                    .foregroundStyle(Lumen.Palette.textFaint)
-            }
-            .padding(.bottom, Lumen.Metrics.s3)
-
-            LumenPanel("总览图标", code: "\(visible.count) / \(order.count)", padding: 0) {
-                VStack(spacing: 0) {
-                    ForEach(order, id: \.self) { id in
-                        if let module = byID[id] {
-                            HStack(spacing: Lumen.Metrics.s3) {
-                                Image(systemName: "line.3.horizontal")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(Lumen.Palette.textGhost)
-
-                                Image(systemName: ModuleCatalog.symbol(module))
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(Lumen.Palette.textMuted)
-                                    .frame(width: 18)
-
-                                Text(L10n.text(module.displayTitle))
-                                    .font(Lumen.Typo.dense())
-                                    .foregroundStyle(Lumen.Palette.text)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                                MonoText(text: ModuleCatalog.code(module), size: 9.5, color: Lumen.Palette.textGhost)
-
-                                IconAction(symbol: "chevron.up", help: "上移") {
-                                    move(id, by: -1)
-                                }
-                                .disabled(order.firstIndex(of: id) == 0)
-
-                                IconAction(symbol: "chevron.down", help: "下移") {
-                                    move(id, by: 1)
-                                }
-                                .disabled(order.firstIndex(of: id) == order.count - 1)
-
-                                LumenToggle(isOn: Binding(
-                                    get: { visible.contains(id) },
-                                    set: { on in
-                                        if on { visible.append(id) } else { visible.removeAll { $0 == id } }
-                                        AppSettings.shared.visibleModuleIDs = visible.isEmpty ? [] : visible
-                                    }
-                                ))
-                            }
-                            .padding(.horizontal, 14)
-                            .frame(height: 36)
-                            .hairlineBottom()
-                        }
-                    }
-                }
-            }
-
-            HStack(spacing: Lumen.Metrics.s3) {
-                Button(L10n.text("全部显示")) {
-                    visible = order
-                    AppSettings.shared.visibleModuleIDs = visible
-                }
-                .lumenButton(.secondary, compact: true)
-
-                Button(L10n.text("恢复默认顺序")) {
-                    order = ModuleCatalog.all.map(\.rawValue)
-                    AppSettings.shared.orderedModuleIDs = order
-                }
-                .lumenButton(.secondary, compact: true)
-            }
-            .padding(.top, Lumen.Metrics.s3)
-
-            NoticeBar(level: .info,
-                      text: "也可以在总览弹窗中直接拖动图标排序，或点右上角进入编辑模式隐藏图标。")
-                .padding(.top, Lumen.Metrics.s3)
-
-            Button(L10n.text("完成")) {
-                AppSettings.shared.visibleModuleIDs = visible.isEmpty ? [] : visible
-                AppSettings.shared.orderedModuleIDs = order
-            }
-            .lumenButton(.primary)
-            .padding(.top, Lumen.Metrics.s3)
-        }
-    }
-
-    private func move(_ id: String, by delta: Int) {
-        guard let index = order.firstIndex(of: id) else { return }
-        let destination = index + delta
-        guard order.indices.contains(destination) else { return }
-        order.swapAt(index, destination)
-        AppSettings.shared.orderedModuleIDs = order
     }
 }

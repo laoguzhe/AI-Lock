@@ -127,7 +127,7 @@ enum AILockLogo {
 struct LumenSidebar: View {
     @Binding var selection: DashboardWindow.Module
     @ObservedObject private var badgeCenter = ModuleBadgeCenter.shared
-    @AppStorage(LumenPreferencesView.sectionKey) private var storedSection = "通用"
+    @AppStorage(LumenPreferencesView.sectionKey) private var storedSection = "通用设置"
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
