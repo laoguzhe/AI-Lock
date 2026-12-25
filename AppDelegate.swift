@@ -53,10 +53,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         NotificationCenter.default.addObserver(self, selector: #selector(previewResourceAlerts), name: .resourceAlertPreview, object: nil)
         monitoring.onSample = { [weak self] sample in self?.updateStatusMetrics(sample) }
         monitoring.start()
-        // Resume only our existing approved filter; this performs no activation or preference save.
-        if SystemExtensionController.preflight(bundleID: ContentFilterConfiguration.bundleID) == nil {
-            ContentFilterConfiguration.shared.refresh()
-        }
         // Opening the app installs or updates the embedded audit extension and starts the whole-machine audit, independent
         // of which window opens. The client keeps reconnecting while the extension is activating or being replaced.
         if SystemExtensionController.preflight(bundleID: AuditIPCIdentity.bundleID) == nil {

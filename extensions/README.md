@@ -1,6 +1,6 @@
 # AI Lock 扩展开发与授权构建
 
-默认 `build.sh` 只构建主应用，不嵌入、安装或启用扩展。设置的“系统扩展”页面提供显式安装/更新、查询及移除；没有有效团队签名和匹配能力的构建会拒绝安装。测试没有改变真实网络配置或安装系统扩展。
+默认 `build.sh` 只构建主应用，不嵌入、安装或启用扩展。应用位于「应用程序」文件夹时，启动后自动安装或更新嵌入的审计扩展；AI 活动页在扩展未连接时提供「立即修复」。没有有效团队签名和匹配能力的构建会拒绝安装。测试不会安装系统扩展。
 
 ## 编译与可选打包
 
@@ -8,21 +8,17 @@
 ./extensions/build-prototypes.sh
 ```
 
-产出 Apple Silicon（arm64）原型；Xcode 工程包含 AILock、AuditPrototype 和 FilterPrototype。编译通过不代表系统授权通过。
+产出 Apple Silicon（arm64）原型；Xcode 工程包含 AILock 和 AuditPrototype。编译通过不代表系统授权通过。
 
 已有获批配置文件和匹配 Developer ID 身份时，可先构建主应用，再选择打包：
 
 ```sh
 AILOCK_HOST_PROFILE=/absolute/host.provisionprofile \
-AILOCK_FILTER_PROFILE=/absolute/filter.provisionprofile \
-SIGN_ID='Developer ID Application: your identity' ./extensions/package-filter.sh
-
-AILOCK_HOST_PROFILE=/absolute/host.provisionprofile \
 AILOCK_AUDIT_PROFILE=/absolute/audit.provisionprofile \
 SIGN_ID='Developer ID Application: your identity' ./extensions/package-audit.sh
 ```
 
-脚本校验准确 Bundle ID、能力、到期时间、相同 Team ID、签名证书是否属于两个 profile，编译并嵌入对应 `.systemextension`，再签名主应用。同时嵌入两个扩展时，host profile 必须保留两者需要的能力。脚本不安装、不激活，也不申请 Apple 能力；真实授权 profile 的打包尚未执行。正式分发还需沿发布流程公证。
+脚本校验准确 Bundle ID、能力、到期时间、相同 Team ID、签名证书是否属于两个 profile，编译并嵌入审计扩展 `.systemextension`，再签名主应用。脚本不安装、不激活，也不申请 Apple 能力；真实授权 profile 的打包尚未执行。正式分发还需沿发布流程公证。
 
 ## Endpoint Security
 
@@ -69,11 +65,11 @@ CLI 模式仍需显式绝对目录（`/` 为全机模式），向 stdout 输出 
 只用临时虚构文件，不要用真实密钥。
 
 1. 把应用放到 `/Applications` 后打开：应用启动时会比对已安装的扩展版本，缺失或较旧时自动提交安装 / 更新，并自动开始全机审计；扩展重启或被替换后审计客户端自动重连。首次安装需在系统设置批准，并为「AI Lock 审计扩展」开启完全磁盘访问。
-2. 开始文件审计：状态应为“全机审计已开始”。未授权时应显示具体原因（完全磁盘访问、签名能力等）。
+2. 打开 AI 活动页：状态应为“全机审计已开始”。未授权时应显示具体原因（完全磁盘访问、签名能力等）。
 3. 在 Claude Code / Codex 等 Agent 中执行 `cat ~/.ssh/ailock-test-key`（预先创建的虚构文件）：事件应标为“AI 子进程”，归属链包含 Agent → shell → cat。在普通终端执行同一命令：不应归属到 AI。
 4. 让 Agent 执行 `curl https://example.com`：相关敏感事件详情应出现“访问后联网”。
 5. 防护方式选「只记录」：Agent 再读虚构文件应成功，并记录“演练：本应拦截”；切到「自动拦截」：应收到 Operation not permitted，并记录“已拦截”；`cp`、`ln`、`mv` 同一文件同样被拒；普通终端不受影响；`ssh -T git@github.com` 在默认例外下仍可用。
-6. 停止审计后拦截应立即解除；大量编译期间检查交付遗漏和序列缺口提示是否可见。
+6. 退出 AI Lock 后拦截应立即解除；大量编译期间检查交付遗漏和序列缺口提示是否可见。
 
 ### 2026-12-18 ES 能力扩展
 
@@ -114,28 +110,10 @@ CLI 模式仍需显式绝对目录（`/` 为全机模式），向 stdout 输出 
 
 验收补充（只用虚构文件）：保护选询问，Agent 读 `~/.ssh/ailock-test-key` 应弹窗，拒绝后命令收到 Operation not permitted，允许后成功，不回答约 45 秒内放行并记录「询问超时：已放行」；`cp -r ~/.ssh /tmp/x` 只弹一次。勾选自我防护并选拦截后，Agent 执行 `pkill AILock`、`defaults write com.laogu.ailock x -bool true`、`touch /Applications/AILock.app/x` 都应被拒绝，普通终端不受影响。Agent 执行 `curl -o /tmp/t.sh https://example.com && chmod +x /tmp/t.sh && /tmp/t.sh` 应出现 `permission` 与 `exec-downloaded`；`ls ~/.ssh` 应出现 `listing`；`echo >> ~/.zshrc` 应标「Shell 启动脚本」。
 
-## Content Filter
-
-NEFilterDataProvider 通过 `vendorConfiguration.policyData` 收取带 UUID 版本的规则；保留旧 `blockedHosts` 配置的读取兼容。至多 256 条全局精确主机/IP 和 128 条应用规则。拒绝通配符、URL、端口及畸形主机；无效配置启动失败。只读取连接元数据，不订阅或解密载荷。
-
-应用规则包含准确签名标识与 10 位 Team ID，可阻断应用所有新连接或指定精确主机。选择 .app 时验证 Apple 签名链和所有架构；运行时用 `sourceAppAuditToken` 查询原始进程的动态签名，避免 PID 复用。身份不能核实时不匹配应用规则，全局主机规则仍生效。未签名或无开发团队标识的应用暂不支持；相同签名身份的不同版本共用规则。socket 端点可能是 IP，规则不保证覆盖域名的 DNS/CDN、代理和辅助进程，也不会主动断开已有连接。
-
-健康 IPC 使用稳定 Objective-C 协议、同团队准确 Bundle ID 双向签名要求和至多 8 个连接。每 5 秒检查一次，3 秒请求超时，核对 running 与规则版本；首次显式保存后的运行规则更新前重新加载系统配置，确认来源、启用状态和 UUID 都匹配。重新连接只检查心跳，不把缓存旧规则写回。应用启动只对已嵌入、具备匹配签名与能力的 NE 构建恢复自己的已有健康监测，不自动安装或启用。
-
-“过滤器故障时优先恢复联网”默认关闭：关闭时保留阻断并提示异常；开启时连续 3 次心跳异常才尝试停用自己的同版本配置，保存后读取复核，保留规则供手动重新启用。网络不可用或休眠打断连续异常计数。扩展另有 30 秒心跳租约：仅选择此选项时，仍在运行但与主应用失联的 provider 放行新连接，正常心跳回来后恢复规则；这不等同于移除系统过滤配置，且不保证 provider/系统自身崩溃时仍可恢复。心跳证明进程响应和规则一致，不能证明实际阻断、VPN 兼容或联网质量。
-
-主应用通过 NEFilterManager 加载原配置、保存后读取核对；失败时检查当前来源、恢复并再次核对。原先未配置时用 removeFromPreferences，停用保留规则，不覆盖其他应用配置。授权和实机验收仍未执行。
-
-健康服务使用 `NetworkExtension.NEMachServiceName = <TEAM>.com.laogu.ailock.filterprototype`。host 与 NE profile/实际签名都需包含同名 `com.apple.security.application-groups`；打包脚本和安装前检查会拒绝缺失项，打包时写入准确服务名。此配置须在开发者账号和真实签名设备验收，不能由本地无签名编译证明。
-
-受控验收步骤见 [网络扩展验收清单](../docs/网络扩展验收清单.md)。
-
 ## 官方接口依据
 
 - [System Extensions](https://developer.apple.com/documentation/systemextensions)
 - [OSSystemExtensionRequest](https://developer.apple.com/documentation/systemextensions/ossystemextensionrequest)
-- [NEFilterManager](https://developer.apple.com/documentation/networkextension/nefiltermanager)
-- [NEFilterProviderConfiguration](https://developer.apple.com/documentation/networkextension/nefilterproviderconfiguration)
 - `NSEndpointSecurityMachServiceName` 依据本机 Apple `man EndpointSecurity`；连接签名要求依据 macOS SDK `NSXPCConnection.h` 的公开 `setCodeSigningRequirement`（macOS 13+）。
 
 ## 2026-10-09 同类工具参考补强

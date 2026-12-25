@@ -204,8 +204,6 @@ if dockMode {
         }.padding(28)
     })
 }
-let extensionMode = CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "extensions"
-if extensionMode { window.contentViewController = NSHostingController(rootView: ScrollView { ExtensionSettingsView().padding(28) }) }
 guard let view = window.contentView else { fatalError("Missing view") }
 window.appearance = NSAppearance(named: .aqua)
 window.setContentSize(NSSize(width: 980, height: 680))
@@ -235,4 +233,4 @@ rendered.unlockFocus()
 let finalBitmap = NSBitmapImageRep(data: rendered.tiffRepresentation!)!
 try finalBitmap.representation(using: .png, properties: [:])!.write(to: output)
 window.close()
-print("Rendered \(extensionMode ? "系统扩展" : dockMode ? "快捷工具" : requestedModule.rawValue) page at 980x680")
+print("Rendered \(dockMode ? "快捷工具" : requestedModule.rawValue) page at 980x680")

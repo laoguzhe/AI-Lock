@@ -1,1 +1,1 @@
-"NSSystemExtensionUsageDescription" = "AI Lock 在您启用后审计 AI 工具与敏感位置的文件操作，可按您的设置阻止 AI 工具访问凭据目录，并提供连接过滤。";
+"NSSystemExtensionUsageDescription" = "AI Lock 在您启用后审计 AI 工具与敏感位置的文件操作，并可按您的设置阻止 AI 工具访问凭据目录。";

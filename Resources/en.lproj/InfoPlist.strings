@@ -1,1 +1,1 @@
-"NSSystemExtensionUsageDescription" = "When enabled, AI Lock audits file operations by AI tools and on sensitive locations, can block AI tools from credential folders as you configure, and filters connections.";
+"NSSystemExtensionUsageDescription" = "When enabled, AI Lock audits file operations by AI tools and on sensitive locations, and can block AI tools from credential folders as you configure.";

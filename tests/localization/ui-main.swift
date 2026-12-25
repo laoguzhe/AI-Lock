@@ -94,7 +94,7 @@ try save(preferences, name: "settings")
 try save(preferences, name: "General")
 // SwiftUI's virtual accessibility tree is not exposed to this standalone test process.
 // Set each stored section directly so this test does not depend on sidebar geometry.
-for (section, sectionValue) in [("Resource Alerts", "预警阈值"), ("System Extensions", "系统扩展"), ("DockLock", "程序坞锁定")] {
+for (section, sectionValue) in [("Resource Alerts", "预警阈值"), ("DockLock", "程序坞锁定")] {
     defaults.set(sectionValue, forKey: keys[2])
     RunLoop.main.run(until: Date().addingTimeInterval(0.15))
     preferences.contentView?.layoutSubtreeIfNeeded()

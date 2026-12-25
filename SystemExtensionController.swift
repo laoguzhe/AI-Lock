@@ -1,7 +1,6 @@
 import Foundation
 import SystemExtensions
 import Security
-import NetworkExtension
 import Combine
 
 final class SystemExtensionController: NSObject, ObservableObject, OSSystemExtensionRequestDelegate {
@@ -13,7 +12,6 @@ final class SystemExtensionController: NSObject, ObservableObject, OSSystemExten
     private var autoAuditCheck = false
     private var autoActivation = false
     static func preflight(bundleID: String) -> String? {
-        let audit = bundleID == AuditIPCIdentity.bundleID
         guard Bundle.main.bundleURL.deletingLastPathComponent().path == "/Applications" else {
             return "请先将 AI Lock 移到「应用程序」文件夹，系统只允许从那里安装扩展"
         }
@@ -30,7 +28,7 @@ final class SystemExtensionController: NSObject, ObservableObject, OSSystemExten
               let values = info as? [String: Any], values[kSecCodeInfoTeamIdentifier as String] as? String != nil else { return "扩展需要有效 Team ID 签名和能力授权，不能使用临时签名" }
         guard let extensionTeam = values[kSecCodeInfoTeamIdentifier as String] as? String,
               let extensionEntitlements = values[kSecCodeInfoEntitlementsDict as String] as? [String: Any],
-              (audit ? extensionEntitlements["com.apple.developer.endpoint-security.client"] as? Bool == true : (extensionEntitlements["com.apple.developer.networking.networkextension"] as? [String])?.contains("content-filter-provider-systemextension") == true) else { return "扩展签名缺少所需能力" }
+              extensionEntitlements["com.apple.developer.endpoint-security.client"] as? Bool == true else { return "扩展签名缺少所需能力" }
         var host: SecCode?
         var hostInfo: CFDictionary?
         var hostStatic: SecStaticCode?
@@ -40,16 +38,7 @@ final class SystemExtensionController: NSObject, ObservableObject, OSSystemExten
               let hostValues = hostInfo as? [String: Any],
               hostValues[kSecCodeInfoTeamIdentifier as String] as? String == extensionTeam,
               let hostEntitlements = hostValues[kSecCodeInfoEntitlementsDict as String] as? [String: Any],
-              hostEntitlements["com.apple.developer.system-extension.install"] as? Bool == true,
-              (audit || (hostEntitlements["com.apple.developer.networking.networkextension"] as? [String])?.contains("content-filter-provider-systemextension") == true) else { return "主应用签名与扩展不匹配，或缺少安装 / 网络能力" }
-        if !audit {
-            let group = extensionTeam + ".com.laogu.ailock.filterprototype"
-            guard (extensionEntitlements["com.apple.security.application-groups"] as? [String])?.contains(group) == true,
-                  (hostEntitlements["com.apple.security.application-groups"] as? [String])?.contains(group) == true,
-                  (Bundle(url: url)?.object(forInfoDictionaryKey: "NetworkExtension") as? [String: Any])?["NEMachServiceName"] as? String == group else {
-                return "过滤健康服务缺少匹配的应用组或服务名，请重新配置并签名"
-            }
-        }
+              hostEntitlements["com.apple.developer.system-extension.install"] as? Bool == true else { return "主应用签名与扩展不匹配，或缺少扩展安装能力" }
         return nil
     }
     func queryAudit() { submit(OSSystemExtensionRequest.propertiesRequest(forExtensionWithIdentifier: AuditIPCIdentity.bundleID, queue: .main)) }
@@ -73,30 +62,6 @@ final class SystemExtensionController: NSObject, ObservableObject, OSSystemExten
     func activateAudit() {
         if let failure = Self.preflight(bundleID: AuditIPCIdentity.bundleID) { status = failure; return }
         submit(OSSystemExtensionRequest.activationRequest(forExtensionWithIdentifier: AuditIPCIdentity.bundleID, queue: .main))
-    }
-    func deactivateAudit() {
-        AuditExtensionClient.shared.stop()
-        submit(OSSystemExtensionRequest.deactivationRequest(forExtensionWithIdentifier: AuditIPCIdentity.bundleID, queue: .main))
-    }
-    func queryFilter() { submit(OSSystemExtensionRequest.propertiesRequest(forExtensionWithIdentifier: ContentFilterConfiguration.bundleID, queue: .main)) }
-    func activateFilter() {
-        if let failure = Self.preflight(bundleID: ContentFilterConfiguration.bundleID) { status = failure; return }
-        submit(OSSystemExtensionRequest.activationRequest(forExtensionWithIdentifier: ContentFilterConfiguration.bundleID, queue: .main))
-    }
-    func deactivateFilter() {
-        guard !busy, !ContentFilterConfiguration.shared.busy else { status = "请等待过滤配置操作完成"; return }
-        busy = true; status = "正在确认过滤配置已停用…"
-        let manager = NEFilterManager.shared()
-        manager.loadFromPreferences { [self] error in
-            DispatchQueue.main.async {
-                self.busy = false
-                if let error { self.status = "无法确认过滤器已停用：\(error.localizedDescription)"; return }
-                if manager.isEnabled && manager.providerConfiguration?.filterDataProviderBundleIdentifier == ContentFilterConfiguration.bundleID {
-                    self.status = "请先停用过滤配置，再移除扩展"; return
-                }
-                self.submit(OSSystemExtensionRequest.deactivationRequest(forExtensionWithIdentifier: ContentFilterConfiguration.bundleID, queue: .main))
-            }
-        }
     }
     /// `status` nil keeps the current text: the launch-time check must not flash a notice when nothing changes.
     private func submit(_ newRequest: OSSystemExtensionRequest, status newStatus: String? = "等待系统处理…") {

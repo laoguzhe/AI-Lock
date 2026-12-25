@@ -144,7 +144,6 @@ Search and filter the list (online now, today, all; network scope; AI-related on
 - Each address is listed once with a connection count; open a program to see every address it used.
 - With the audit extension, the extension reads system-wide sockets every 5 seconds with system privileges, including other users' processes, full executable paths and AI attribution. Otherwise, lsof is used every 15 seconds.
 - Polling misses very short connections, but traffic is measured with nettop and still counts toward the totals.
-- The project includes Network Extension content-filtering code and prototype configuration. System-wide filtering requires a signed extension, the relevant Apple capability, user approval and testing on a real Mac; the default release does not provide an enabled system-wide filter.
 
 </details>
 
@@ -218,9 +217,7 @@ Settings normally reload within a few seconds.
 Settings no longer open in a separate window; each section is listed directly in the main window sidebar:
 
 - **General:** General Settings — theme, text size, language, menu bar metrics, launch at login, plus version, update check and data locations.
-- **Monitoring:**
-  - Alert Thresholds;
-  - System Extensions: install and run status of the audit extension.
+- **Monitoring:** Alert Thresholds.
 - **Quick Tools:** Dock Lock, Menu Bar Organizer.
 
 Protection mode, always-allowed actions, protection scope and AI Call Monitoring are not here; open them with Settings at the top right of the AI Activity page.
@@ -242,7 +239,6 @@ AI Lock's records stay on your Mac and are not uploaded. Some features need your
 - **Accessibility:** required for DockLock and some global shortcut actions.
 - **Input Monitoring:** required to open the quick action bar by double-pressing ⌘ while another app is active. macOS asks on first launch; you can also allow AI Lock under System Settings › Privacy & Security › Input Monitoring.
 - **Full Disk Access (main app):** extends file search. App and action search remain available without it.
-- **Network Extension:** needed only for system-wide network filtering, which the default release does not enable.
 
 AI Lock does not present an unauthorized feature as successfully collecting data. Local records can be deleted from the relevant pages. Before enabling collection, review each feature's description and choose a scope and retention period that suit you.
 

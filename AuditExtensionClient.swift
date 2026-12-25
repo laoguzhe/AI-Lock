@@ -413,7 +413,6 @@ final class AuditExtensionClient: ObservableObject {
     @Published private(set) var status = "文件审计尚未连接"
     @Published private(set) var active = false
     @Published private(set) var busy = false
-    @Published private(set) var lines: [String] = []
     @Published private(set) var events: [FileAuditRecord] = []
     @Published private(set) var network: [NetworkAuditRecord] = []
     @Published private(set) var correlated: Set<UUID> = []
@@ -592,13 +591,12 @@ final class AuditExtensionClient: ObservableObject {
     /// Deliveries held until the next `flush()`.
     private var pendingFiles: [FileAuditRecord] = []
     private var pendingNetwork: [NetworkAuditRecord] = []
-    private var pendingLines: [String] = []
     private var pendingGapsChanged = false
     private var flushScheduled = false
     private static let publishInterval: TimeInterval = 3
     private var auditStartedAt = Date()
     /// The root the app wants audited. The page has no start button: the audit must survive the extension
-    /// restarting (update, crash, reboot of sysextd) on its own, so failures reconnect until `stop()`.
+    /// restarting (update, crash, reboot of sysextd) on its own, so failures keep reconnecting.
     private var desiredRoot: URL?
     private var retryDelay: TimeInterval = 3
     private var retryWork: DispatchWorkItem?
@@ -613,7 +611,7 @@ final class AuditExtensionClient: ObservableObject {
         // Held deliveries belong to the previous session and are notified against its start time.
         flush()
         auditStartedAt = Date()
-        disconnect(); lines = []; cursor = "0"
+        disconnect(); cursor = "0"
         // Unsigned development builds can never reach the extension; retrying would only repeat the message.
         guard let team = AuditIPCIdentity.team() else { desiredRoot = nil; status = "文件审计需要有效团队签名"; return }
         let current = UUID(); generation = current
@@ -657,10 +655,6 @@ final class AuditExtensionClient: ObservableObject {
         retryWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
-    func stop() {
-        desiredRoot = nil; retryWork?.cancel(); retryWork = nil
-        disconnect(); status = "审计连接已停止；扩展在连接失效后停止此会话采集"
-    }
     private func disconnect() {
         generation = UUID(); timer?.invalidate(); timer = nil; active = false; busy = false; fetching = false
         connection?.invalidationHandler = nil; connection?.interruptionHandler = nil; connection?.invalidate(); connection = nil
@@ -689,8 +683,8 @@ final class AuditExtensionClient: ObservableObject {
     private func apply(_ payload: [String: Any], events: [[String: Any]], cursor: String) {
         self.cursor = cursor
         var changed = false
-        if payload["reset"] as? Bool == true { pendingLines.append("扩展交付窗口已重置"); gaps.append("扩展交付窗口已重置"); changed = true }
-        if let gap = payload["deliveryGap"] as? String, gap != "0" { pendingLines.append("交付窗口遗漏 \(gap) 条；不是完整审计日志"); gaps.append("交付遗漏 \(gap) 条"); changed = true }
+        if payload["reset"] as? Bool == true { gaps.append("扩展交付窗口已重置"); changed = true }
+        if let gap = payload["deliveryGap"] as? String, gap != "0" { gaps.append("交付遗漏 \(gap) 条"); changed = true }
         if let value = payload["filtered"] as? String, let count = UInt64(value) { pendingFiltered &+= count }
         let expired = prompts.filter { $0.respondBy < Date().addingTimeInterval(-5) }.map(\.id)
         if !expired.isEmpty { prompts.removeAll { expired.contains($0.id) } }
@@ -701,10 +695,8 @@ final class AuditExtensionClient: ObservableObject {
             switch kind {
             case "kernel-events-dropped":
                 gaps.append("系统事件存在序列缺口"); changed = true
-                pendingLines.append("ES 客户端序列缺口：\(event["count"] ?? "未知")")
             case "network":
                 if let record = NetworkAuditRecord(event), accepted(record.date) { pendingNetwork.append(record) }
-                pendingLines.append("network · PID \(event["pid"] ?? "?") · \(event["protocol"] ?? "") \(event["remote"] ?? "")")
             case "auth-prompt":
                 if let prompt = AuditPrompt(event), prompt.respondBy > Date(), !prompts.contains(where: { $0.id == prompt.id }) {
                     if allowsAlways(prompt) { answer(prompt, allow: true, remember: true) } else { prompts.append(prompt) }
@@ -713,7 +705,6 @@ final class AuditExtensionClient: ObservableObject {
                 if let id = event["promptID"] as? String, prompts.contains(where: { $0.id == id }) { prompts.removeAll { $0.id == id } }
             default:
                 if let record = FileAuditRecord(event), accepted(record.date) { pendingFiles.append(record) }
-                pendingLines.append("\(kind) · PID \(event["pid"] ?? "?") · \(event["path"] ?? "")" + (event["destinationPath"].map { " → \($0)" } ?? ""))
             }
         }
         if gaps.count > 20 { gaps = Array(gaps.suffix(20)) }
@@ -727,13 +718,12 @@ final class AuditExtensionClient: ObservableObject {
     }
     /// Publishes held deliveries together: every published change re-renders each page that shows the audit.
     private func flush() {
-        guard !pendingFiles.isEmpty || !pendingNetwork.isEmpty || !pendingLines.isEmpty || pendingGapsChanged else { return }
+        guard !pendingFiles.isEmpty || !pendingNetwork.isEmpty || pendingGapsChanged else { return }
         var knownFiles = Set(events.map(\.id)), knownNetwork = Set(network.map(\.id))
         let newFiles = pendingFiles.filter { knownFiles.insert($0.id).inserted }
         let newNetwork = pendingNetwork.filter { knownNetwork.insert($0.id).inserted }
-        let newLines = pendingLines, gapsChanged = pendingGapsChanged
-        pendingFiles = []; pendingNetwork = []; pendingLines = []; pendingGapsChanged = false
-        if !newLines.isEmpty { lines = Array((newLines.reversed() + lines).prefix(500)) }
+        let gapsChanged = pendingGapsChanged
+        pendingFiles = []; pendingNetwork = []; pendingGapsChanged = false
         if pendingFiltered > 0 { filtered &+= pendingFiltered; pendingFiltered = 0 }
         SecurityTimeline.shared.ingest(newFiles)
         if !newFiles.isEmpty { events = AuditRetention.trim(newFiles.reversed() + events, limit: Self.eventLimit) }

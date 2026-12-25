@@ -51,7 +51,7 @@ fi
 run_step "清理旧应用目录" rm -rf "$APP"
 run_step "创建应用目录结构" mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-SOURCES=(LumenDesignSystem.swift LumenShell.swift LumenOverviewView.swift LumenProcessesView.swift LumenNetworkView.swift LumenFileActivityView.swift LumenScreenViews.swift LumenPreferencesView.swift LumenModuleHost.swift NetworkDiagnosticService.swift NetworkDiagnosticsView.swift MenuBarOrganizer.swift Localization.swift AppDelegate.swift UpdateService.swift AgentHooks.swift AppSupport.swift AppSettings.swift MonitoringService.swift ModuleViewController.swift FilesModuleController.swift NetworkModuleController.swift DashboardWindow.swift AIUsageTracker.swift MediaAccessMonitor.swift DockController.swift FileModels.swift FileScanService.swift DirectoryIndex.swift FileActivityService.swift DirectoryActivityMonitor.swift ApplicationCatalog.swift NetworkHistory.swift NetworkInspector.swift NetworkObservationService.swift Notifications.swift ProcessMonitor.swift ProcessNetworkMonitor.swift QuickSearch.swift ResourceAlerts.swift SecurityExtensionStatus.swift SystemExtensionController.swift AuditExtensionClient.swift extensions/AuditIPC.swift ExtensionSettingsView.swift ContentFilterConfiguration.swift FilterHealthMonitor.swift NetworkFilterPolicy.swift SignedApplicationResolver.swift extensions/FilterHealthIPC.swift FilterConfigurationTransaction.swift SystemMonitor.swift)
+SOURCES=(LumenDesignSystem.swift LumenShell.swift LumenOverviewView.swift LumenProcessesView.swift LumenNetworkView.swift LumenFileActivityView.swift LumenScreenViews.swift LumenPreferencesView.swift LumenModuleHost.swift NetworkDiagnosticService.swift NetworkDiagnosticsView.swift MenuBarOrganizer.swift Localization.swift AppDelegate.swift UpdateService.swift AgentHooks.swift AppSupport.swift AppSettings.swift MonitoringService.swift ModuleViewController.swift FilesModuleController.swift NetworkModuleController.swift DashboardWindow.swift AIUsageTracker.swift MediaAccessMonitor.swift DockController.swift FileModels.swift FileScanService.swift DirectoryIndex.swift FileActivityService.swift DirectoryActivityMonitor.swift ApplicationCatalog.swift NetworkHistory.swift NetworkInspector.swift NetworkObservationService.swift Notifications.swift ProcessMonitor.swift ProcessNetworkMonitor.swift QuickSearch.swift ResourceAlerts.swift SystemExtensionController.swift AuditExtensionClient.swift extensions/AuditIPC.swift SystemMonitor.swift)
 # Compile a fixed source snapshot when other development tasks edit the workspace.
 SOURCE_SNAPSHOT="$(mktemp -d /tmp/ailock-build-sources.XXXXXX)"
 trap 'rm -rf "$SOURCE_SNAPSHOT"; [[ -z "$CUSTOM_ICON" ]] || rm -f "$CUSTOM_ICON"' EXIT
@@ -111,7 +111,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 	<key>LSMinimumSystemVersion</key><string>14.0</string>
 	<key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
 	<key>NSHumanReadableCopyright</key><string>Copyright © 2026 gu lao. All rights reserved.</string>
-	<key>NSSystemExtensionUsageDescription</key><string>When enabled, AI Lock audits file operations by AI tools and on sensitive locations, can block AI tools from credential folders as you configure, and filters connections.</string>
+	<key>NSSystemExtensionUsageDescription</key><string>When enabled, AI Lock audits file operations by AI tools and on sensitive locations, and can block AI tools from credential folders as you configure.</string>
 	<key>LSUIElement</key><true/>
 </dict>
 </plist>

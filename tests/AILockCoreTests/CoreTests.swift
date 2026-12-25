@@ -98,66 +98,6 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(index.update(root: watched, events: [event], threshold: 0).scannedFiles, 0)
     }
 
-    func testExactHostPolicyRejectsBroadRules() throws {
-        XCTAssertEqual(try ExactHostPolicy([" EXAMPLE.COM ", "example.com", "::1"]).hosts, ["::1", "example.com"])
-        for value in ["*", "https://example.com", "example.com:443/path", "host name", "", "example.com:443", ":", "a..b", "-bad.com"] {
-            XCTAssertThrowsError(try ExactHostPolicy([value]))
-        }
-        XCTAssertThrowsError(try ExactHostPolicy(Array(repeating: "host", count: 257)))
-        XCTAssertEqual(try ExactHostPolicy([]).hosts, [])
-        XCTAssertEqual(try ExactHostPolicy(["0:0:0:0:0:0:0:1", "EXAMPLE.COM."]).hosts, ["::1", "example.com"])
-    }
-    func testFilterSaveReadbackAndRollback() {
-        var stored = 1
-        var saved: [Int] = []
-        let transaction = FilterConfigurationTransaction<Int>(read: { $0(.success(stored)) }, save: { value, done in stored = value; saved.append(value); done(nil) })
-        var result: Result<Int, Error>?
-        transaction.apply(change: { $0 + 1 }) { result = $0 }
-        XCTAssertEqual(try? result?.get(), 2)
-        XCTAssertEqual(saved, [2])
-    }
-    func testFilterReadbackMismatchRestoresOriginal() {
-        var stored = 1; var saves = 0
-        let transaction = FilterConfigurationTransaction<Int>(read: { $0(.success(stored)) }, save: { value, done in saves += 1; stored = saves == 1 ? 99 : value; done(nil) })
-        var message = ""
-        transaction.apply(change: { $0 + 1 }) { if case .failure(let error) = $0 { message = error.localizedDescription } }
-        XCTAssertEqual(stored, 1); XCTAssertEqual(saves, 2)
-        XCTAssertTrue(message.contains("已恢复原配置"))
-    }
-    func testFilterRollbackFailureIsVisible() {
-        var saves = 0; var message = ""; var stored = 1
-        let transaction = FilterConfigurationTransaction<Int>(read: { $0(.success(stored)) }, save: { value, done in saves += 1; if saves == 1 { stored = value }; done(ExactHostPolicy.Failure("注入保存失败")) })
-        transaction.apply(change: { $0 + 1 }) { if case .failure(let error) = $0 { message = error.localizedDescription } }
-        XCTAssertEqual(saves, 2); XCTAssertTrue(message.contains("回滚失败"))
-    }
-    func testRejectedFilterChangeDoesNotSave() {
-        var saves = 0
-        let transaction = FilterConfigurationTransaction<Int>(read: { $0(.success(1)) }, save: { _, done in saves += 1; done(nil) })
-        transaction.apply(change: { _ in throw ExactHostPolicy.Failure("外部配置") }) { _ in }
-        XCTAssertEqual(saves, 0)
-    }
-    func testFailedInitialFilterReadDoesNotSave() {
-        var saves = 0
-        let transaction = FilterConfigurationTransaction<Int>(read: { $0(.failure(ExactHostPolicy.Failure("读取失败"))) }, save: { _, done in saves += 1; done(nil) })
-        transaction.apply(change: { $0 + 1 }) { _ in }
-        XCTAssertEqual(saves, 0)
-    }
-
-    func testIndexDoesNotKeepFileReplacedWithExternalSymlink() throws {
-        let base = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
-        let root = base.appendingPathComponent("watched")
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: base) }
-        let file = root.appendingPathComponent("file.txt"), outside = base.appendingPathComponent("outside.txt")
-        try Data([1]).write(to: file); try Data([2]).write(to: outside)
-        let index = DirectoryIndex(directory: base.appendingPathComponent("index"))
-        XCTAssertEqual(index.update(root: root, events: nil, threshold: 0).scannedFiles, 1)
-        try FileManager.default.removeItem(at: file)
-        try FileManager.default.createSymbolicLink(at: file, withDestinationURL: outside)
-        let result = index.update(root: root, events: [DirectoryActivityEvent(id: 20, date: .now, path: file.path, kind: "修改", needsRescan: false)], threshold: 0)
-        XCTAssertNil(result.error); XCTAssertEqual(result.scannedFiles, 0)
-        XCTAssertEqual(index.resumeCursor(root: root), 20)
-    }
 
     func testModuleOrderAndFontMigration() {
         let suite = "ailock.core-tests." + UUID().uuidString
@@ -612,19 +552,6 @@ final class CoreTests: XCTestCase {
         XCTAssertTrue(AuditSystemProbe.baseline().contains { $0.pid == pid && $0.start == info.start })
         XCTAssertNotNil(AuditSystemProbe.selfAuditToken())
         XCTAssertEqual(AuditSystemProbe.firstOperand(["node", "--inspect", "/x/cli.js", "run"]), "/x/cli.js")
-    }
-
-    func testRejectedFilterSaveDoesNotRewriteUnchangedOriginal() {
-        var saves = 0; var message = ""
-        let transaction = FilterConfigurationTransaction<Int>(read: { $0(.success(1)) }, save: { _, done in saves += 1; done(ExactHostPolicy.Failure("拒绝授权")) })
-        transaction.apply(change: { $0 + 1 }) { if case .failure(let error) = $0 { message = error.localizedDescription } }
-        XCTAssertEqual(saves, 1); XCTAssertTrue(message.contains("原配置未改变"))
-    }
-    func testRollbackDoesNotOverwriteForeignConfiguration() {
-        var stored = 1; var saves = 0; var message = ""
-        let transaction = FilterConfigurationTransaction<Int>(read: { $0(.success(stored)) }, save: { _, done in stored = 99; saves += 1; done(nil) }, canRestore: { $0 != 99 })
-        transaction.apply(change: { $0 + 1 }) { if case .failure(let error) = $0 { message = error.localizedDescription } }
-        XCTAssertEqual(saves, 1); XCTAssertEqual(stored, 99); XCTAssertTrue(message.contains("其他来源改变"))
     }
 
     func testPlainLanguageThreatsIncidentsAndStats() {

@@ -34,7 +34,7 @@ jobs:
         run: ./extensions/build-prototypes.sh
       - name: Validate Xcode targets
         run: |
-          for scheme in AILock AuditPrototype FilterPrototype; do
+          for scheme in AILock AuditPrototype; do
             xcodebuild -project AILock.xcodeproj -scheme "$scheme" -configuration Debug -derivedDataPath "$RUNNER_TEMP/ailock-xcode" CODE_SIGNING_ALLOWED=NO build
           done
       - name: Validate bundle

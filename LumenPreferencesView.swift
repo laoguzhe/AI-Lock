@@ -26,7 +26,7 @@ struct LumenPreferencesView: View {
     /// 设置分节直接列在主窗口侧栏里，排在 AI 安全模块之后。
     static let groups: [(String, [String])] = [
         ("常规", ["通用设置"]),
-        ("监控", ["预警阈值", "系统扩展"]),
+        ("监控", ["预警阈值"]),
         ("快捷工具", ["程序坞锁定", "菜单栏收纳"])
     ]
 
@@ -44,7 +44,6 @@ struct LumenPreferencesView: View {
     static func symbol(_ section: String) -> String {
         switch section {
         case "预警阈值": return "bell.badge"
-        case "系统扩展": return "puzzlepiece.extension"
         case "程序坞锁定": return "dock.rectangle"
         case "菜单栏收纳": return "menubar.rectangle"
         default: return "gearshape"
@@ -76,7 +75,6 @@ struct LumenPreferencesView: View {
     private var sectionContent: some View {
         switch selection {
         case "预警阈值": thresholdsSection
-        case "系统扩展": ExtensionSettingsView()
         case "程序坞锁定": dockLockSection
         case "菜单栏收纳": menuBarSection
         default: generalSection
