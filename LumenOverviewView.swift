@@ -3,7 +3,7 @@ import SwiftUI
 
 // ============================================================================
 //  菜单栏总览弹窗
-//  按杀毒软件的思路：先给今天拦住和没拦住的数量，紧跟着列出对应的操作，然后是本机 AI 工具、功能开关和搜索。
+//  按杀毒软件的思路：先给今天拦住、没拦住和数据外泄的数量，紧跟着列出对应的操作，然后是本机 AI 工具、功能开关和搜索。
 //  资源读数只留底部一行小字，超过预警阈值时变色。
 // ============================================================================
 
@@ -27,6 +27,8 @@ struct LumenOverviewView: View {
     @State private var dockLockEnabled = DashboardWindow.dockLockEnabled
     @State private var dragging: String?
     @State private var installedAIApps: [(name: String, path: String)] = []
+    /// 不直接观察网络记录器：它每 2 秒更新一次速率，弹窗只关心今天的上传记录。
+    @State private var aiUploads: [OverviewUpload] = []
 
     private var snapshot: SystemSnapshot { monitoring.snapshot }
     private let search = QuickSearch.shared
@@ -35,11 +37,15 @@ struct LumenOverviewView: View {
     var body: some View {
         let _ = localizationState.revision
         let stats = AuditThreatStats(audit.incidents)
-        let verdict = AIProtectionVerdict.current(stats, audit: audit, extensions: extensions)
+        let leaks = leaksToday
+        let base = AIProtectionVerdict.current(stats, audit: audit, extensions: extensions)
+        let verdict = base.tone == .active && leaks > 0
+            ? AIProtectionVerdict(tone: .caution, symbol: "exclamationmark.shield.fill", title: base.title, detail: base.detail)
+            : base
         VStack(spacing: 0) {
             VStack(spacing: 0) {
                 topBar
-                hero(verdict, stats)
+                hero(verdict, stats, leaks: leaks)
             }
             .background(LinearGradient(colors: [verdict.colors.wash, verdict.colors.wash.opacity(0)],
                                        startPoint: .topLeading, endPoint: .bottomTrailing))
@@ -65,6 +71,10 @@ struct LumenOverviewView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: ApplicationCatalog.didUpdate)) { _ in
             installedAIApps = Self.findInstalledAIApps()
+        }
+        .onReceive(NetworkActivityRecorder.shared.$programs) { programs in
+            let next = OverviewUpload.today(programs)
+            if next != aiUploads { aiUploads = next }
         }
         .onChange(of: fontSize) { _, value in
             Lumen.scale = CGFloat(value > 3 ? value / 13 : value)
@@ -122,16 +132,17 @@ struct LumenOverviewView: View {
 
     // ---------------------------------------------------------------- 防护结论
 
-    /// 防护在运行时只给今天的两个数字和对应记录；没在运行时照旧说明原因并给修复按钮。
-    private func hero(_ verdict: AIProtectionVerdict, _ stats: AuditThreatStats) -> some View {
+    /// 防护在运行时只给今天的三个数字和对应记录；没在运行时照旧说明原因并给修复按钮。
+    private func hero(_ verdict: AIProtectionVerdict, _ stats: AuditThreatStats, leaks: Int) -> some View {
         let protecting = audit.active && audit.protection.mode != .off
         return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 14) {
                 ShieldBadge(symbol: verdict.symbol, ink: verdict.colors.ink)
                 if protecting {
-                    HStack(alignment: .top, spacing: 26) {
+                    HStack(alignment: .top, spacing: 22) {
                         heroCount("已拦截", stats.today.blocked, ink: Lumen.Palette.activeInk)
                         heroCount("未拦截", stats.unblockedHighToday, ink: Lumen.Palette.cautionInk)
+                        heroCount("数据外泄", leaks, ink: Lumen.Palette.dangerInk)
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 4) {
@@ -172,12 +183,22 @@ struct LumenOverviewView: View {
         }
     }
 
-    /// 正好是上面两个数字所数的记录：今天被拦下的，加上今天没拦住的高危操作。
+    /// 数据真正发出去的次数。AI 启动的程序大量上传时，弹窗出现前数据已经发出，所以不论怎么回答都算；
+    /// 上传命令只算没被拦下的，它们同时也算在「未拦截」里。
+    private var leaksToday: Int {
+        aiUploads.count + audit.incidents.filter {
+            Calendar.current.isDateInToday($0.date) && $0.threat.category == .upload && $0.threat.level == .high && $0.outcome != .blocked
+        }.count
+    }
+
+    /// 正好是上面三个数字所数的记录：今天被拦下的、没拦住的高危操作，加上 AI 启动的程序大量上传。
     private var heroRecords: some View {
-        let counted = audit.incidents.filter {
+        let incidents = audit.incidents.filter {
             Calendar.current.isDateInToday($0.date) && ($0.outcome == .blocked || $0.threat.level == .high)
         }
+        let counted = (incidents.map(HeroRecord.incident) + aiUploads.map(HeroRecord.upload)).sorted { $0.date > $1.date }
         let shown = Array(counted.prefix(3))
+        let rest = counted.dropFirst(shown.count)
         return VStack(spacing: 0) {
             if shown.isEmpty {
                 HStack(spacing: 8) {
@@ -191,14 +212,21 @@ struct LumenOverviewView: View {
                 .padding(.horizontal, 12)
                 .frame(height: 36)
             } else {
-                ForEach(Array(shown.enumerated()), id: \.element.id) { index, incident in
-                    OverviewIncidentRow(incident: incident) { AIActivityNavigation.showIncident(incident.id) }
-                        .overlay(alignment: .top) { if index > 0 { rowDivider } }
+                ForEach(Array(shown.enumerated()), id: \.element.id) { index, record in
+                    Group {
+                        switch record {
+                        case .incident(let incident):
+                            OverviewIncidentRow(incident: incident) { AIActivityNavigation.showIncident(incident.id) }
+                        case .upload(let upload):
+                            OverviewUploadRow(upload: upload) { open(.network) }
+                        }
+                    }
+                    .overlay(alignment: .top) { if index > 0 { rowDivider } }
                 }
-                if counted.count > shown.count {
-                    Button { open(.files) } label: {
+                if !rest.isEmpty {
+                    Button { open(rest.contains(where: \.isIncident) ? .files : .network) } label: {
                         HStack(spacing: 2) {
-                            Text(L10n.format("还有 %{0} 条", arguments: [String(counted.count - shown.count)]))
+                            Text(L10n.format("还有 %{0} 条", arguments: [String(rest.count)]))
                             Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
                             Spacer(minLength: 0)
                         }
@@ -595,6 +623,89 @@ private struct OverviewIncidentRow: View {
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .help(L10n.text(incident.threat.risk))
+    }
+}
+
+/// 今天 AI 启动的程序的一次大量上传。
+private struct OverviewUpload: Equatable, Identifiable {
+    let id: UUID
+    let date: Date
+    let tool: String
+    let program: String
+    let bytes: Int64
+    let outcome: String
+
+    /// 只有 AI 启动的程序会被询问；「仅记录」是普通程序，或 AI 工具自己和它的服务通信。
+    static func today(_ programs: [NetworkProgram]) -> [OverviewUpload] {
+        let today = Calendar.current.startOfDay(for: Date())
+        return programs.flatMap { program in
+            program.bursts.filter { $0.date >= today && $0.outcome != "仅记录" }.map {
+                OverviewUpload(id: $0.id, date: $0.date, tool: program.aiTool ?? "AI", program: program.name, bytes: $0.bytes, outcome: $0.outcome)
+            }
+        }
+        .sorted { $0.date > $1.date }
+    }
+}
+
+private enum HeroRecord: Identifiable {
+    case incident(AuditThreatIncident)
+    case upload(OverviewUpload)
+
+    var id: UUID {
+        switch self {
+        case .incident(let incident): return incident.id
+        case .upload(let upload): return upload.id
+        }
+    }
+    var date: Date {
+        switch self {
+        case .incident(let incident): return incident.date
+        case .upload(let upload): return upload.date
+        }
+    }
+    var isIncident: Bool {
+        if case .incident = self { return true }
+        return false
+    }
+}
+
+private struct OverviewUploadRow: View {
+    let upload: OverviewUpload
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: "icloud.and.arrow.up.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Lumen.Palette.danger)
+                    .frame(width: 16)
+                HStack(spacing: 4) {
+                    Text(upload.tool)
+                        .fontWeight(.semibold)
+                        .fixedSize()
+                    Text(L10n.format("让 %{0} 上传了 %{1}", arguments: [upload.program, UnitFormat.bytes(UInt64(max(0, upload.bytes)))]))
+                        .truncationMode(.tail)
+                }
+                .font(.system(size: 11.5 * Lumen.scale))
+                .foregroundStyle(Lumen.Palette.text)
+                .lineLimit(1)
+                Spacer(minLength: 4)
+                Pill(upload.outcome, tone: upload.outcome == "你已拦截" ? .active : .caution)
+                Text(upload.date.formatted(.dateTime.hour().minute().locale(Locale(identifier: L10n.isEnglish ? "en_US" : "zh_CN"))))
+                    .font(Lumen.Typo.mono(10))
+                    .foregroundStyle(Lumen.Palette.textFaint)
+                    .fixedSize()
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 34)
+            .background(hovering ? Lumen.Palette.fill : .clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help(L10n.text("AI 启动的程序短时间内上传了大量数据。提醒出现时这些数据已经发出，拦截只能阻止它继续上传。"))
     }
 }
 
