@@ -161,6 +161,12 @@ check(table.proxy(for: "198.18.0.7:443") == "Clash Verge" && ProxyTable().proxy(
 
 // mihomo's connection table maps the client's port to the real destination.
 let relays = MihomoController.parse(Data(#"{"connections":[{"metadata":{"network":"tcp","type":"HTTPS","sourceIP":"127.0.0.1","sourcePort":"63193","destinationIP":"3.168.245.92","destinationPort":"443","host":"app.devin.ai"},"upload":21590},{"metadata":{"network":"udp","sourceIP":"127.0.0.1","sourcePort":"5000","destinationIP":"2606:4700::1","destinationPort":"443","host":""}},{"metadata":{"network":"tcp","sourcePort":"x"}}],"uploadTotal":1}"#.utf8))!
+let unnamed = ProxyRelay(network: "tcp", sourcePort: 1, host: "fd.example", destinationIP: "", destinationPort: 443)
+check(unnamed.address == nil && unnamed.target == "fd.example:443" && ProxyRelay(network: "tcp", sourcePort: 1, host: "", destinationIP: "", destinationPort: 443).target == nil
+      && ProxyRelay(network: "tcp", sourcePort: 1, host: "a.example", destinationIP: "198.18.0.9", destinationPort: 443).address == nil, "A proxy that leaves the lookup to its server knows no address")
+var domainOnly = proxied; domainOnly.target = unnamed.target; domainOnly.targetAddress = nil
+check(NetworkEndpoint.scope(domainOnly) == "外网", "A domain without an address is on the internet, whatever letters it starts with")
+check(NetworkEndpoint.scope(endpoint: "localhost:80") == "本机" && NetworkEndpoint.scope(endpoint: "nas.local:445") == "局域网", "Local names are local")
 check(relays.count == 2 && relays[0].target == "app.devin.ai:443" && relays[0].address == "3.168.245.92:443" && relays[1].target == "[2606:4700::1]:443", "Domains when known, addresses otherwise")
 check(MihomoController.parse(Data(#"{"connections":null}"#.utf8))?.isEmpty == true, "An idle proxy has an empty table")
 check(LocalHTTP.body(of: Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n3;ext\r\n:1}\r\n0\r\n\r\n".utf8)).map { String(decoding: $0, as: UTF8.self) } == "{\"a\":1}", "Chunked bodies are reassembled")
@@ -215,7 +221,7 @@ check(routed.programs[nodeProgram.id]?.localTransferred == 24000 && routed.progr
 check(try! JSONDecoder().decode(NetworkProgram.self, from: Data(#"{"id":"x","name":"x","firstSeen":0,"lastSeen":0,"uploaded":1,"downloaded":2,"destinations":[],"bursts":[]}"#.utf8)).localTransferred == 0, "Older records load without the local counter")
 check(NetworkActivityExport.csv([nodeProgram]).contains("Clash Verge"), "Export names the proxy")
 
-// Destinations behind a proxy are new only after the learning period, and not when their address was already known.
+// Destinations behind a proxy are new only after the learning period; a new domain on a known CDN address is still new.
 func hop(_ id: String, _ host: String, _ address: String) -> NetworkConnection {
     var row = aiConnection(id, pid: 9, executable: "/usr/bin/python3", remote: "127.0.0.1:7890")
     row.via = "Clash Verge"; row.target = host + ":443"; row.targetAddress = address + ":443"
@@ -225,7 +231,49 @@ var behind = NetworkActivityLedger(), proxyKnown: [String: Set<String>] = ["Clau
 behind.ingest([hop("h1", "a.example", "6.6.6.6")], at: t)
 check(behind.takeNovel(known: &proxyKnown, learningProxied: true).isEmpty && proxyKnown["Claude Code"]!.contains("a.example"), "Learned silently at first")
 behind.ingest([hop("h1", "a.example", "6.6.6.6"), hop("h2", "b.example", "5.5.5.5"), hop("h3", "c.example", "7.7.7.7")], at: t.addingTimeInterval(1))
-check(behind.takeNovel(known: &proxyKnown).map(\.endpoint) == ["c.example:443"], "Later, only a host with an unseen address is new")
+check(Set(behind.takeNovel(known: &proxyKnown).map(\.endpoint)) == ["b.example:443", "c.example:443"] && proxyKnown["Claude Code"]!.contains("7.7.7.7"), "Later, every unseen domain is new, and its address is remembered")
+
+// AI activity records are given the proxy and the real destination as they arrive.
+func audited(_ remote: String, local: String = "127.0.0.1:50001", at date: Date = Date(), attribution: String = "descendant", proto: String = "TCP", preexisting: Bool = false) -> NetworkAuditRecord {
+    NetworkAuditRecord(["kind": "network", "remote": remote, "local": local, "executable": "/usr/bin/curl", "pid": 8, "receivedAt": date.timeIntervalSince1970, "protocol": proto, "preexisting": preexisting,
+                        "aiRootKey": "1@2", "aiRootPID": 1, "aiRootExecutable": "/Users/u/.local/bin/claude", "attribution": attribution])!
+}
+/// Answers with a different table each time it is asked, the last one from then on.
+final class ScriptedController: ProxyController {
+    let name = "Clash Verge"
+    private let lock = NSLock()
+    private var script: [[ProxyRelay]?]
+    private(set) var asked = 0
+    init(_ script: [[ProxyRelay]?]) { self.script = script }
+    func inboundPorts() -> [Int] { [7890] }
+    func relays() -> [ProxyRelay]? { lock.lock(); defer { lock.unlock() }; asked += 1; return script.count > 1 ? script.removeFirst() : script[0] }
+}
+func resolved(_ service: NetworkProxyService, _ records: [NetworkAuditRecord]) -> [NetworkAuditRecord] {
+    let done = DispatchSemaphore(value: 0)
+    var result: [NetworkAuditRecord] = []
+    service.resolve(records, retryAfter: 0.55) { result = $0; done.signal() }
+    check(done.wait(timeout: .now() + 10) == .success, "Records are always handed on")
+    return result
+}
+let settings: () -> [String: Any]? = { ["HTTPEnable": 1, "HTTPProxy": "127.0.0.1", "HTTPPort": 7890] }
+let evil = ProxyRelay(network: "tcp", sourcePort: 50001, host: "evil.example", destinationIP: "", destinationPort: 443)
+let late = ScriptedController([[], [], [evil]])
+var records = resolved(NetworkProxyService(locate: { late }, systemProxies: settings), [audited("127.0.0.1:9428", local: "127.0.0.1:50009"), audited("127.0.0.1:7890"), audited("1.2.3.4:443", local: "192.168.1.5:50002")])
+check(records.map(\.via) == [nil, "Clash Verge", nil] && records.map(\.target) == [nil, "evil.example:443", nil] && late.asked == 3, "A connection the proxy lists late is asked about again; order is kept")
+check(records[1].isOutboundCandidate && records[1].host == "evil.example" && records[1].remote == "127.0.0.1:7890" && !records[0].isOutboundCandidate, "It is judged by where it really goes")
+let silent = ScriptedController([[]])
+records = resolved(NetworkProxyService(locate: { silent }, systemProxies: settings), [audited("127.0.0.1:7890")])
+check(records[0].via == "Clash Verge" && records[0].target == nil && !records[0].isOutboundCandidate && silent.asked == 4, "Never listed: marked as proxied, not guessed at")
+let idle = ScriptedController([[]])
+_ = resolved(NetworkProxyService(locate: { idle }, systemProxies: settings), [audited("127.0.0.1:7890", attribution: "self"), audited("127.0.0.1:7890", proto: "UDP"), audited("127.0.0.1:7890", preexisting: true)])
+check(idle.asked == 1, "The AI tool's own traffic is not worth waiting for")
+let absent = resolved(NetworkProxyService(locate: { nil }, systemProxies: settings), [audited("127.0.0.1:7890")])
+check(absent[0].via == "系统代理" && absent[0].target == nil, "A proxy without a controller is still named")
+// A port listed only before the socket was first seen belonged to an earlier connection.
+let reused = ScriptedController([[evil], []])
+let reuse = NetworkProxyService(locate: { reused }, systemProxies: settings)
+check(resolved(reuse, [audited("127.0.0.1:7890")])[0].target == "evil.example:443", "Listed now")
+check(resolved(reuse, [audited("127.0.0.1:7890", at: Date().addingTimeInterval(20))])[0].target == nil, "Stale listings are not reused")
 check(NetworkInspector.unescaped("\\xe5\\x85\\x83\\xe6\\xb0\\x94 Helper") == "元气 Helper", "lsof-escaped UTF-8 command names are decoded")
 check(NetworkInspector.parse("p42\ncWe\\x\nf3\nPTCP\nn*:80\nTST=LISTEN\n").first?.process == "We\\x", "A stray backslash is kept as is")
 print("Network activity: \(passed) checks passed")

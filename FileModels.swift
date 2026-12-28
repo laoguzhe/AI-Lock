@@ -1368,27 +1368,41 @@ struct NetworkAuditRecord: Identifiable, Codable {
     /// Set when the record arrives: no program started by this AI tool had reached this address before, as far as
     /// AI Lock remembers. Nil for the tool's own connections, local addresses and records from before this was kept.
     var novel: Bool?
+    /// The proxy `remote` points at, when it is one; filled in as the record arrives. Nil in older records.
+    var via: String?
+    /// Where that proxy sends the connection, as `host:port`, when it told us: the domain, or the address without one.
+    var target: String?
+    /// The `ip:port` behind `target`; nil when the proxy leaves the lookup to its server.
+    var targetAddress: String?
+    /// Where the data goes, as far as is known.
+    var destination: String { target ?? remote }
     var application: String { FileAuditRecord.applicationName(for: executable) }
     var isLoopback: Bool { remote.hasPrefix("127.") || remote.hasPrefix("[::1]") || remote.hasPrefix("[::ffff:127.") }
     /// The AI tool talking to its own vendor rather than a program it started.
     var isSelf: Bool { attribution.map { $0 == "self" } ?? (rootPID != nil && rootPID == pid) }
     /// The AI tool as people know it, shared with the network page's novelty memory.
     var aiTool: String? { rootExecutable.map { AuditAIRules.displayName(executable: $0) } }
-    /// Address without the port.
-    var host: String { Self.host(of: remote) }
+    /// Destination without the port: the real one when a proxy named it.
+    var host: String { Self.host(of: destination) }
     static func host(of endpoint: String) -> String {
         if endpoint.hasPrefix("["), let close = endpoint.firstIndex(of: "]") { return String(endpoint[endpoint.index(after: endpoint.startIndex)..<close]) }
         guard let colon = endpoint.lastIndex(of: ":"), endpoint.filter({ $0 == ":" }).count == 1 else { return endpoint }
         return String(endpoint[..<colon])
     }
-    /// Somewhere on the internet: not this machine, not the local network, not multicast.
+    /// Somewhere on the internet: not this machine, not the local network, not multicast. Judged by address when
+    /// there is one; a domain without one is on the internet unless it is a local name.
     var isExternal: Bool {
-        let address = host.lowercased()
+        let address = Self.host(of: targetAddress ?? destination).lowercased()
         guard !address.isEmpty, address != "*" else { return false }
-        if address == "::1" || address.hasPrefix("127.") || address.hasPrefix("::ffff:127.") || address == "0.0.0.0" || address == "::" { return false }
-        if address.hasPrefix("fe80:") || address.hasPrefix("fc") || address.hasPrefix("fd") || address.hasPrefix("ff") { return false }
-        let parts = address.split(separator: ".").compactMap { Int($0) }
-        if parts.count == 4 {
+        if address.contains(":") {
+            if address == "::1" || address == "::" || address.hasPrefix("::ffff:127.") { return false }
+            return !["fe80:", "fc", "fd", "ff"].contains(where: address.hasPrefix)
+        }
+        if address == "localhost" || address.hasSuffix(".localhost") || address.hasSuffix(".local") { return false }
+        let labels = address.split(separator: "."), parts = labels.compactMap { Int($0) }
+        if labels.count == 4, parts.count == 4 {
+            // Fake addresses a proxy's DNS hands out; the real destination is only known when the proxy names it.
+            if parts[0] == 198 && (parts[1] == 18 || parts[1] == 19) { return false }
             if parts[0] == 10 || parts[0] == 127 || parts[0] == 0 || (parts[0] == 192 && parts[1] == 168) || (parts[0] == 172 && (16...31).contains(parts[1]))
                 || (parts[0] == 169 && parts[1] == 254) || (224...239).contains(parts[0]) || parts[0] >= 240 { return false }
         }
@@ -1413,7 +1427,7 @@ struct NetworkAuditRecord: Identifiable, Codable {
         rootExecutable = payload["aiRootExecutable"] as? String
         preexisting = payload["preexisting"] as? Bool ?? false
         attribution = payload["attribution"] as? String
-        novel = nil
+        novel = nil; via = nil; target = nil; targetAddress = nil
     }
 }
 
@@ -1433,6 +1447,8 @@ enum AuditCorrelation {
         for index in records.indices where records[index].isOutboundCandidate {
             guard let tool = records[index].aiTool else { continue }
             records[index].novel = known[tool, default: []].insert(records[index].host).inserted
+            // A new domain counts even on an address reached before: unrelated sites share the same CDN addresses.
+            if let address = records[index].targetAddress { known[tool, default: []].insert(NetworkAuditRecord.host(of: address)) }
         }
     }
     /// The addresses already reached, per tool, by programs the tool started: the seed for `markNovel` when nothing
@@ -1440,7 +1456,9 @@ enum AuditCorrelation {
     static func knownHosts(_ records: [NetworkAuditRecord]) -> [String: Set<String>] {
         var known: [String: Set<String>] = [:]
         for record in records where record.isOutboundCandidate {
-            if let tool = record.aiTool { known[tool, default: []].insert(record.host) }
+            guard let tool = record.aiTool else { continue }
+            known[tool, default: []].insert(record.host)
+            if let address = record.targetAddress { known[tool, default: []].insert(NetworkAuditRecord.host(of: address)) }
         }
         return known
     }
@@ -1472,8 +1490,14 @@ enum AuditCorrelation {
                                                     basisArguments: [seconds, upload.application, upload.detail ?? upload.path])
             } else if let connection = connections[key]?.first(where: { $0.date >= record.date && $0.date <= end }) {
                 let seconds = String(Int(connection.date.timeIntervalSince(record.date)))
-                result[record.id] = AuditEscalation(kind: .newDestination, evidenceID: connection.id, basisTemplate: "%{0} 秒后，%{1} 连上了 %{2}；这个 AI 启动的程序以前没连过这个地址",
-                                                    basisArguments: [seconds, connection.application, connection.remote])
+                if let via = connection.via {
+                    // Destinations behind a proxy were not visible in earlier versions, so this only speaks for the records.
+                    result[record.id] = AuditEscalation(kind: .newDestination, evidenceID: connection.id, basisTemplate: "%{0} 秒后，%{1} 经 %{3} 连上了 %{2}；AI Lock 以前没见过这个 AI 启动的程序连这个地址",
+                                                        basisArguments: [seconds, connection.application, connection.destination, via])
+                } else {
+                    result[record.id] = AuditEscalation(kind: .newDestination, evidenceID: connection.id, basisTemplate: "%{0} 秒后，%{1} 连上了 %{2}；这个 AI 启动的程序以前没连过这个地址",
+                                                        basisArguments: [seconds, connection.application, connection.remote])
+                }
             }
         }
         return result
@@ -1496,6 +1520,20 @@ enum AuditCorrelation {
 }
 
 enum AuditRetention {
+    /// Newest-first input. Programs talking to each other on this Mac open thousands of sockets an hour; the
+    /// connections an escalation rests on must outlive them, or the alert would quietly fade with its evidence.
+    static func trim(network records: [NetworkAuditRecord], limit: Int, now: Date = Date(), days: Double = 7) -> [NetworkAuditRecord] {
+        let cutoff = now.addingTimeInterval(-days * 86400)
+        let kept = records.filter { $0.date > cutoff }
+        guard kept.count > limit else { return kept }
+        var room = max(0, limit - kept.lazy.filter(\.isOutboundCandidate).count)
+        return Array(kept.filter { record in
+            if record.isOutboundCandidate { return true }
+            guard room > 0 else { return false }
+            room -= 1
+            return true
+        }.prefix(limit))
+    }
     /// Newest-first input. Ordinary events give way first so sensitive and blocked accesses survive bursts.
     static func trim(_ events: [FileAuditRecord], limit: Int, now: Date = Date(), days: Double = 7) -> [FileAuditRecord] {
         let cutoff = now.addingTimeInterval(-days * 86400)

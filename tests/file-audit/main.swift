@@ -4,7 +4,7 @@ final class NotificationManager {
     static let shared = NotificationManager()
     let auditEnabled = false
     func reportAudit(_ records: [FileAuditRecord]) {}
-    func reportCredentialsThenNetwork(_ records: [FileAuditRecord]) {}
+    func reportCredentialEscalations(_ items: [(record: FileAuditRecord, escalation: AuditEscalation)]) {}
     func requestAuthorization(completion: @escaping (Int) -> Void) {}
 }
 struct Fixture: Codable { let events: [FileAuditRecord]; let gaps: [String]; let reviewed: Set<UUID> }

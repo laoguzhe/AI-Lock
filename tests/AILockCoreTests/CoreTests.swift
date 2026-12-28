@@ -502,6 +502,44 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(decoded.attribution, "descendant")
     }
 
+    func testProxiedConnectionsAreJudgedByTheirRealDestination() throws {
+        func hop(_ target: String?, _ address: String? = nil, at time: Double) throws -> NetworkAuditRecord {
+            var record = try connection("127.0.0.1:7890", at: time)
+            record.via = "Clash Verge"; record.target = target; record.targetAddress = address
+            return record
+        }
+        var known: [String: Set<String>] = ["Claude Code": ["old.example", "104.16.0.1"]]
+        var records = [try hop("old.example:443", "9.9.9.9:443", at: 1_010), try hop("evil.example:443", "104.16.0.1:443", at: 1_020), try hop("evil.example:8443", at: 1_021),
+                       try hop("fdroid.example:443", at: 1_022), try hop(nil, at: 1_023), try hop("nas.lan:445", "192.168.1.9:445", at: 1_024), try hop("printer.local:631", at: 1_025),
+                       try connection("198.18.0.7:443", at: 1_026), try hop("10.0.0.1.nip.example:443", at: 1_027), try hop("[2606:4700::1]:443", "[2606:4700::1]:443", at: 1_028)]
+        AuditCorrelation.markNovel(&records, known: &known)
+        XCTAssertEqual(records.map(\.novel), [false, true, false, true, nil, nil, nil, nil, true, true],
+                       "Domains are judged by name even on a shared address; unexplained hops, the LAN, local names and fake addresses are not candidates")
+        XCTAssertTrue(known["Claude Code"]!.isSuperset(of: ["evil.example", "9.9.9.9"]), "The address behind a domain is remembered too")
+        XCTAssertEqual(AuditCorrelation.knownHosts([records[1]]), ["Claude Code": ["evil.example", "104.16.0.1"]])
+
+        let read = try secretRead("/Users/u/.ssh/id_rsa")
+        let escalation = try XCTUnwrap(AuditCorrelation.escalations(files: [read], network: records)[read.id])
+        XCTAssertEqual(escalation.kind, .newDestination)
+        XCTAssertEqual(escalation.evidenceID, records[1].id)
+        XCTAssertEqual(escalation.basis, "20 秒后，curl 经 Clash Verge 连上了 evil.example:443；AI Lock 以前没见过这个 AI 启动的程序连这个地址")
+        XCTAssertTrue(AuditCorrelation.escalations(files: [read], network: [records[0], records[4]]).isEmpty, "A known domain or an unknown destination proves nothing")
+        let decoded = try JSONDecoder().decode(NetworkAuditRecord.self, from: JSONEncoder().encode(records[1]))
+        XCTAssertEqual([decoded.via, decoded.target, decoded.targetAddress], ["Clash Verge", "evil.example:443", "104.16.0.1:443"])
+    }
+
+    func testLocalChatterDoesNotPushOutTheEvidence() throws {
+        let now = Date(timeIntervalSince1970: 10_000)
+        let evidence = try connection("5.6.7.8:443", at: 5_000, novel: true)
+        let chatter = try (0..<20).map { try connection("127.0.0.1:9428", at: 9_000 - Double($0)) }
+        let kept = AuditRetention.trim(network: chatter + [evidence], limit: 10, now: now)
+        XCTAssertEqual(kept.count, 10)
+        XCTAssertEqual(kept.last?.id, evidence.id, "Older than all the chatter, and still there")
+        XCTAssertEqual(kept.first?.id, chatter[0].id, "The newest chatter stays, in order")
+        XCTAssertEqual(AuditRetention.trim(network: try (0..<20).map { try connection("5.6.7.8:443", at: 9_000 - Double($0)) }, limit: 10, now: now).count, 10)
+        XCTAssertTrue(AuditRetention.trim(network: [evidence], limit: 10, now: now.addingTimeInterval(8 * 86400)).isEmpty, "Seven days at most")
+    }
+
     func testSecretReadsEscalateOnlyWithAnUploadOrANewDestination() throws {
         let read = try secretRead("/Users/u/.ssh/id_rsa")
         let blocked = try secretRead("/Users/u/.ssh/id_rsa", at: 1_001, decision: "denied")

@@ -1202,6 +1202,9 @@ private struct AIActivityAdvancedView: View {
                 "state": connection.state,
                 "preexisting": connection.preexisting
             ]
+            if let via = connection.via { row["via"] = via }
+            if let target = connection.target { row["target"] = target }
+            if let address = connection.targetAddress { row["targetAddress"] = address }
             if let key = connection.rootKey { row["aiRootKey"] = key }
             if let attribution = connection.attribution { row["attribution"] = attribution }
             if let novel = connection.novel { row["novel"] = novel }
@@ -1411,9 +1414,13 @@ private struct AuditEventDetail: View {
                             .font(Lumen.Typo.caption())
                             .foregroundStyle(Lumen.Palette.text)
                             .lineLimit(1)
-                        MonoText(text: connection.protocolName + " " + connection.remote, size: 10, color: Lumen.Palette.textMuted)
+                        MonoText(text: connection.protocolName + " " + connection.destination, size: 10, color: Lumen.Palette.textMuted)
                             .textSelection(.enabled)
-                        if connection.isLoopback { Pill("本机回环", tone: .neutral) }
+                        if let via = connection.via {
+                            Text(L10n.format("经 %{0}", arguments: [L10n.text(via)])).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint).lineLimit(1)
+                        }
+                        if connection.via != nil, connection.target == nil { Pill("去向未知", tone: .neutral) }
+                        else if connection.via == nil, connection.isLoopback { Pill("本机回环", tone: .neutral) }
                         else if connection.isSelf { Pill("AI 工具自身", tone: .neutral) }
                         else if !connection.isExternal { Pill("局域网", tone: .neutral) }
                         else if connection.protocolName != "TCP" { Pill("UDP", tone: .neutral) }
@@ -1427,7 +1434,7 @@ private struct AuditEventDetail: View {
                         .font(Lumen.Typo.caption())
                         .foregroundStyle(Lumen.Palette.textFaint)
                 }
-                Text(L10n.text("同一 AI 进程树在访问后 2 分钟内建立的新连接，只说明时间先后，不能证明文件内容被发送。回环地址通常是本机代理或本地服务，真实目标不可见。只有读取了存放密钥的文件、随后由 AI 启动的程序连上以前没连过的地址，或运行了上传命令，才会升为「文件外传」高危。"))
+                Text(L10n.text("同一 AI 进程树在访问后 2 分钟内建立的新连接，只说明时间先后，不能证明文件内容被发送。经本机代理的连接按代理报告的真实去向列出，标「去向未知」的是代理没有说明。只有读取了存放密钥的文件、随后由 AI 启动的程序连上以前没连过的地址，或运行了上传命令，才会升为「文件外传」高危。"))
                     .font(Lumen.Typo.caption())
                     .foregroundStyle(Lumen.Palette.textFaint)
                     .fixedSize(horizontal: false, vertical: true)

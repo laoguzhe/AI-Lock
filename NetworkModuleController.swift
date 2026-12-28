@@ -10,12 +10,16 @@ enum NetworkEndpoint {
         if connection.state == "LISTEN" { return "监听" }
         if connection.remote == "*" { return "未连接" }
         // Through a proxy: the real destination's scope when the proxy told us, otherwise only that it went through one.
-        if connection.via != nil { return connection.targetAddress.map { scope(endpoint: $0) } ?? "经代理" }
+        if connection.via != nil { return (connection.targetAddress ?? connection.target).map { scope(endpoint: $0) } ?? "经代理" }
         return scope(endpoint: connection.remote)
     }
     static func scope(endpoint: String) -> String {
         let address = host(endpoint).lowercased()
         if address == "::1" || address.hasPrefix("127.") || address.hasPrefix("::ffff:127.") { return "本机" }
+        // A proxy may know only the domain; without an address it is on the internet unless it is a local name.
+        if !address.contains(":"), address.contains(where: \.isLetter) {
+            return address == "localhost" || address.hasSuffix(".localhost") ? "本机" : address.hasSuffix(".local") ? "局域网" : "外网"
+        }
         let parts = address.split(separator: ".").compactMap { Int($0) }
         if address.hasPrefix("ff") || parts.count == 4 && (224...239).contains(parts[0]) { return "多播" }
         if parts.count == 4 && (parts[0] == 10 || parts[0] == 192 && parts[1] == 168 || parts[0] == 172 && (16...31).contains(parts[1]) || parts[0] == 169 && parts[1] == 254) { return "局域网" }
@@ -211,10 +215,10 @@ struct NetworkActivityLedger {
         for (id, key) in fresh {
             guard var program = programs[id], let tool = program.aiTool, let index = program.destinations.firstIndex(where: { $0.id == key }) else { continue }
             let destination = program.destinations[index]
-            // The same server may have been reached directly by address before.
-            let addressKnown = destination.address.map { known[tool]?.contains(NetworkEndpoint.host($0)) == true } ?? false
-            guard known[tool, default: []].insert(destination.host).inserted, !addressKnown,
-                  !(learningProxied && destination.via != nil) else { continue }
+            let isNew = known[tool, default: []].insert(destination.host).inserted
+            // A new domain counts even on an address reached before: unrelated sites share the same CDN addresses.
+            if let address = destination.address { known[tool, default: []].insert(NetworkEndpoint.host(address)) }
+            guard isNew, !(learningProxied && destination.via != nil) else { continue }
             program.destinations[index].novel = true
             programs[id] = program
             novel.append((tool, program.name, program.destinations[index].endpoint))

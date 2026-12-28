@@ -18,10 +18,12 @@ struct ProxyRelay: Equatable {
     let host: String
     let destinationIP: String
     let destinationPort: Int
-    /// `ip:port`, IPv6 in brackets.
-    var address: String { ProxyTable.endpoint(host: destinationIP, port: destinationPort) }
+    /// `ip:port`, IPv6 in brackets; nil when the proxy leaves the lookup to its server and never learns the address.
+    var address: String? {
+        destinationIP.isEmpty || ProxyTable.isFakeIP(host: destinationIP) ? nil : ProxyTable.endpoint(host: destinationIP, port: destinationPort)
+    }
     /// What people should see: the domain when there is one, else the address.
-    var target: String { host.isEmpty ? address : host + ":" + String(destinationPort) }
+    var target: String? { host.isEmpty ? address : ProxyTable.endpoint(host: host, port: destinationPort) }
 }
 
 /// Where the bytes of one socket go, once proxies are accounted for.
@@ -289,21 +291,30 @@ final class MihomoController: ProxyController {
     }
 }
 
-/// Keeps the proxy table and the relay cache for the network page. `annotate` runs on the sampling queue with each
-/// socket snapshot; `route` is a cheap lookup from any thread for the traffic counters.
+/// Keeps the proxy table and what the proxy is relaying, for the network page and the AI activity records. Proxies
+/// are found and asked on `queue`, where a slow answer holds up nobody; `route` is a cheap lookup from any thread.
 final class NetworkProxyService {
     static let shared = NetworkProxyService()
+    private let queue = DispatchQueue(label: "com.laogu.ailock.network-proxy", qos: .utility)
     private let lock = NSLock()
+    // Guarded by `lock`.
     private var table = ProxyTable()
     /// Keyed by `network:sourcePort`; kept a minute past the last sighting so a socket that just closed still resolves.
     private var relays: [String: (relay: ProxyRelay, seenAt: Date)] = [:]
+    private var refreshing = false
+    // Touched only on `queue`.
+    private var listeners: [(executable: String, local: String)] = []
     private var controllers: [ProxyController] = []
+    private var tableAt = Date.distantPast
     private var probedAt = Date.distantPast
     private var fetchedAt = Date.distantPast
     private var failures = 0
     private let locate: () -> ProxyController?
     private let systemProxies: () -> [String: Any]?
     static let relayRetention: TimeInterval = 60
+    /// How long before a socket was first seen the proxy may have last listed its port and still mean the same
+    /// connection: the extension looks every two seconds. Anything older belonged to an earlier user of the port.
+    static let relaySlack: TimeInterval = 3
 
     init(locate: @escaping () -> ProxyController? = { MihomoController.locate() },
          systemProxies: @escaping () -> [String: Any]? = { SCDynamicStoreCopyProxies(nil) as? [String: Any] }) {
@@ -312,14 +323,11 @@ final class NetworkProxyService {
 
     var currentTable: ProxyTable { lock.lock(); defer { lock.unlock() }; return table }
 
-    /// Rebuilds the proxy table from the snapshot, asks the proxy what it is relaying when anything goes through it,
-    /// and fills in `via` / `target` on the rows. Off-main: the controller is a blocking local request.
-    func annotate(_ connections: [NetworkConnection], now: Date = Date()) -> [NetworkConnection] {
-        let listeners = connections.filter { $0.state == "LISTEN" }.map { (executable: $0.executable ?? $0.process, local: $0.local) }
+    // MARK: On `queue`
+
+    private func rebuildTable(now: Date) {
+        tableAt = now
         var table = ProxyTable.discover(listeners: listeners, systemProxies: systemProxies())
-        lock.lock()
-        var controllers = self.controllers
-        lock.unlock()
         if controllers.isEmpty, !table.isEmpty, now.timeIntervalSince(probedAt) >= 60 {
             probedAt = now
             if let found = locate() { controllers = [found] }
@@ -329,22 +337,36 @@ final class NetworkProxyService {
             for port in controller.inboundPorts() where table.loopbackPorts[port] == nil || table.loopbackPorts[port] == "系统代理" { table.loopbackPorts[port] = controller.name }
             if table.fakeIPProxy == nil || table.fakeIPProxy == "系统代理" { table.fakeIPProxy = controller.name }
         }
-        let proxied = connections.contains { $0.state != "LISTEN" && $0.remote != "*" && table.proxy(for: $0.remote) != nil }
+        lock.lock(); self.table = table; lock.unlock()
+    }
+
+    private func fetchRelays(now: Date, minAge: TimeInterval) {
+        guard !controllers.isEmpty, now.timeIntervalSince(fetchedAt) >= minAge else { return }
+        fetchedAt = now
         var fresh: [ProxyRelay] = []
-        if proxied, !controllers.isEmpty, now.timeIntervalSince(fetchedAt) >= 4 {
-            fetchedAt = now
-            for controller in controllers {
-                if let relays = controller.relays() { fresh += relays; failures = 0 } else { failures += 1 }
-            }
-            // A controller that stopped answering is dropped and looked for again.
-            if failures >= 3 { controllers = []; failures = 0; probedAt = .distantPast }
+        for controller in controllers {
+            if let relays = controller.relays() { fresh += relays; failures = 0 } else { failures += 1 }
         }
+        // A controller that stopped answering is dropped and looked for again.
+        if failures >= 3 { controllers = []; failures = 0; probedAt = .distantPast }
         lock.lock()
-        self.table = table
-        self.controllers = controllers
         for relay in fresh { relays[relay.network + ":" + String(relay.sourcePort)] = (relay, now) }
         relays = relays.filter { now.timeIntervalSince($0.value.seenAt) < Self.relayRetention }
         lock.unlock()
+    }
+
+    // MARK: Network page
+
+    /// Rebuilds the proxy table from the snapshot, asks the proxy what it is relaying when anything goes through it,
+    /// and fills in `via` / `target` on the rows. Blocks, so never call it on the main thread.
+    func annotate(_ connections: [NetworkConnection], now: Date = Date()) -> [NetworkConnection] {
+        let table = queue.sync { () -> ProxyTable in
+            listeners = connections.filter { $0.state == "LISTEN" }.map { (executable: $0.executable ?? $0.process, local: $0.local) }
+            rebuildTable(now: now)
+            let table = currentTable
+            if connections.contains(where: { $0.state != "LISTEN" && $0.remote != "*" && table.proxy(for: $0.remote) != nil }) { fetchRelays(now: now, minAge: 4) }
+            return table
+        }
         return connections.map { connection in
             guard connection.state != "LISTEN", connection.remote != "*", let via = table.proxy(for: connection.remote) else { return connection }
             var annotated = connection
@@ -357,10 +379,55 @@ final class NetworkProxyService {
         }
     }
 
-    private func relay(protocolName: String, local: String) -> ProxyRelay? {
+    // MARK: AI activity
+
+    /// Keeps the list of relayed connections fresh, so one that has closed by the time its record arrives is still
+    /// known. Call it every second or so; overlapping calls are dropped.
+    func refresh() {
+        lock.lock()
+        let busy = refreshing
+        refreshing = true
+        lock.unlock()
+        guard !busy else { return }
+        queue.async { [self] in
+            let now = Date()
+            if now.timeIntervalSince(tableAt) >= 10 { rebuildTable(now: now) }
+            fetchRelays(now: now, minAge: 2)
+            lock.lock(); refreshing = false; lock.unlock()
+        }
+    }
+
+    /// Names the proxy and the real destination of records whose socket points at a proxy. The proxy lists a connection
+    /// only once it has reached the other end, so a program's connection it does not list yet is asked about again for a
+    /// few seconds; the batch is handed on together, resolved or not. `completion` runs on a private queue.
+    func resolve(_ records: [NetworkAuditRecord], attempts: Int = 4, retryAfter: TimeInterval = 1, completion: @escaping ([NetworkAuditRecord]) -> Void) {
+        queue.async { [self] in
+            let now = Date()
+            if now.timeIntervalSince(tableAt) >= 10 { rebuildTable(now: now) }
+            let table = currentTable
+            var records = records
+            for index in records.indices where records[index].target == nil { records[index].via = table.proxy(for: records[index].remote) }
+            if records.contains(where: { $0.via != nil && $0.target == nil }) { fetchRelays(now: now, minAge: 0.5) }
+            for index in records.indices where records[index].via != nil && records[index].target == nil {
+                guard let relay = relay(protocolName: records[index].protocolName, local: records[index].local,
+                                        seenSince: records[index].date.addingTimeInterval(-Self.relaySlack)) else { continue }
+                records[index].target = relay.target
+                records[index].targetAddress = relay.address
+            }
+            // Only what could be evidence is worth waiting for.
+            let waiting = records.contains { $0.via != nil && $0.target == nil && $0.protocolName == "TCP" && !$0.isSelf && !$0.preexisting }
+            guard waiting, attempts > 1, !controllers.isEmpty else { completion(records); return }
+            queue.asyncAfter(deadline: .now() + retryAfter) { [self] in resolve(records, attempts: attempts - 1, retryAfter: retryAfter, completion: completion) }
+        }
+    }
+
+    // MARK: Lookups
+
+    private func relay(protocolName: String, local: String, seenSince: Date = .distantPast) -> ProxyRelay? {
         guard let (_, port) = ProxyTable.split(local) else { return nil }
         lock.lock(); defer { lock.unlock() }
-        return relays[protocolName.lowercased() + ":" + String(port)]?.relay
+        guard let entry = relays[protocolName.lowercased() + ":" + String(port)], entry.seenAt >= seenSince else { return nil }
+        return entry.relay
     }
 
     /// Where one socket's bytes go. Loopback traffic is local unless it points at a proxy.
@@ -374,7 +441,4 @@ final class NetworkProxyService {
     func isLocal(protocolName: String, local: String, remote: String, interface: String) -> Bool {
         route(protocolName: protocolName, local: local, remote: remote, interface: interface) == .local
     }
-
-    /// Test seam.
-    func reset() { lock.lock(); table = ProxyTable(); relays = [:]; controllers = []; probedAt = .distantPast; fetchedAt = .distantPast; lock.unlock() }
 }

@@ -612,16 +612,14 @@ final class AuditExtensionClient: ObservableObject {
         } catch AuditHistoryStore.Failure.tooLarge {
             historyStatus = "本地历史超过大小限制，未加载"
         } catch { historyStatus = "本地历史加载失败：" + error.localizedDescription }
-        // The first run with novelty tracking takes everything already recorded, here and on the network page, as known.
-        if let stored = defaults.dictionary(forKey: Self.knownHostsKey) as? [String: [String]] {
-            knownAIHosts = stored.mapValues(Set.init)
-        } else {
-            knownAIHosts = AuditCorrelation.knownHosts(network)
-            for (tool, hosts) in (defaults.dictionary(forKey: Self.networkKnownHostsKey) as? [String: [String]]) ?? [:] {
-                knownAIHosts[tool, default: []].formUnion(hosts)
-            }
-            saveKnownHosts()
+        // The first run with novelty tracking takes everything already recorded as known. What the network page has
+        // seen counts at every launch: it named destinations behind proxies before these records did.
+        let remembered = (defaults.dictionary(forKey: Self.knownHostsKey) as? [String: [String]])?.mapValues(Set.init)
+        knownAIHosts = remembered ?? AuditCorrelation.knownHosts(network)
+        for (tool, hosts) in (defaults.dictionary(forKey: Self.networkKnownHostsKey) as? [String: [String]]) ?? [:] {
+            knownAIHosts[tool, default: []].formUnion(hosts)
         }
+        if knownAIHosts != remembered { saveKnownHosts() }
         let retention = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
             guard let self else { return }
             let retained = AuditRetention.trim(self.events, limit: Self.eventLimit), retainedNetwork = Self.retainedNetwork(self.network)
@@ -634,7 +632,7 @@ final class AuditExtensionClient: ObservableObject {
         retentionTimer = retention; RunLoop.main.add(retention, forMode: .common)
     }
     private static func retainedNetwork(_ records: [NetworkAuditRecord]) -> [NetworkAuditRecord] {
-        Array(records.filter { $0.date > Date().addingTimeInterval(-7 * 86400) }.prefix(networkLimit))
+        AuditRetention.trim(network: records, limit: networkLimit)
     }
     private func summarize() {
         var next = Summary()
@@ -860,6 +858,7 @@ final class AuditExtensionClient: ObservableObject {
     }
     private func fetch() {
         guard active, !fetching, let connection else { return }
+        NetworkProxyService.shared.refresh()
         let current = generation; fetching = true
         guard let proxy = connection.remoteObjectProxyWithErrorHandler({ [weak self] error in DispatchQueue.main.async {
             guard let self, self.generation == current else { return }; self.disconnect(); self.scheduleReconnect(interrupted: false, reason: error.localizedDescription)
@@ -886,13 +885,14 @@ final class AuditExtensionClient: ObservableObject {
         if !expired.isEmpty { prompts.removeAll { expired.contains($0.id) } }
         guard !events.isEmpty || changed else { return }
         let accepted: (Date) -> Bool = { [clearedAt] date in clearedAt.map { date > $0 } ?? true }
+        var connections: [NetworkAuditRecord] = []
         for event in events {
             let kind = event["kind"] as? String ?? "未知事件"
             switch kind {
             case "kernel-events-dropped":
                 gaps.append("系统事件存在序列缺口"); changed = true
             case "network":
-                if let record = NetworkAuditRecord(event), accepted(record.date) { pendingNetwork.append(record) }
+                if let record = NetworkAuditRecord(event), accepted(record.date) { connections.append(record) }
             case "auth-prompt":
                 if let prompt = AuditPrompt(event), prompt.respondBy > Date(), !prompts.contains(where: { $0.id == prompt.id }) {
                     if allowsAlways(prompt) { answer(prompt, allow: true, remember: true) } else { prompts.append(prompt) }
@@ -906,6 +906,16 @@ final class AuditExtensionClient: ObservableObject {
         if gaps.count > 20 { gaps = Array(gaps.suffix(20)) }
         if changed { pendingGapsChanged = true }
         scheduleFlush()
+        // Connections are held until a proxy has said where they really go: whether an address is new is decided once,
+        // when the record is published, and records are stored as they were then.
+        guard !connections.isEmpty else { return }
+        NetworkProxyService.shared.resolve(connections) { [weak self] resolved in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.pendingNetwork += resolved.filter { record in self.clearedAt.map { record.date > $0 } ?? true }
+                self.scheduleFlush()
+            }
+        }
     }
     private func scheduleFlush() {
         guard !flushScheduled else { return }
