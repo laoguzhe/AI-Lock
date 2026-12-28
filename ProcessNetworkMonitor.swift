@@ -1,17 +1,44 @@
 import Foundation
 
+/// One socket's traffic since the previous frame.
+struct NetTopFlow: Equatable {
+    let protocolName: String
+    let local: String
+    let remote: String
+    /// "lo0", "en0", "utun4"…; empty for sockets not bound to an interface.
+    let interface: String
+    var bytesIn: UInt64
+    var bytesOut: UInt64
+}
+
+/// Parses nettop's CSV log: a header line per frame, then one row per process followed by a row per socket.
+/// Bytes between two programs on this Mac are kept apart from bytes that went onto the network, because a
+/// program handing 20 MB to another local program is not uploading anything.
 struct NetTopParser {
-    struct Sample { var bytesIn: UInt64; var bytesOut: UInt64 }
+    struct Sample: Equatable {
+        /// Network bytes: everything except what `isLocal` set aside.
+        var bytesIn: UInt64
+        var bytesOut: UInt64
+        var localBytes: UInt64 = 0
+        /// Network flows with bytes in this sample, for naming where an upload went.
+        var flows: [NetTopFlow] = []
+    }
     typealias Rate = (down: Double, up: Double)
+    /// Whether a socket's bytes stay on this Mac; the proxy table lives outside the parser.
+    var isLocal: (NetTopFlow) -> Bool = { $0.interface == "lo0" }
+    private struct Counters { var bytesIn: UInt64; var bytesOut: UInt64 }
+    private struct Frame { var total: Counters?; var sockets: [String: Counters] = [:] }
     private var pending = ""
-    private var lastSample: [pid_t: Sample] = [:]
+    private var lastFrame: [pid_t: Frame] = [:]
     private var lastTime: TimeInterval?
-    private var currentSample: [pid_t: Sample] = [:]
+    private var currentFrame: [pid_t: Frame] = [:]
     private var currentTime: TimeInterval?
+    private var currentPID: pid_t?
     private(set) var rates: [pid_t: Rate] = [:]
     /// Bytes per process summed over every complete frame since the last `takeBytes()`.
     private var accumulated: [pid_t: Sample] = [:]
-    private static let regex = try! NSRegularExpression(pattern: #"^\S+\s+(.*?)\.(\d+)\s+(.*)$"#)
+
+    init(isLocal: @escaping (NetTopFlow) -> Bool = { $0.interface == "lo0" }) { self.isLocal = isLocal }
 
     mutating func takeBytes() -> [pid_t: Sample] {
         defer { accumulated = [:] }
@@ -21,27 +48,41 @@ struct NetTopParser {
     mutating func ingest(_ text: String, timestamp: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         pending += text
         // A malformed stream without line endings must not grow indefinitely.
-        if pending.utf8.count > 1_048_576 { self = NetTopParser(); return }
+        if pending.utf8.count > 4_194_304 { self = NetTopParser(isLocal: isLocal); return }
         while let index = pending.firstIndex(of: "\n") {
             let line = String(pending[..<index])
             pending = String(pending[pending.index(after: index)...])
-            if line.hasPrefix("time") {
+            if line.hasPrefix("time,") {
                 finishSample()
-                currentSample = [:]; currentTime = nil
+                currentFrame = [:]; currentTime = nil; currentPID = nil
                 continue
             }
-            let ns = line as NSString
-            guard let match = Self.regex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)),
-                  let pid = pid_t(ns.substring(with: match.range(at: 2))) else { continue }
-            let numbers = ns.substring(with: match.range(at: 3)).split(whereSeparator: { $0 == " " || $0 == "\t" }).prefix(2).compactMap { UInt64($0) }
-            guard numbers.count == 2 else { continue }
+            // time,name,interface,state,bytes_in,bytes_out, — a name may itself contain commas.
+            let fields = line.split(separator: ",", omittingEmptySubsequences: false)
+            guard fields.count >= 7 else { continue }
+            let name = fields[1..<(fields.count - 5)].joined(separator: ",")
+            let interface = String(fields[fields.count - 5])
+            let bytesIn = UInt64(fields[fields.count - 3]), bytesOut = UInt64(fields[fields.count - 2])
             if currentTime == nil {
                 // Pipe reads may contain several frames; receive time is not the sample time.
-                currentTime = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).first.flatMap { Self.sampleTime(String($0)) } ?? timestamp
+                currentTime = Self.sampleTime(String(fields[0])) ?? timestamp
             }
-            currentSample[pid] = Sample(bytesIn: numbers[0], bytesOut: numbers[1])
+            if let socket = Self.socket(name) {
+                guard let pid = currentPID, let bytesIn, let bytesOut else { continue }
+                // Several unbound sockets of one process can print the same name; their counters are added up, so the
+                // order they are listed in never looks like traffic.
+                let listed = currentFrame[pid]?.sockets[socket.key] ?? Counters(bytesIn: 0, bytesOut: 0)
+                currentFrame[pid, default: Frame()].sockets[socket.key] = Counters(bytesIn: listed.bytesIn &+ bytesIn, bytesOut: listed.bytesOut &+ bytesOut)
+                sockets[socket.key] = (socket, interface)
+            } else if let dot = name.lastIndex(of: "."), let pid = pid_t(name[name.index(after: dot)...]) {
+                currentPID = pid
+                guard let bytesIn, let bytesOut else { continue }
+                currentFrame[pid, default: Frame()].total = Counters(bytesIn: bytesIn, bytesOut: bytesOut)
+            }
         }
     }
+    /// Socket rows seen in the current frame, so a flow can be rebuilt from its key.
+    private var sockets: [String: (socket: (key: String, protocolName: String, local: String, remote: String), interface: String)] = [:]
 
     private static func sampleTime(_ token: String) -> TimeInterval? {
         let parts = token.split(separator: ":")
@@ -50,19 +91,62 @@ struct NetTopParser {
         return hour * 3600 + minute * 60 + second
     }
 
+    /// "tcp4 127.0.0.1:62480<->127.0.0.1:7890" or "tcp6 ::1.8021<->*.*"; IPv6 rows separate the port with a dot.
+    static func socket(_ name: String) -> (key: String, protocolName: String, local: String, remote: String)? {
+        guard name.count > 5, let space = name.firstIndex(of: " "), let arrow = name.range(of: "<->") else { return nil }
+        let family = name[..<space]
+        guard family == "tcp4" || family == "tcp6" || family == "udp4" || family == "udp6" else { return nil }
+        let v6 = family.hasSuffix("6")
+        let local = endpoint(String(name[name.index(after: space)..<arrow.lowerBound]), v6: v6)
+        let remote = endpoint(String(name[arrow.upperBound...]), v6: v6)
+        return (name, family.hasPrefix("tcp") ? "TCP" : "UDP", local, remote)
+    }
+
+    /// Normalises to the socket table's spelling: `127.0.0.1:7890`, `[::1]:7890`, `*` for unbound.
+    static func endpoint(_ raw: String, v6: Bool) -> String {
+        guard let separator = raw.lastIndex(of: v6 ? "." : ":") else { return raw == "*" ? "*" : raw }
+        let host = String(raw[..<separator]), port = String(raw[raw.index(after: separator)...])
+        if host == "*" && port == "*" { return "*" }
+        return (v6 && host != "*" ? "[" + host + "]" : host) + ":" + port
+    }
+
     private mutating func finishSample() {
-        defer { lastSample = currentSample; lastTime = currentTime }
+        defer { lastFrame = currentFrame; lastTime = currentTime; sockets = [:] }
         guard let currentTime, let lastTime, currentTime > lastTime else { rates = [:]; return }
         let interval = currentTime - lastTime
         var updated: [pid_t: Rate] = [:]
-        for (pid, sample) in currentSample {
-            guard let previous = lastSample[pid] else { continue }
-            let change = Sample(bytesIn: sample.bytesIn >= previous.bytesIn ? sample.bytesIn - previous.bytesIn : 0,
-                                bytesOut: sample.bytesOut >= previous.bytesOut ? sample.bytesOut - previous.bytesOut : 0)
-            updated[pid] = (Double(change.bytesIn) / interval, Double(change.bytesOut) / interval)
-            guard change.bytesIn > 0 || change.bytesOut > 0 else { continue }
-            let total = accumulated[pid] ?? Sample(bytesIn: 0, bytesOut: 0)
-            accumulated[pid] = Sample(bytesIn: total.bytesIn &+ change.bytesIn, bytesOut: total.bytesOut &+ change.bytesOut)
+        for (pid, frame) in currentFrame {
+            let previous = lastFrame[pid] ?? Frame()
+            var sample = Sample(bytesIn: 0, bytesOut: 0)
+            var counted = false
+            for (key, counters) in frame.sockets {
+                guard let entry = sockets[key] else { continue }
+                counted = true
+                // Socket counters run from when it opened, so a socket first seen now is counted from zero.
+                let before = previous.sockets[key] ?? Counters(bytesIn: 0, bytesOut: 0)
+                let bytesIn = counters.bytesIn >= before.bytesIn ? counters.bytesIn - before.bytesIn : 0
+                let bytesOut = counters.bytesOut >= before.bytesOut ? counters.bytesOut - before.bytesOut : 0
+                guard bytesIn > 0 || bytesOut > 0 else { continue }
+                let flow = NetTopFlow(protocolName: entry.socket.protocolName, local: entry.socket.local, remote: entry.socket.remote,
+                                      interface: entry.interface, bytesIn: bytesIn, bytesOut: bytesOut)
+                if isLocal(flow) {
+                    sample.localBytes &+= bytesIn &+ bytesOut
+                } else {
+                    sample.bytesIn &+= bytesIn; sample.bytesOut &+= bytesOut
+                    sample.flows.append(flow)
+                }
+            }
+            // A process whose sockets are not listed falls back to its total, which needs a baseline.
+            if !counted, let total = frame.total, let before = previous.total {
+                sample.bytesIn = total.bytesIn >= before.bytesIn ? total.bytesIn - before.bytesIn : 0
+                sample.bytesOut = total.bytesOut >= before.bytesOut ? total.bytesOut - before.bytesOut : 0
+            }
+            updated[pid] = (Double(sample.bytesIn) / interval, Double(sample.bytesOut) / interval)
+            guard sample.bytesIn > 0 || sample.bytesOut > 0 || sample.localBytes > 0 else { continue }
+            var merged = accumulated[pid] ?? Sample(bytesIn: 0, bytesOut: 0)
+            merged.bytesIn &+= sample.bytesIn; merged.bytesOut &+= sample.bytesOut; merged.localBytes &+= sample.localBytes
+            merged.flows += sample.flows
+            accumulated[pid] = merged
         }
         rates = updated
     }
@@ -74,12 +158,16 @@ final class ProcessNetworkMonitor: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.laogu.ailock.process-network")
     private let interval: Int
     private var task: Process?
-    private var parser = NetTopParser()
+    private var parser: NetTopParser
     private var wantsRunning = false
     private var generation = 0
     private var lastDataAt: TimeInterval?
 
-    init(interval: Int = 1) { self.interval = max(1, interval) }
+    private let isLocal: (NetTopFlow) -> Bool
+
+    init(interval: Int = 1, isLocal: @escaping (NetTopFlow) -> Bool = { $0.interface == "lo0" }) {
+        self.interval = max(1, interval); self.isLocal = isLocal; parser = NetTopParser(isLocal: isLocal)
+    }
 
     func start() {
         queue.sync {
@@ -94,7 +182,7 @@ final class ProcessNetworkMonitor: @unchecked Sendable {
         queue.sync {
             wantsRunning = false; generation += 1
             let process = task
-            task = nil; parser = NetTopParser(); lastDataAt = nil
+            task = nil; parser = NetTopParser(isLocal: isLocal); lastDataAt = nil
             (process?.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
             if process?.isRunning == true { process?.terminate() }
         }
@@ -114,10 +202,11 @@ final class ProcessNetworkMonitor: @unchecked Sendable {
 
     private func launch(_ request: Int) {
         guard wantsRunning, generation == request, task == nil else { return }
-        parser = NetTopParser(); lastDataAt = nil
+        parser = NetTopParser(isLocal: isLocal); lastDataAt = nil
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
-        process.arguments = ["-P", "-x", "-l", "0", "-s", String(interval)]
+        // CSV with one row per socket; -n keeps nettop from resolving names.
+        process.arguments = ["-x", "-n", "-L", "0", "-s", String(interval), "-J", "time,interface,state,bytes_in,bytes_out"]
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
@@ -137,7 +226,7 @@ final class ProcessNetworkMonitor: @unchecked Sendable {
             self?.queue.async { [weak self, weak process] in
                 guard let self, self.generation == request, self.task === process else { return }
                 (process?.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
-                self.task = nil; self.parser = NetTopParser(); self.lastDataAt = nil
+                self.task = nil; self.parser = NetTopParser(isLocal: self.isLocal); self.lastDataAt = nil
                 self.retry(request)
             }
         }

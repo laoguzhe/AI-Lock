@@ -64,7 +64,10 @@ final class NetworkActivityRecorder: ObservableObject {
     }
 
     private var ledger = NetworkActivityLedger()
-    private let traffic = ProcessNetworkMonitor(interval: 2)
+    /// Bytes between two programs on this Mac are set aside unless the peer is a proxy.
+    private let traffic = ProcessNetworkMonitor(interval: 2) { flow in
+        NetworkProxyService.shared.isLocal(protocolName: flow.protocolName, local: flow.local, remote: flow.remote, interface: flow.interface)
+    }
     private let queue = DispatchQueue(label: "com.laogu.ailock.network-recorder", qos: .utility)
     private let storeQueue = DispatchQueue(label: "com.laogu.ailock.network-store", qos: .utility)
     private let url: URL
@@ -77,7 +80,8 @@ final class NetworkActivityRecorder: ObservableObject {
     private var snapshotProcesses: [pid_t: ProcessIdentity] = [:]
     /// Processes that only showed up in the traffic counters.
     private var resolvedProcesses: [pid_t: ProcessIdentity] = [:]
-    private var windows: [String: [(date: Date, bytes: Int64)]] = [:]
+    /// Per process instance: when, how much went onto the network, and how much of it went where.
+    private var windows: [String: [(date: Date, bytes: Int64, destinations: [String: Int64])]] = [:]
     private var reported = Set<String>()
     private var dirty = false
     private var savedAt = Date()
@@ -85,11 +89,18 @@ final class NetworkActivityRecorder: ObservableObject {
     private var knownAIHosts: [String: Set<String>] = [:]
     private static let knownHostsKey = "network.aiKnownHosts.v1"
     private static let knownHostsLimit = 5000
+    /// When real destinations behind proxies were first recorded; for three days after, they are only learned.
+    private static let proxyLearningKey = "network.proxyDestinationsSince"
+    private static let proxyLearningPeriod: TimeInterval = 3 * 86400
+    private let proxyDestinationsSince: Date
     private var novelReportedAt: [String: Date] = [:]
     static let novelTitle = "连接以前没连过的地址"
 
     init(url: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("AILock/network-activity.json")) {
         self.url = url
+        let since = UserDefaults.standard.object(forKey: Self.proxyLearningKey) as? Date ?? Date()
+        UserDefaults.standard.set(since, forKey: Self.proxyLearningKey)
+        proxyDestinationsSince = since
         if let data = try? Data(contentsOf: url), data.count <= 32 * 1024 * 1024,
            let stored = try? JSONDecoder().decode([NetworkProgram].self, from: data) {
             ledger = NetworkActivityLedger(programs: stored)
@@ -180,7 +191,11 @@ final class NetworkActivityRecorder: ObservableObject {
     private func sample() {
         sampling = true
         queue.async { [weak self] in
-            let result = Result { try NetworkObservationService.shared.observation(maxAge: 3) }
+            // Proxied sockets are resolved here, where asking the proxy may block for a moment.
+            let result = Result { try NetworkObservationService.shared.observation(maxAge: 3) }.map { observation in
+                NetworkObservation(connections: NetworkProxyService.shared.annotate(observation.connections), sampledAt: observation.sampledAt,
+                                   age: observation.age, coverage: observation.coverage, fromExtension: observation.fromExtension)
+            }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.sampling = false
@@ -197,7 +212,7 @@ final class NetworkActivityRecorder: ObservableObject {
     private func ingest(_ observation: NetworkObservation) {
         lastSampleFromExtension = observation.fromExtension
         ledger.ingest(observation.connections, at: observation.sampledAt)
-        let novel = ledger.takeNovel(known: &knownAIHosts)
+        let novel = ledger.takeNovel(known: &knownAIHosts, learningProxied: Date().timeIntervalSince(proxyDestinationsSince) < Self.proxyLearningPeriod)
         if !novel.isEmpty { reportNovel(novel) }
         var processes: [pid_t: ProcessIdentity] = [:]
         for connection in observation.connections where connection.pid > 0 {
@@ -208,8 +223,9 @@ final class NetworkActivityRecorder: ObservableObject {
                 identity.aiSelf = connection.attribution == "self"
             }
             let scope = NetworkEndpoint.scope(connection)
-            if scope != "监听", scope != "未连接", !identity.endpoints.contains(connection.remote) {
-                if scope == "外网" { identity.endpoints.insert(connection.remote, at: 0) } else { identity.endpoints.append(connection.remote) }
+            let endpoint = Self.label(target: connection.target, remote: connection.remote, via: connection.via)
+            if scope != "监听", scope != "未连接", scope != "本机", !identity.endpoints.contains(endpoint) {
+                if scope == "外网" { identity.endpoints.insert(endpoint, at: 0) } else { identity.endpoints.append(endpoint) }
             }
             processes[connection.pid] = identity
         }
@@ -265,22 +281,43 @@ final class NetworkActivityRecorder: ObservableObject {
         if nextTotal != total { total = nextTotal }
         for (pid, sample) in bytes {
             guard let identity = identity(pid) else { continue }
-            ledger.addTraffic(id: identity.programID, executable: identity.executable, received: sample.bytesIn, sent: sample.bytesOut, at: now)
+            ledger.addTraffic(id: identity.programID, executable: identity.executable, received: sample.bytesIn, sent: sample.bytesOut, local: sample.localBytes, at: now)
             dirty = true
             guard sample.bytesOut > 0 else { continue }
+            var destinations: [String: Int64] = [:]
+            for flow in sample.flows where flow.bytesOut > 0 {
+                destinations[Self.label(flow), default: 0] += Int64(clamping: flow.bytesOut)
+            }
             var window = (windows[identity.instance] ?? []).filter { now.timeIntervalSince($0.date) < Self.uploadWindow }
-            window.append((now, Int64(clamping: sample.bytesOut)))
+            window.append((now, Int64(clamping: sample.bytesOut), destinations))
             windows[identity.instance] = window
             let sent = window.reduce(Int64(0)) { $0 + $1.bytes }
             if sent >= Self.uploadThreshold, reported.insert(identity.instance).inserted {
-                report(pid: pid, identity: identity, bytes: sent, seconds: max(2, Int(now.timeIntervalSince(window[0].date)) + 2), at: now)
+                var byDestination: [String: Int64] = [:]
+                for entry in window { for (label, bytes) in entry.destinations { byDestination[label, default: 0] += bytes } }
+                let named = byDestination.sorted { $0.value > $1.value }.prefix(5).map { UnitFormat.bytes(UInt64(max(0, $0.value))) + " → " + $0.key }
+                report(pid: pid, identity: identity, bytes: sent, seconds: max(2, Int(now.timeIntervalSince(window[0].date)) + 2),
+                       destinations: named.isEmpty ? Array(identity.endpoints.prefix(5)) : named, at: now)
             }
         }
         windows = windows.filter { now.timeIntervalSince($0.value.last?.date ?? .distantPast) < Self.uploadWindow }
     }
 
-    private func report(pid: pid_t, identity: ProcessIdentity, bytes: Int64, seconds: Int, at now: Date) {
-        var burst = NetworkUploadBurst(id: UUID(), date: now, bytes: bytes, seconds: seconds, destinations: Array(identity.endpoints.prefix(5)), outcome: "仅记录")
+    /// "app.devin.ai:443 (Clash Verge)" when the proxy named the destination, "127.0.0.1:7890 (Clash Verge)" when it did not.
+    private static func label(target: String?, remote: String, via: String?) -> String {
+        guard let via else { return remote }
+        return (target ?? remote) + " (" + via + ")"
+    }
+
+    private static func label(_ flow: NetTopFlow) -> String {
+        switch NetworkProxyService.shared.route(protocolName: flow.protocolName, local: flow.local, remote: flow.remote, interface: flow.interface) {
+        case .local: return flow.remote
+        case .network(let target, let via): return label(target: target, remote: flow.remote, via: via)
+        }
+    }
+
+    private func report(pid: pid_t, identity: ProcessIdentity, bytes: Int64, seconds: Int, destinations: [String], at now: Date) {
+        var burst = NetworkUploadBurst(id: UUID(), date: now, bytes: bytes, seconds: seconds, destinations: destinations, outcome: "仅记录")
         // The AI tool's own traffic is its service talking to its vendor; programs it starts are what it does on your machine.
         if let tool = identity.aiTool, !identity.aiSelf {
             let name = NetworkActivityLedger.name(id: identity.programID)
@@ -438,7 +475,7 @@ struct LumenNetworkView: View {
     @State private var endDialog: NetworkEndDialog?
 
     private static let periods = ["正在联网", "今天", "全部记录"]
-    private static let scopes = ["所有范围", "外网", "局域网", "本机", "监听"]
+    private static let scopes = ["所有范围", "外网", "经代理", "局域网", "本机", "监听"]
     private static let sorts = ["最近活动", "上传最多", "地址最多", "名称"]
 
     private static let columns: [ColumnSpec] = [
@@ -884,10 +921,13 @@ private struct NetworkProgramDetailView: View {
                 DetailPair(key: "最近活动", value: program.lastSeen.formatted(date: .abbreviated, time: .standard))
                 DetailPair(key: "累计上传", value: UnitFormat.bytes(UInt64(max(0, program.uploaded))))
                 DetailPair(key: "累计下载", value: UnitFormat.bytes(UInt64(max(0, program.downloaded))))
+                if program.localTransferred > 0 {
+                    DetailPair(key: "本机程序间传输", value: UnitFormat.bytes(UInt64(program.localTransferred)))
+                }
                 if let tool = program.aiTool {
                     DetailPair(key: "AI 关系", value: program.aiSelf ? L10n.format("%{0} 本身", arguments: [tool]) : L10n.format("由 %{0} 启动", arguments: [tool]))
                 }
-                Text(L10n.text("流量从记录开始累计；每隔几秒查看一次连接，很短的连接可能没被记下，但它的流量仍计入累计。"))
+                Text(L10n.text("流量从记录开始累计，不含和本机其他程序之间的传输；每隔几秒查看一次连接，很短的连接可能没被记下，但它的流量仍计入累计。"))
                     .font(Lumen.Typo.caption())
                     .foregroundStyle(Lumen.Palette.textFaint)
                     .fixedSize(horizontal: false, vertical: true)
@@ -916,7 +956,7 @@ private struct NetworkProgramDetailView: View {
                         Pill(burst.outcome, tone: burst.outcome == "你已拦截" ? .active : burst.outcome == "仅记录" ? .neutral : .caution)
                     }
                 }
-                Text(L10n.text("上传量按程序统计，同一时间连着的地址只是可能的去向。只有 AI 启动的程序会弹窗询问。"))
+                Text(L10n.text("上传量按程序统计，不含和本机其他程序之间的传输；地址前的数字是这段时间发往它的量，经代理的连接按代理报告的真实去向列出。只有 AI 启动的程序会弹窗询问。"))
                     .font(Lumen.Typo.caption())
                     .foregroundStyle(Lumen.Palette.textFaint)
                     .fixedSize(horizontal: false, vertical: true)
@@ -937,6 +977,11 @@ private struct NetworkProgramDetailView: View {
                                 .lineLimit(1).truncationMode(.middle)
                             if destination.novel == true {
                                 Text(L10n.text("AI 第一次连接的地址")).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.cautionInk).lineLimit(1)
+                            }
+                            if let via = destination.via {
+                                Text(destination.scope == "经代理" ? L10n.format("经 %{0}，代理没有说明去向", arguments: [via])
+                                     : L10n.format("经 %{0}", arguments: [via]) + (destination.address.map { " · " + $0 } ?? ""))
+                                    .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint).lineLimit(1)
                             }
                             if let name = resolved[destination.endpoint] {
                                 Text(name).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint).lineLimit(1)
@@ -964,7 +1009,9 @@ private struct NetworkProgramDetailView: View {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(destination.endpoint, forType: .string)
                         }
-                        if destination.scope != "监听", resolved[destination.endpoint] == nil {
+                        // Nothing to look up for a listener, an unexplained proxy hop, or a destination the proxy already named.
+                        if destination.scope != "监听", destination.scope != "经代理", (destination.address ?? destination.endpoint) == destination.endpoint,
+                           resolved[destination.endpoint] == nil {
                             Button(L10n.text("反向解析主机名")) { resolve(destination.endpoint) }
                         }
                     }

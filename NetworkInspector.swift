@@ -16,6 +16,12 @@ struct NetworkConnection: Identifiable {
     var aiRootExecutable: String? = nil
     /// "self" for the AI tool's own processes, "descendant" and the like for programs it started.
     var attribution: String? = nil
+    /// The proxy `remote` points at, when it is one; `remote` itself stays the proxy's address so ids stay stable.
+    var via: String? = nil
+    /// Where the proxy sends this socket's data, as `host:port`, when the proxy told us; the address when the host is unknown.
+    var target: String? = nil
+    /// The resolved `ip:port` behind `target`.
+    var targetAddress: String? = nil
 
     /// Rows from the audit extension's root-level socket table, shaped like the lsof-derived ones.
     static func from(_ snapshot: AuditConnectionSnapshot) -> [NetworkConnection] {

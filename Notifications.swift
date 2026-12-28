@@ -470,7 +470,7 @@ private struct NetworkUploadPromptView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     DetailPair(key: "程序", value: prompt.executable ?? prompt.program, mono: true)
                     DetailPair(key: "进程号", value: String(prompt.pid), mono: true)
-                    DetailPair(key: "判断依据", value: L10n.format("1 分钟内上传超过 %{0}", arguments: [UnitFormat.bytes(UInt64(NetworkActivityRecorder.uploadThreshold))]))
+                    DetailPair(key: "判断依据", value: L10n.format("1 分钟内发往网络超过 %{0}；和本机其他程序之间的传输不算", arguments: [UnitFormat.bytes(UInt64(NetworkActivityRecorder.uploadThreshold))]))
                     if prompt.destinations.count > 3 { DetailPair(key: "当时的连接", value: prompt.destinations.joined(separator: "\n"), mono: true) }
                 }
                 .textSelection(.enabled)

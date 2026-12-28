@@ -12,5 +12,5 @@ enum CommandRunner {
 }
 SWIFT
 cp tests/network-activity/main.swift "$TEST_DIR/main.swift"
-swiftc -swift-version 5 FileModels.swift Localization.swift NetworkModuleController.swift ProcessNetworkMonitor.swift NetworkInspector.swift NetworkObservationService.swift "$TEST_DIR/Support.swift" "$TEST_DIR/main.swift" -o "$TEST_DIR/check"
+swiftc -swift-version 5 FileModels.swift Localization.swift NetworkModuleController.swift NetworkProxyResolver.swift ProcessNetworkMonitor.swift NetworkInspector.swift NetworkObservationService.swift "$TEST_DIR/Support.swift" "$TEST_DIR/main.swift" -o "$TEST_DIR/check"
 "$TEST_DIR/check"

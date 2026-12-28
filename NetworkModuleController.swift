@@ -9,14 +9,22 @@ enum NetworkEndpoint {
     static func scope(_ connection: NetworkConnection) -> String {
         if connection.state == "LISTEN" { return "监听" }
         if connection.remote == "*" { return "未连接" }
-        let address = host(connection.remote).lowercased()
-        if address == "::1" || address.hasPrefix("127.") { return "本机" }
+        // Through a proxy: the real destination's scope when the proxy told us, otherwise only that it went through one.
+        if connection.via != nil { return connection.targetAddress.map { scope(endpoint: $0) } ?? "经代理" }
+        return scope(endpoint: connection.remote)
+    }
+    static func scope(endpoint: String) -> String {
+        let address = host(endpoint).lowercased()
+        if address == "::1" || address.hasPrefix("127.") || address.hasPrefix("::ffff:127.") { return "本机" }
         let parts = address.split(separator: ".").compactMap { Int($0) }
         if address.hasPrefix("ff") || parts.count == 4 && (224...239).contains(parts[0]) { return "多播" }
         if parts.count == 4 && (parts[0] == 10 || parts[0] == 192 && parts[1] == 168 || parts[0] == 172 && (16...31).contains(parts[1]) || parts[0] == 169 && parts[1] == 254) { return "局域网" }
         if address.hasPrefix("fe80:") || address.hasPrefix("fc") || address.hasPrefix("fd") { return "局域网" }
+        // Fake IPs handed out by a proxy's DNS are never on the internet; the proxy owns the connection.
+        if ProxyTable.isFakeIP(host: address) { return "经代理" }
         return "外网"
     }
+    static let scopes = ["外网", "经代理", "局域网", "本机", "多播", "监听"]
     static func service(_ connection: NetworkConnection) -> String {
         service(endpoint: connection.remote == "*" ? connection.local : connection.remote)
     }
@@ -53,6 +61,10 @@ struct NetworkDestination: Codable, Identifiable, Equatable {
     var connections: Int
     /// The first time a program started by this AI tool reached the address; nil in records from before this was kept.
     var novel: Bool?
+    /// The proxy the connection went through, when it did.
+    var via: String? = nil
+    /// The resolved `ip:port` when `endpoint` is a domain the proxy reported.
+    var address: String? = nil
     /// Address without the port: what "a new place on the internet" means.
     var host: String {
         if endpoint.hasPrefix("["), let close = endpoint.firstIndex(of: "]") { return String(endpoint[endpoint.index(after: endpoint.startIndex)..<close]) }
@@ -85,9 +97,32 @@ struct NetworkProgram: Codable, Identifiable {
     var lastSeen: Date
     var uploaded: Int64 = 0
     var downloaded: Int64 = 0
+    /// Bytes exchanged with other programs on this Mac, which are not uploads or downloads.
+    var localTransferred: Int64 = 0
     var destinations: [NetworkDestination] = []
     var bursts: [NetworkUploadBurst] = []
-    var scopes: [String] { ["外网", "局域网", "本机", "多播", "监听"].filter { scope in destinations.contains { $0.scope == scope } } }
+    var scopes: [String] { NetworkEndpoint.scopes.filter { scope in destinations.contains { $0.scope == scope } } }
+
+    init(id: String, name: String, executable: String?, aiTool: String? = nil, aiSelf: Bool = false, firstSeen: Date, lastSeen: Date) {
+        self.id = id; self.name = name; self.executable = executable; self.aiTool = aiTool; self.aiSelf = aiSelf; self.firstSeen = firstSeen; self.lastSeen = lastSeen
+    }
+
+    /// Records written before local traffic was counted separately have no `localTransferred`.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        executable = try container.decodeIfPresent(String.self, forKey: .executable)
+        aiTool = try container.decodeIfPresent(String.self, forKey: .aiTool)
+        aiSelf = try container.decodeIfPresent(Bool.self, forKey: .aiSelf) ?? false
+        firstSeen = try container.decode(Date.self, forKey: .firstSeen)
+        lastSeen = try container.decode(Date.self, forKey: .lastSeen)
+        uploaded = try container.decodeIfPresent(Int64.self, forKey: .uploaded) ?? 0
+        downloaded = try container.decodeIfPresent(Int64.self, forKey: .downloaded) ?? 0
+        localTransferred = try container.decodeIfPresent(Int64.self, forKey: .localTransferred) ?? 0
+        destinations = try container.decodeIfPresent([NetworkDestination].self, forKey: .destinations) ?? []
+        bursts = try container.decodeIfPresent([NetworkUploadBurst].self, forKey: .bursts) ?? []
+    }
 }
 
 /// Merges socket snapshots and traffic counters into one record per program. Snapshots are polled, so a
@@ -144,14 +179,18 @@ struct NetworkActivityLedger {
                 program.aiTool = AuditAIRules.displayName(executable: root)
                 program.aiSelf = connection.attribution == "self"
             }
-            let endpoint = scope == "监听" ? connection.local : connection.remote
+            // A proxied connection is filed under its real destination once the proxy has named it.
+            let endpoint = scope == "监听" ? connection.local : (connection.target ?? connection.remote)
             let key = connection.protocolName + "|" + (scope == "监听" ? "listen|" : "") + endpoint
             if let index = program.destinations.firstIndex(where: { $0.id == key }) {
                 program.destinations[index].lastSeen = now
                 if isNew { program.destinations[index].connections += 1 }
+                if program.destinations[index].via == nil { program.destinations[index].via = connection.via }
+                if program.destinations[index].address == nil { program.destinations[index].address = connection.targetAddress }
             } else {
                 program.destinations.append(NetworkDestination(id: key, protocolName: connection.protocolName, endpoint: endpoint, scope: scope,
-                                                               service: NetworkEndpoint.service(endpoint: endpoint), firstSeen: now, lastSeen: now, connections: 1))
+                                                               service: NetworkEndpoint.service(endpoint: endpoint), firstSeen: now, lastSeen: now, connections: 1,
+                                                               via: connection.via, address: connection.targetAddress))
                 if scope == "外网", program.aiTool != nil, !program.aiSelf { fresh.append((id, key)) }
             }
             programs[id] = program
@@ -163,13 +202,19 @@ struct NetworkActivityLedger {
 
     /// Internet addresses that programs started by an AI tool (not the tool itself, which talks to its vendor)
     /// reached for the first time since the last call, per tool. `known` remembers addresses beyond the seven days
-    /// of records; the new ones are marked on their program.
-    mutating func takeNovel(known: inout [String: Set<String>]) -> [(tool: String, program: String, endpoint: String)] {
+    /// of records; the new ones are marked on their program. While `learningProxied`, destinations behind a proxy are
+    /// remembered without being reported: before proxies were resolved they were all recorded as the proxy itself,
+    /// so an address used for months would look new.
+    mutating func takeNovel(known: inout [String: Set<String>], learningProxied: Bool = false) -> [(tool: String, program: String, endpoint: String)] {
         defer { fresh = [] }
         var novel: [(tool: String, program: String, endpoint: String)] = []
         for (id, key) in fresh {
-            guard var program = programs[id], let tool = program.aiTool, let index = program.destinations.firstIndex(where: { $0.id == key }),
-                  known[tool, default: []].insert(program.destinations[index].host).inserted else { continue }
+            guard var program = programs[id], let tool = program.aiTool, let index = program.destinations.firstIndex(where: { $0.id == key }) else { continue }
+            let destination = program.destinations[index]
+            // The same server may have been reached directly by address before.
+            let addressKnown = destination.address.map { known[tool]?.contains(NetworkEndpoint.host($0)) == true } ?? false
+            guard known[tool, default: []].insert(destination.host).inserted, !addressKnown,
+                  !(learningProxied && destination.via != nil) else { continue }
             program.destinations[index].novel = true
             programs[id] = program
             novel.append((tool, program.name, program.destinations[index].endpoint))
@@ -187,11 +232,12 @@ struct NetworkActivityLedger {
         return known
     }
 
-    mutating func addTraffic(id: String, executable: String?, received: UInt64, sent: UInt64, at now: Date) {
-        guard received > 0 || sent > 0 else { return }
+    mutating func addTraffic(id: String, executable: String?, received: UInt64, sent: UInt64, local: UInt64 = 0, at now: Date) {
+        guard received > 0 || sent > 0 || local > 0 else { return }
         var program = program(id, executable: executable, at: now)
         program.downloaded &+= Int64(clamping: received)
         program.uploaded &+= Int64(clamping: sent)
+        program.localTransferred &+= Int64(clamping: local)
         programs[id] = program
     }
 
@@ -230,13 +276,13 @@ enum NetworkActivityExport {
             return "\"" + safe.replacingOccurrences(of: "\"", with: "\"\"") + "\""
         }
         let formatter = ISO8601DateFormatter()
-        let header = ["程序", "程序位置", "AI 工具", "协议", "地址", "服务", "范围", "连接次数", "首次出现", "最近出现", "程序累计上传（字节）", "程序累计下载（字节）"]
+        let header = ["程序", "程序位置", "AI 工具", "协议", "地址", "服务", "范围", "经代理", "解析地址", "连接次数", "首次出现", "最近出现", "程序累计上传（字节）", "程序累计下载（字节）", "程序本机传输（字节）"]
         var rows = [header]
         for program in programs {
             for destination in program.destinations.sorted(by: { $0.lastSeen > $1.lastSeen }) {
                 rows.append([program.name, program.executable ?? "", program.aiTool ?? "", destination.protocolName, destination.endpoint, destination.service,
-                             destination.scope, String(destination.connections), formatter.string(from: destination.firstSeen),
-                             formatter.string(from: destination.lastSeen), String(program.uploaded), String(program.downloaded)])
+                             destination.scope, destination.via ?? "", destination.address ?? "", String(destination.connections), formatter.string(from: destination.firstSeen),
+                             formatter.string(from: destination.lastSeen), String(program.uploaded), String(program.downloaded), String(program.localTransferred)])
             }
         }
         return "\u{FEFF}" + rows.map { $0.map(field).joined(separator: ",") }.joined(separator: "\r\n")
