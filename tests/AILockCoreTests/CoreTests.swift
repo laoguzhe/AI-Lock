@@ -98,6 +98,21 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(index.update(root: watched, events: [event], threshold: 0).scannedFiles, 0)
     }
 
+    func testIndexDoesNotKeepFileReplacedWithExternalSymlink() throws {
+        let base = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
+        let root = base.appendingPathComponent("watched")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let file = root.appendingPathComponent("file.txt"), outside = base.appendingPathComponent("outside.txt")
+        try Data([1]).write(to: file); try Data([2]).write(to: outside)
+        let index = DirectoryIndex(directory: base.appendingPathComponent("index"))
+        XCTAssertEqual(index.update(root: root, events: nil, threshold: 0).scannedFiles, 1)
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createSymbolicLink(at: file, withDestinationURL: outside)
+        let result = index.update(root: root, events: [DirectoryActivityEvent(id: 20, date: .now, path: file.path, kind: "修改", needsRescan: false)], threshold: 0)
+        XCTAssertNil(result.error); XCTAssertEqual(result.scannedFiles, 0)
+        XCTAssertEqual(index.resumeCursor(root: root), 20)
+    }
 
     func testModuleOrderAndFontMigration() {
         let suite = "ailock.core-tests." + UUID().uuidString
