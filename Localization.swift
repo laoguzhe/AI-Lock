@@ -1336,7 +1336,6 @@ enum L10n {
         "模拟拦截": "Would block",
         "AI 的危险操作被发现或拦截、AI 退出后留下程序、AI 启动的程序长时间占满处理器时，发系统通知。开关即时生效。": "Get a notification when a risky AI action is found or blocked, when an AI leaves programs running after it quits, or when a program started by AI keeps the CPU busy. Changes apply immediately.",
         "AI 敏感访问": "Sensitive AI Access",
-        "AI 风险来源": "AI risk sources",
         "当前显示": "Currently Shown",
         "请先将 AI Lock 移到「应用程序」文件夹，系统只允许从那里安装扩展": "Move AI Lock to the Applications folder first; macOS only installs extensions from there",
         "AI 程序": "AI app",

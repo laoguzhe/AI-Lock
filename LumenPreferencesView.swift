@@ -533,7 +533,6 @@ struct LumenAlertsThresholdsView: View {
         let _ = localizationState.revision
         ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 0) {
-            AuditSummaryCard()
             SettingRow("AI 风险提醒", detail: "AI 的危险操作被发现或拦截、AI 退出后留下程序、AI 启动的程序长时间占满处理器时，发系统通知。开关即时生效。") {
                 LumenToggle(isOn: $auditAlerts)
             }
