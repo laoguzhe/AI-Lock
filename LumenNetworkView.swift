@@ -466,7 +466,7 @@ struct LumenNetworkView: View {
     @ObservedObject private var localizationState = LumenLanguageState.shared
     @ObservedObject private var recorder = NetworkActivityRecorder.shared
     @State private var search = ""
-    @State private var period = "全部记录"
+    @State private var period = "今天"
     @State private var scope = "所有范围"
     @State private var onlyAI = false
     @State private var sort = "最近活动"
@@ -577,7 +577,7 @@ struct LumenNetworkView: View {
     }
 
     private var activeFilterCount: Int {
-        [period != "全部记录", scope != "所有范围", onlyAI, sort != "最近活动"].filter { $0 }.count
+        [period != "今天", scope != "所有范围", onlyAI, sort != "最近活动"].filter { $0 }.count
     }
 
     private var filterMenu: some View {
@@ -594,7 +594,7 @@ struct LumenNetworkView: View {
             }
             if activeFilterCount > 0 {
                 Divider()
-                Button(L10n.text("清除全部筛选")) { period = "全部记录"; scope = "所有范围"; onlyAI = false; sort = "最近活动" }
+                Button(L10n.text("清除全部筛选")) { period = "今天"; scope = "所有范围"; onlyAI = false; sort = "最近活动" }
             }
         } label: {
             HStack(spacing: 6) {
@@ -622,7 +622,9 @@ struct LumenNetworkView: View {
         .fixedSize()
     }
 
-    private var visible: [NetworkProgram] {
+    private var visible: [NetworkProgram] { rows(period: period) }
+
+    private func rows(period: String) -> [NetworkProgram] {
         let today = self.today
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         let rows = recorder.programs.filter { program in
@@ -649,6 +651,7 @@ struct LumenNetworkView: View {
 
     private var table: some View {
         let rows = visible
+        let earlier = period == "今天" ? self.rows(period: "全部记录").count - rows.count : 0
         return ScrollView(.vertical, showsIndicators: true) {
             LazyVStack(spacing: 0) {
                 GridHeader(columns: Self.columns)
@@ -662,12 +665,39 @@ struct LumenNetworkView: View {
                                       onTap: { selection = ProgramSelection(id: program.id) },
                                       onEnd: { endDialog = .ending(program) })
                 }
-                if rows.isEmpty { emptyState }
+                if rows.isEmpty {
+                    emptyState(earlier: earlier)
+                } else if earlier > 0 {
+                    listToggle(L10n.format("查看全部网络活动（之前还有 %{0} 个程序）", arguments: [String(earlier)]), symbol: "chevron.down") { period = "全部记录" }
+                } else if period == "全部记录" {
+                    listToggle(L10n.text("只看今天"), symbol: "chevron.up") { period = "今天" }
+                }
             }
         }
         .scrollContentBackground(.hidden)
         .background(Lumen.Palette.canvas)
         .networkEndDialog($endDialog)
+    }
+
+    private func listToggle(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .lumenButton(.plain, icon: symbol, compact: true)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, Lumen.Metrics.s3)
+    }
+
+    @ViewBuilder
+    private func emptyState(earlier: Int) -> some View {
+        if !recorder.paused, earlier > 0 {
+            let unfiltered = search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && scope == "所有范围" && !onlyAI
+            EmptyState(symbol: "network",
+                       title: unfiltered ? "今天还没有联网记录" : "今天没有符合条件的程序",
+                       detail: L10n.format("今天之前还有 %{0} 个程序的记录。", arguments: [String(earlier)]),
+                       action: (label: "查看全部网络活动", run: { period = "全部记录" }))
+                .frame(height: 260)
+        } else {
+            emptyState
+        }
     }
 
     private var emptyState: some View {
