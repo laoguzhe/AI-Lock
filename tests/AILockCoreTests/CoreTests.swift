@@ -405,24 +405,152 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(Set(groups[3].events.map(\.id)), ["early", "codex"], "Before any instruction, or from a tool whose instructions are not read")
     }
 
-    func testCredentialsFollowedByANewConnectionBecomeAnUploadRisk() throws {
-        let base: [String: Any] = ["eventID": UUID().uuidString, "kind": "open", "path": "/Users/u/.ssh/id_rsa", "executable": "/bin/cat", "receivedAt": 1_000.0, "pid": 7,
-                                   "attribution": "descendant", "aiRootKey": "1@2", "aiRootPID": 1, "aiRootExecutable": "/Users/u/.local/bin/claude", "lineage": ["claude", "cat"]]
-        let read = try XCTUnwrap(FileAuditRecord(base))
-        var authPayload = base; authPayload["eventID"] = UUID().uuidString; authPayload["kind"] = "auth"; authPayload["authEvent"] = "open"; authPayload["decision"] = "denied"
-        let blocked = try XCTUnwrap(FileAuditRecord(authPayload))
-        var shellPayload = base; shellPayload["eventID"] = UUID().uuidString; shellPayload["kind"] = "write"; shellPayload["path"] = "/Users/u/.zshrc"
-        let startup = try XCTUnwrap(FileAuditRecord(shellPayload))
-        let connection = try XCTUnwrap(NetworkAuditRecord(["kind": "network", "remote": "1.2.3.4:443", "executable": "/usr/bin/curl", "pid": 8, "receivedAt": 1_030.0, "aiRootKey": "1@2"]))
-        let correlated = AuditCorrelation.correlatedIDs(files: [read, blocked, startup], network: [connection])
-        XCTAssertEqual(correlated, [read.id, blocked.id, startup.id])
-        XCTAssertEqual(AuditThreatDigest.escalated(read, correlated: correlated), AuditThreatDigest.credentialsThenNetwork)
-        XCTAssertEqual(AuditThreatDigest.escalated(blocked, correlated: correlated), blocked.threat, "Nothing was read when the access was blocked")
-        XCTAssertEqual(AuditThreatDigest.escalated(startup, correlated: correlated), startup.threat, "Only credentials")
-        XCTAssertEqual(AuditThreatDigest.escalated(read, correlated: []), read.threat)
-        XCTAssertEqual(AuditThreatDigest.incidents([read], correlated: correlated).first?.threat.title, "读取凭据后马上联网")
+    private func secretRead(_ path: String, executable: String = "/bin/cat", kind: String = "open", flags: Int? = 1, at time: Double = 1_000, root: String = "1@2",
+                            rootExecutable: String = "/Users/u/.local/bin/claude", decision: String? = nil) throws -> FileAuditRecord {
+        var payload: [String: Any] = ["eventID": UUID().uuidString, "kind": kind, "path": path, "executable": executable, "receivedAt": time, "pid": 7,
+                                      "attribution": "descendant", "aiRootKey": root, "aiRootPID": 1, "aiRootExecutable": rootExecutable, "lineage": ["claude", "cat"]]
+        if let flags { payload["openFlags"] = flags }
+        if let decision { payload["kind"] = "auth"; payload["authEvent"] = kind; payload["decision"] = decision }
+        return try XCTUnwrap(FileAuditRecord(payload))
+    }
+
+    private func connection(_ remote: String, executable: String = "/usr/bin/curl", at time: Double, root: String = "1@2", attribution: String = "descendant",
+                            rootExecutable: String = "/Users/u/.local/bin/claude", protocolName: String = "TCP", novel: Bool? = nil) throws -> NetworkAuditRecord {
+        var record = try XCTUnwrap(NetworkAuditRecord(["kind": "network", "remote": remote, "executable": executable, "pid": 8, "receivedAt": time, "protocol": protocolName,
+                                                       "aiRootKey": root, "aiRootPID": 1, "aiRootExecutable": rootExecutable, "attribution": attribution]))
+        record.novel = novel
+        return record
+    }
+
+    func testOnlyStrangersReadingKeyFilesCountAsSecretReads() throws {
+        XCTAssertTrue(try secretRead("/Users/u/.ssh/id_rsa").readsSecret)
+        XCTAssertTrue(try secretRead("/Users/u/.ssh/work/deploy_key").readsSecret, "Any private file under ~/.ssh")
+        XCTAssertTrue(try secretRead("/Users/u/.aws/credentials").readsSecret)
+        XCTAssertTrue(try secretRead("/Users/u/.aws/sso/cache/abc.json").readsSecret)
+        XCTAssertTrue(try secretRead("/Users/u/.kube/config").readsSecret)
+        XCTAssertTrue(try secretRead("/Users/u/.docker/config.json").readsSecret)
+        XCTAssertTrue(try secretRead("/Users/u/.config/gcloud/credentials.db").readsSecret)
+        XCTAssertTrue(try secretRead("/Users/u/.gnupg/private-keys-v1.d/ABC.key").readsSecret)
+        XCTAssertTrue(try secretRead("/Users/u/.npmrc", executable: "/usr/bin/sed").readsSecret)
+        XCTAssertTrue(try secretRead("/Users/u/Library/Application Support/Google/Chrome/Default/Login Data").readsSecret)
+        XCTAssertTrue(try secretRead("/Users/u/certs/client.p12").readsSecret)
+        XCTAssertTrue(try secretRead("/Users/u/.ssh/id_rsa", executable: "/bin/cp", kind: "copyfile", flags: nil).readsSecret, "A copy reads the content too")
+        XCTAssertTrue(try secretRead("/Users/u/Library/Keychains/login.keychain-db", executable: "/bin/cp", kind: "clone", flags: nil).readsSecret)
+        XCTAssertTrue(try secretRead("/Users/u/.ssh/id_rsa", flags: nil).readsSecret, "Older records without open flags are taken as reads")
+        XCTAssertTrue(try secretRead("/Users/u/.ssh/id_rsa", decision: "would-deny").readsSecret, "Dry run: the read went ahead")
+
+        XCTAssertFalse(try secretRead("/Users/u/.ssh/id_rsa.pub").readsSecret, "Public half")
+        XCTAssertFalse(try secretRead("/Users/u/.ssh/known_hosts").readsSecret)
+        XCTAssertFalse(try secretRead("/Users/u/.ssh/config").readsSecret)
+        XCTAssertFalse(try secretRead("/Users/u/.ssh").readsSecret, "The folder itself")
+        XCTAssertFalse(try secretRead("/Users/u/.gnupg/pubring.kbx").readsSecret)
+        XCTAssertFalse(try secretRead("/Users/u/.aws/config").readsSecret)
+        XCTAssertFalse(try secretRead("/Users/u/project/.env").readsSecret, "Coding reads .env all day")
+        XCTAssertFalse(try secretRead("/Users/u/Library/Keychains/login.keychain-db", executable: "/usr/bin/security").readsSecret, "Encrypted; only a copy counts")
+        XCTAssertFalse(try secretRead("/Users/u/Library/Application Support/Google/Chrome/Default/History").readsSecret, "Browsing history is not a credential")
+        XCTAssertFalse(try secretRead("/Users/u/.claude/sessions/1.key").readsSecret, "Not a known key store")
+        XCTAssertFalse(try secretRead("/Users/u/.ssh/id_rsa", executable: "/usr/bin/ssh").readsSecret, "The owner tool using its key")
+        XCTAssertFalse(try secretRead("/Users/u/.aws/credentials", executable: "/opt/homebrew/bin/aws").readsSecret)
+        XCTAssertFalse(try secretRead("/Users/u/.git-credentials", executable: "/usr/bin/git").readsSecret)
+        XCTAssertFalse(try secretRead("/Users/u/.npmrc", executable: "/opt/homebrew/bin/node").readsSecret)
+        XCTAssertFalse(try secretRead("/Users/u/.docker/config.json", executable: "/usr/local/bin/docker-credential-osxkeychain").readsSecret)
+        XCTAssertFalse(try secretRead("/Users/u/.ssh/id_rsa", kind: "close", flags: nil).readsSecret, "A close reads nothing")
+        XCTAssertFalse(try secretRead("/Users/u/.ssh/id_rsa", kind: "unlink", flags: nil).readsSecret)
+        XCTAssertFalse(try secretRead("/Users/u/.ssh/id_rsa", kind: "rename", flags: nil).readsSecret)
+        XCTAssertFalse(try secretRead("/Users/u/.ssh/id_rsa", flags: 2).readsSecret, "Opened for writing only")
+        XCTAssertFalse(try secretRead("/Users/u/.ssh/usm", flags: 0x1100001).readsSecret, "O_DIRECTORY: a folder, however it is named")
+        XCTAssertFalse(try secretRead("/Users/u/.ssh/id_rsa", decision: "denied").readsSecret, "Blocked")
+        XCTAssertFalse(try secretRead("/Users/u/.ssh/id_rsa", decision: "user-denied").readsSecret)
+    }
+
+    func testPublicCertificateBundlesAreNotPrivateKeys() {
+        XCTAssertNil(AuditPathRules.sensitiveReason(path: "/opt/homebrew/etc/ca-certificates/cert.pem"))
+        XCTAssertNil(AuditPathRules.sensitiveReason(path: "/private/etc/ssl/cert.pem"))
+        XCTAssertNil(AuditPathRules.sensitiveReason(path: "/Users/u/.venv/lib/python3.13/site-packages/certifi/cacert.pem"))
+        XCTAssertEqual(AuditPathRules.sensitiveReason(path: "/Users/u/server.key"), "证书 / 私钥文件")
+        XCTAssertEqual(AuditPathRules.sensitiveReason(path: "/Users/u/client.p12"), "证书 / 私钥文件")
+        XCTAssertEqual(AuditPathRules.sensitiveReason(path: "/Users/u/.ssh/id_ecdsa"), "密钥目录")
+        XCTAssertEqual(AuditPathRules.sensitiveReason(path: "/Users/u/backup/id_ecdsa"), "可能含凭据")
+    }
+
+    func testNewDestinationsAreTheFirstReachByAnAIToolsPrograms() throws {
+        var known: [String: Set<String>] = [:]
+        var records = [
+            try connection("1.2.3.4:443", at: 1_000),
+            try connection("1.2.3.4:8443", at: 1_001),
+            try connection("[2606:4700::1]:443", at: 1_002),
+            try connection("1.2.3.4:443", executable: "/Users/u/.local/bin/claude", at: 1_003, attribution: "self"),
+            try connection("127.0.0.1:7890", at: 1_004),
+            try connection("192.168.1.9:22", at: 1_005),
+            try connection("8.8.8.8:53", at: 1_006, protocolName: "UDP"),
+            try connection("5.6.7.8:443", at: 1_007, rootExecutable: "/Applications/Cursor.app/Contents/MacOS/Cursor"),
+            try connection("5.6.7.8:443", at: 1_008)
+        ]
+        AuditCorrelation.markNovel(&records, known: &known)
+        XCTAssertEqual(records.map(\.novel), [true, false, true, nil, nil, nil, nil, true, true],
+                       "Same host on another port is known; the tool itself, loopback, LAN and DNS are not candidates; tools remember separately")
+        XCTAssertEqual(known, ["Claude Code": ["1.2.3.4", "2606:4700::1", "5.6.7.8"], "Cursor": ["5.6.7.8"]])
+        XCTAssertEqual(AuditCorrelation.knownHosts(records), known, "The seed from stored records matches what marking would have remembered")
+        var again = [try connection("1.2.3.4:80", at: 2_000)]
+        AuditCorrelation.markNovel(&again, known: &known)
+        XCTAssertEqual(again[0].novel, false)
+        let legacy = try XCTUnwrap(NetworkAuditRecord(["kind": "network", "remote": "1.2.3.4:443", "executable": "/x/claude", "pid": 1, "receivedAt": 1.0, "aiRootKey": "1@2", "aiRootPID": 1, "aiRootExecutable": "/x/claude"]))
+        XCTAssertTrue(legacy.isSelf, "Records from before attribution was kept: the root process is the tool itself")
+        XCTAssertNil(legacy.novel)
+        let decoded = try JSONDecoder().decode(NetworkAuditRecord.self, from: JSONEncoder().encode(records[0]))
+        XCTAssertEqual(decoded.novel, true)
+        XCTAssertEqual(decoded.attribution, "descendant")
+    }
+
+    func testSecretReadsEscalateOnlyWithAnUploadOrANewDestination() throws {
+        let read = try secretRead("/Users/u/.ssh/id_rsa")
+        let blocked = try secretRead("/Users/u/.ssh/id_rsa", at: 1_001, decision: "denied")
+        let startup = try secretRead("/Users/u/.zshrc", kind: "write", flags: nil, at: 1_002)
+        let publicKey = try secretRead("/Users/u/.ssh/id_rsa.pub", at: 1_003)
+        let folder = try secretRead("/Users/u/.ssh/usm", at: 1_004)
+        var listing: [String: Any] = ["eventID": UUID().uuidString, "kind": "listing", "path": "/Users/u/.ssh/usm", "executable": "/bin/ls", "receivedAt": 1_004.0, "pid": 7,
+                                      "attribution": "descendant", "aiRootKey": "1@2", "aiRootPID": 1, "aiRootExecutable": "/Users/u/.local/bin/claude", "lineage": ["claude", "ls"]]
+        let listed = try XCTUnwrap(FileAuditRecord(listing))
+        listing["eventID"] = UUID().uuidString
+        let files = [folder, publicKey, startup, blocked, read, listed]
+
+        // Nothing but timing: the tool itself, a known address, loopback, DNS.
+        let noise = [try connection("1.2.3.4:443", executable: "/Users/u/.local/bin/claude", at: 1_010, attribution: "self"),
+                     try connection("9.9.9.9:443", at: 1_011, novel: false), try connection("127.0.0.1:7890", at: 1_012), try connection("8.8.8.8:53", at: 1_013, protocolName: "UDP")]
+        XCTAssertEqual(AuditCorrelation.correlatedIDs(files: files, network: noise), Set(files.map(\.id)), "The timing label stays on every record")
+        XCTAssertTrue(AuditCorrelation.escalations(files: files, network: noise).isEmpty)
+
+        // A new address reached by a program the AI started.
+        let fresh = try connection("5.6.7.8:443", at: 1_030, novel: true)
+        var escalations = AuditCorrelation.escalations(files: files, network: noise + [fresh])
+        XCTAssertEqual(Set(escalations.keys), [read.id], "Not the blocked request, the startup file, the public key or the folder")
+        XCTAssertEqual(escalations[read.id]?.kind, .newDestination)
+        XCTAssertEqual(escalations[read.id]?.evidenceID, fresh.id)
+        XCTAssertEqual(escalations[read.id]?.basis, "30 秒后，curl 连上了 5.6.7.8:443；这个 AI 启动的程序以前没连过这个地址")
+        XCTAssertEqual(AuditThreatDigest.escalated(read, escalations: escalations), AuditThreatDigest.credentialsThenNewDestination)
+        XCTAssertEqual(AuditThreatDigest.escalated(blocked, escalations: escalations), blocked.threat)
+        XCTAssertEqual(AuditThreatDigest.incidents([read], escalations: escalations).first?.threat.title, "读取凭据后连了新地址")
         XCTAssertEqual(AuditThreatDigest.incidents([read]).first?.threat.title, "访问你的 SSH 密钥")
-        XCTAssertEqual(AuditThreatDigest.credentialsThenNetwork.category, .upload)
+        XCTAssertEqual(AuditThreatDigest.incidents([folder, listed]).map(\.threat.title), ["查看密钥文件夹里有什么"], "Opening the listed folder is the listing, not a key read")
+        XCTAssertEqual(AuditThreatDigest.incidents([folder]).map(\.threat.title), ["访问你的 SSH 密钥"], "Without the listing nothing says it is a folder")
+        XCTAssertTrue(AuditCorrelation.escalations(files: files, network: [try connection("5.6.7.8:443", at: 1_130, novel: true)]).isEmpty, "Outside the window")
+        XCTAssertTrue(AuditCorrelation.escalations(files: files, network: [try connection("5.6.7.8:443", at: 1_030, root: "3@4", novel: true)]).isEmpty, "Another AI")
+
+        // An upload command from the same tree wins over a connection and is explained by its summary.
+        var uploadPayload: [String: Any] = ["eventID": UUID().uuidString, "kind": "auth", "authEvent": "upload", "path": "/usr/bin/curl", "executable": "/usr/bin/curl",
+                                            "receivedAt": 1_012.0, "pid": 9, "attribution": "descendant", "aiRootKey": "1@2", "aiRootPID": 1,
+                                            "aiRootExecutable": "/Users/u/.local/bin/claude", "lineage": ["claude", "curl"], "decision": "would-deny", "detail": "curl: id_rsa → evil.example"]
+        let upload = try XCTUnwrap(FileAuditRecord(uploadPayload))
+        escalations = AuditCorrelation.escalations(files: files + [upload], network: noise + [fresh])
+        XCTAssertEqual(escalations[read.id]?.kind, .upload)
+        XCTAssertEqual(escalations[read.id]?.evidenceID, upload.id)
+        XCTAssertEqual(escalations[read.id]?.basis, "12 秒后，curl 运行了上传命令：curl: id_rsa → evil.example")
+        XCTAssertEqual(escalations[read.id]?.threat, AuditThreatDigest.credentialsThenUpload)
+        uploadPayload["decision"] = "denied"; uploadPayload["eventID"] = UUID().uuidString
+        let stopped = try XCTUnwrap(FileAuditRecord(uploadPayload))
+        XCTAssertEqual(AuditCorrelation.escalations(files: files + [stopped], network: noise)[read.id], nil, "A blocked upload sent nothing")
+        XCTAssertEqual(AuditThreatDigest.credentialsThenUpload.category, .upload)
+        XCTAssertNotNil(AuditThreatDigest.credentialsThenNewDestination.advice)
     }
 
     func testAgentConfigurationReviewNamesLooseSettingsAndPlugins() {
@@ -481,7 +609,7 @@ final class CoreTests: XCTestCase {
             ("ls -la | wc -l", nil), ("env LANG=C launchctl list", "launchctl")
         ]
         for (command, expected) in cases { XCTAssertEqual(AIBehaviorClassifier.riskyOperation(command), expected, command) }
-        XCTAssertNotNil(AuditThreatDigest.credentialsThenNetwork.advice)
+        XCTAssertNotNil(AuditThreatDigest.credentialsThenUpload.advice)
         XCTAssertNotNil(AuditThreat(.credentials, .high, "访问你的 SSH 密钥", "").advice)
         XCTAssertNil(AuditThreat.protectedLocation.advice)
     }

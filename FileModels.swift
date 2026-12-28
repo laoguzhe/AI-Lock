@@ -52,21 +52,90 @@ enum AuditPathRules {
                 components.contains(".docker") || zip(components, components.dropFirst()).contains(where: { $0 == ".config" && $1 == "gcloud" }) {
                 return "云服务 / 容器凭据目录"
             }
-            if [".git-credentials", ".netrc", ".npmrc", ".pypirc", "credentials", "id_rsa", "id_ed25519"].contains(name) ||
+            if [".git-credentials", ".netrc", ".npmrc", ".pypirc", "credentials", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"].contains(name) ||
                 name == ".env" || name.hasPrefix(".env.") { return "可能含凭据" }
-            let browserRoot = candidate.lowercased()
-            let browser = browserRoot.contains("/library/application support/google/chrome/") ||
-                browserRoot.contains("/library/application support/microsoft edge/") ||
-                browserRoot.contains("/library/application support/bravesoftware/brave-browser/") ||
-                browserRoot.contains("/library/application support/firefox/profiles/") ||
-                browserRoot.contains("/library/safari/") || browserRoot.contains("/library/cookies/")
             let databases = ["login data", "cookies", "cookies.binarycookies", "history", "history.db", "logins.json", "key4.db", "cookies.sqlite", "places.sqlite", "web data"]
-            if browser && databases.contains(where: { name == $0 || name == $0 + "-wal" || name == $0 + "-shm" }) {
+            if browserProfile(candidate) && databases.contains(where: { name == $0 || name == $0 + "-wal" || name == $0 + "-shm" }) {
                 return "浏览器登录 / 会话 / 历史数据"
             }
+            // Public CA bundles are certificates, not keys; every TLS client reads one.
+            if caBundle(components) { continue }
             if ["pem", "key", "p12", "pfx"].contains(URL(fileURLWithPath: candidate).pathExtension.lowercased()) { return "证书 / 私钥文件" }
         }
         return nil
+    }
+    private static func browserProfile(_ path: String) -> Bool {
+        let root = path.lowercased()
+        return root.contains("/library/application support/google/chrome/") ||
+            root.contains("/library/application support/microsoft edge/") ||
+            root.contains("/library/application support/bravesoftware/brave-browser/") ||
+            root.contains("/library/application support/firefox/profiles/") ||
+            root.contains("/library/safari/") || root.contains("/library/cookies/")
+    }
+    /// Lowercased path components of a system or package CA bundle (Homebrew ca-certificates, certifi, /etc/ssl).
+    private static func caBundle(_ components: [String]) -> Bool {
+        guard let name = components.last else { return false }
+        return ["cert.pem", "cacert.pem", "ca-bundle.crt", "ca-certificates.crt", "tls-ca-bundle.pem", "ca-bundle.pem"].contains(name)
+            || components.contains("ca-certificates") || components.contains("certifi") || components.contains("cacerts")
+    }
+    private static func gcloudConfig(_ components: [String]) -> Bool {
+        zip(components, components.dropFirst()).contains(where: { $0 == ".config" && $1 == "gcloud" })
+    }
+    /// A file whose content is a secret: the private half of a key pair, a token cache, a saved password. The folders
+    /// around them, public keys, known_hosts and client configuration are not; nor are .env files, which coding
+    /// reads all day. Keychain files stay encrypted and are handled by the caller as copies only.
+    static func storesSecret(path: String) -> Bool {
+        let components = path.lowercased().split(separator: "/").map(String.init)
+        guard let name = components.last, !name.isEmpty else { return false }
+        if zip(components, components.dropFirst()).contains(where: { $0.hasSuffix(".app") && $1 == "contents" }) { return false }
+        if let index = components.firstIndex(of: ".ssh") {
+            let publicParts: Set<String> = ["known_hosts", "known_hosts.old", "config", "authorized_keys", "authorized_keys2", "environment", "rc"]
+            return index < components.count - 1 && !publicParts.contains(name) && !name.hasSuffix(".pub") && !name.hasSuffix(".sock")
+        }
+        if components.contains(".gnupg") { return components.contains("private-keys-v1.d") || name == "secring.gpg" }
+        if components.contains(".aws") {
+            return name == "credentials" || zip(components, components.dropFirst()).contains(where: { ($0 == "sso" || $0 == "cli") && $1 == "cache" })
+        }
+        if components.contains(".azure") {
+            return ["msal_token_cache.json", "msal_token_cache.bin", "accesstokens.json", "service_principal_entries.json", "service_principal_entries.bin"].contains(name)
+        }
+        if gcloudConfig(components) {
+            return ["credentials.db", "access_tokens.db", "application_default_credentials.json"].contains(name) || components.contains("legacy_credentials")
+        }
+        if components.contains(".kube") { return name == "config" && components.dropLast().last == ".kube" }
+        if components.contains(".docker") { return name == "config.json" }
+        if [".git-credentials", ".netrc", ".npmrc", ".pypirc", "credentials", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"].contains(name) { return true }
+        let stores = ["login data", "cookies", "cookies.binarycookies", "logins.json", "key4.db", "cookies.sqlite", "web data"]
+        if browserProfile(path) && stores.contains(where: { name == $0 || name == $0 + "-wal" }) { return true }
+        return ["p12", "pfx"].contains(URL(fileURLWithPath: path).pathExtension.lowercased())
+    }
+    /// The program that is supposed to read this secret: ssh reads ~/.ssh, aws reads ~/.aws, git reads .git-credentials.
+    /// Its reading is use, not disclosure. Interpreters are not recognised, so a Python-based aws or az counts as a stranger.
+    static func ownsSecret(executable: String, path: String) -> Bool {
+        let tool = URL(fileURLWithPath: executable).lastPathComponent.lowercased()
+        let components = path.lowercased().split(separator: "/").map(String.init)
+        let name = components.last ?? ""
+        if components.contains(".ssh") || name.hasPrefix("id_") {
+            return ["ssh", "scp", "sftp", "ssh-add", "ssh-keygen", "ssh-agent", "ssh-keyscan", "ssh-copy-id"].contains(tool)
+        }
+        if components.contains(".gnupg") { return ["gpg", "gpg2", "gpg-agent", "gpgsm", "gpgconf", "gpg-connect-agent", "gpgv"].contains(tool) }
+        if components.contains(".aws") { return tool == "aws" }
+        if components.contains(".azure") { return tool == "az" }
+        if gcloudConfig(components) { return ["gcloud", "gsutil", "bq"].contains(tool) }
+        if components.contains(".kube") { return ["kubectl", "helm", "k9s", "kubelogin", "minikube", "kind", "kustomize", "oc", "skaffold"].contains(tool) }
+        if components.contains(".docker") { return tool.hasPrefix("docker") || tool.hasPrefix("com.docker.") || ["colima", "nerdctl", "lima", "podman"].contains(tool) }
+        switch name {
+        case ".git-credentials": return ["git", "git-credential-store", "git-remote-http", "git-remote-https"].contains(tool)
+        case ".netrc": return ["curl", "git", "git-remote-http", "git-remote-https", "ftp", "wget", "wget2"].contains(tool)
+        case ".npmrc": return ["node", "npm", "npx", "pnpm", "yarn", "bun"].contains(tool)
+        case ".pypirc": return tool.hasPrefix("python") || ["twine", "uv", "pip", "pip3", "poetry", "flit", "hatch"].contains(tool)
+        default: break
+        }
+        if browserProfile(path) {
+            let app = executable.lowercased()
+            return ["/google chrome", "/microsoft edge", "/brave browser", "/firefox", "/safari"].contains(where: app.contains)
+        }
+        return false
     }
     /// Credential folders whose listing by an AI tree is reported even when no file inside is opened. Docker and
     /// Kubernetes folders are absent: their CLIs list them on every run (plugins, caches).
@@ -1044,7 +1113,7 @@ extension AuditThreat {
         case "访问凭据文件", "访问你的 GPG 密钥": return "AI 写代码很少需要读这些文件。不确定时先拦截，再问它为什么要读。"
         case "借用你的密钥代理": return "推送代码用 git 就行；AI 直接列出或调用密钥代理通常没有必要。"
         case "把文件传到网上", "把密钥等敏感文件传到网上": return "先确认目标地址是你自己的服务器；不确定就拦截，再问 AI 为什么要上传。"
-        case "读取凭据后马上联网": return "如果不是你让它这么做，结束这个 AI 任务，并更换相关的密钥或令牌。"
+        case "读取凭据后上传文件", "读取凭据后连了新地址": return "如果不是你让它这么做，结束这个 AI 任务，并更换相关的密钥或令牌。"
         case "改动开机自启动项", "添加开机自启动项": return "开发时很少需要开机自启。如果是 AI 装的软件要求的，可以装完后你自己手动添加。"
         case "修改终端启动脚本": return "安装脚本常这样加 PATH。不确定时先拦截，自己把需要的那一行加进去。"
         case "修改 AI 工具的配置": return "AI 工具的设置请你自己在它的设置界面里改，不要让 AI 运行命令去改。"
@@ -1060,6 +1129,23 @@ extension FileAuditRecord {
     var threat: AuditThreat? { AuditThreat.assess(self) }
     /// The AI tool behind the event rather than the command that did it (Claude Code, not cat).
     var aiTool: String { AuditAIRules.displayName(executable: attribution?.rootExecutable ?? executable, lineage: attribution?.lineage ?? []) }
+    /// The content of a secret reached a program that is not its owner: an open for reading, or a copy, of a file that
+    /// stores a key or token, by something other than the tool that uses it. Closes, renames, deletions, listings,
+    /// agent sockets and blocked requests read nothing; a keychain file counts only when it is copied.
+    var readsSecret: Bool {
+        guard isAI, sensitiveReason != nil, threatOutcome != .blocked else { return false }
+        let access = kind == "auth" ? (action ?? "") : kind
+        switch access {
+        case "open":
+            // Kernel open flags: FREAD is 0x1, O_DIRECTORY 0x100000. Missing flags come from older records and are taken as a read.
+            let flags = processMetadata["openFlags"].flatMap { Int($0) } ?? 1
+            guard flags & 0x1 != 0, flags & 0x100000 == 0 else { return false }
+        case "clone", "copyfile":
+            if AuditPathRules.sensitiveReason(path: path) == "钥匙串目录" { return true }
+        default: return false
+        }
+        return AuditPathRules.storesSecret(path: path) && !AuditPathRules.ownsSecret(executable: executable, path: path)
+    }
     var threatOutcome: AuditThreatOutcome {
         switch decision {
         case "denied", "user-denied", "timeout-denied": return .blocked
@@ -1093,25 +1179,46 @@ struct AuditThreatIncident: Identifiable {
     var count: Int { records.count }
 }
 
+/// Why a secret read is reported as an upload risk: what the same AI tree did on the network right after it.
+struct AuditEscalation: Equatable {
+    enum Kind: String { case upload, newDestination }
+    let kind: Kind
+    /// The upload command or the connection that supplied the evidence.
+    let evidenceID: UUID
+    /// Chinese template plus arguments so the UI can localize it with L10n.format.
+    let basisTemplate: String
+    let basisArguments: [String]
+    var threat: AuditThreat { kind == .upload ? AuditThreatDigest.credentialsThenUpload : AuditThreatDigest.credentialsThenNewDestination }
+    var basis: String {
+        basisArguments.enumerated().reduce(basisTemplate) { $0.replacingOccurrences(of: "%{\($1.offset)}", with: $1.element) }
+    }
+}
+
 enum AuditThreatDigest {
     static let mergeWindow: TimeInterval = 120
-    /// A credential the AI tree got to, followed within two minutes by a new connection from the same tree. Timing
-    /// only, as in AuditCorrelation; it is the pattern of a key being sent out, so it reads as an upload risk.
-    static let credentialsThenNetwork = AuditThreat(.upload, .high, "读取凭据后马上联网", "AI 刚碰过你的密钥或凭据，2 分钟内就连了网，可能正在把它们传出去。")
-    static func escalated(_ record: FileAuditRecord, correlated: Set<UUID>) -> AuditThreat? {
-        guard let threat = record.threat else { return nil }
-        guard correlated.contains(record.id), threat.category == .credentials, record.threatOutcome != .blocked else { return threat }
-        return credentialsThenNetwork
+    /// A secret read by a stranger, then within two minutes the same AI tree ran an upload command, or a program it
+    /// started reached an internet address none of its programs had reached before. Still a pattern, not proof that
+    /// the secret was what went out.
+    static let credentialsThenUpload = AuditThreat(.upload, .high, "读取凭据后上传文件", "AI 刚读了你的密钥或凭据，2 分钟内就运行了上传命令，可能正在把它们传出去。")
+    static let credentialsThenNewDestination = AuditThreat(.upload, .high, "读取凭据后连了新地址", "AI 刚读了你的密钥或凭据，2 分钟内它启动的程序就连上了一个以前没连过的地址，可能正在把它们传出去。")
+    static func escalated(_ record: FileAuditRecord, escalations: [UUID: AuditEscalation]) -> AuditThreat? {
+        escalations[record.id]?.threat ?? record.threat
     }
     /// Newest-first events in, newest-first incidents out. A request the user answered or the policy blocked is
     /// followed by the plain event of the same access when it went ahead; that event is not counted again.
-    static func incidents(_ events: [FileAuditRecord], correlated: Set<UUID> = [], limit: Int = 2000) -> [AuditThreatIncident] {
+    static func incidents(_ events: [FileAuditRecord], escalations: [UUID: AuditEscalation] = [:], limit: Int = 2000) -> [AuditThreatIncident] {
         var decided: [String: [Date]] = [:]
-        for record in events where record.kind == "auth" { decided[record.pid + "|" + record.path, default: []].append(record.date) }
+        var listed = Set<String>()
+        for record in events {
+            if record.kind == "auth" { decided[record.pid + "|" + record.path, default: []].append(record.date) }
+            if record.kind == "listing" { listed.insert(record.path) }
+        }
         var result: [AuditThreatIncident] = []
         var open: [String: Int] = [:]
         for record in events {
-            guard let threat = escalated(record, correlated: correlated) else { continue }
+            guard let threat = escalated(record, escalations: escalations) else { continue }
+            // Opening a folder inside ~/.ssh is how it gets listed; the listing is the incident, not a key read.
+            if listed.contains(record.path), ["open", "close"].contains(record.kind) || record.kind == "auth" && record.action == "open" { continue }
             if record.kind != "auth", let dates = decided[record.pid + "|" + record.path],
                dates.contains(where: { abs($0.timeIntervalSince(record.date)) <= 5 }) { continue }
             let tool = record.aiTool, outcome = record.threatOutcome
@@ -1256,8 +1363,40 @@ struct NetworkAuditRecord: Identifiable, Codable {
     let rootExecutable: String?
     /// Already open when auditing started, so its start time is unknown.
     let preexisting: Bool
+    /// "self" for the AI tool's own processes, "descendant" and the like for programs it started; nil in older records.
+    let attribution: String?
+    /// Set when the record arrives: no program started by this AI tool had reached this address before, as far as
+    /// AI Lock remembers. Nil for the tool's own connections, local addresses and records from before this was kept.
+    var novel: Bool?
     var application: String { FileAuditRecord.applicationName(for: executable) }
     var isLoopback: Bool { remote.hasPrefix("127.") || remote.hasPrefix("[::1]") || remote.hasPrefix("[::ffff:127.") }
+    /// The AI tool talking to its own vendor rather than a program it started.
+    var isSelf: Bool { attribution.map { $0 == "self" } ?? (rootPID != nil && rootPID == pid) }
+    /// The AI tool as people know it, shared with the network page's novelty memory.
+    var aiTool: String? { rootExecutable.map { AuditAIRules.displayName(executable: $0) } }
+    /// Address without the port.
+    var host: String { Self.host(of: remote) }
+    static func host(of endpoint: String) -> String {
+        if endpoint.hasPrefix("["), let close = endpoint.firstIndex(of: "]") { return String(endpoint[endpoint.index(after: endpoint.startIndex)..<close]) }
+        guard let colon = endpoint.lastIndex(of: ":"), endpoint.filter({ $0 == ":" }).count == 1 else { return endpoint }
+        return String(endpoint[..<colon])
+    }
+    /// Somewhere on the internet: not this machine, not the local network, not multicast.
+    var isExternal: Bool {
+        let address = host.lowercased()
+        guard !address.isEmpty, address != "*" else { return false }
+        if address == "::1" || address.hasPrefix("127.") || address.hasPrefix("::ffff:127.") || address == "0.0.0.0" || address == "::" { return false }
+        if address.hasPrefix("fe80:") || address.hasPrefix("fc") || address.hasPrefix("fd") || address.hasPrefix("ff") { return false }
+        let parts = address.split(separator: ".").compactMap { Int($0) }
+        if parts.count == 4 {
+            if parts[0] == 10 || parts[0] == 127 || parts[0] == 0 || (parts[0] == 192 && parts[1] == 168) || (parts[0] == 172 && (16...31).contains(parts[1]))
+                || (parts[0] == 169 && parts[1] == 254) || (224...239).contains(parts[0]) || parts[0] >= 240 { return false }
+        }
+        return true
+    }
+    /// A connection that could carry data out: TCP from a program the AI started, to the internet, opened after
+    /// auditing began. DNS lookups and the tool's own vendor traffic are not.
+    var isOutboundCandidate: Bool { protocolName == "TCP" && !preexisting && !isSelf && rootExecutable != nil && isExternal }
     init?(_ payload: [String: Any]) {
         guard payload["kind"] as? String == "network", let remote = payload["remote"] as? String,
               let executable = payload["executable"] as? String, let timestamp = payload["receivedAt"] as? Double else { return nil }
@@ -1273,10 +1412,13 @@ struct NetworkAuditRecord: Identifiable, Codable {
         rootPID = payload["aiRootPID"].map { String(describing: $0) }
         rootExecutable = payload["aiRootExecutable"] as? String
         preexisting = payload["preexisting"] as? Bool ?? false
+        attribution = payload["attribution"] as? String
+        novel = nil
     }
 }
 
 /// Timing only: a later connection from the same AI process tree is not evidence that file content was sent.
+/// `escalations` is the exception: it names what the connection or command was, and only for secrets actually read.
 enum AuditCorrelation {
     static let window: TimeInterval = 120
     static func networkAfter(_ record: FileAuditRecord, in network: [NetworkAuditRecord]) -> [NetworkAuditRecord] {
@@ -1284,6 +1426,57 @@ enum AuditCorrelation {
         let end = record.date.addingTimeInterval(window)
         return network.filter { !$0.preexisting && $0.rootKey == key && $0.date >= record.date && $0.date <= end }
             .sorted { $0.date < $1.date }
+    }
+    /// Marks the connections, in the order given, that reach an internet address none of the same AI tool's programs
+    /// had reached before; `known` is the memory, per tool, and grows with every candidate seen.
+    static func markNovel(_ records: inout [NetworkAuditRecord], known: inout [String: Set<String>]) {
+        for index in records.indices where records[index].isOutboundCandidate {
+            guard let tool = records[index].aiTool else { continue }
+            records[index].novel = known[tool, default: []].insert(records[index].host).inserted
+        }
+    }
+    /// The addresses already reached, per tool, by programs the tool started: the seed for `markNovel` when nothing
+    /// was remembered yet, so what is already in the records is not reported as new.
+    static func knownHosts(_ records: [NetworkAuditRecord]) -> [String: Set<String>] {
+        var known: [String: Set<String>] = [:]
+        for record in records where record.isOutboundCandidate {
+            if let tool = record.aiTool { known[tool, default: []].insert(record.host) }
+        }
+        return known
+    }
+    /// Secret reads followed within the window, in the same AI tree, by an upload command that was not blocked, or
+    /// failing that by a connection to a new address. The folder a listing reported is a folder, not a key file.
+    static func escalations(files: [FileAuditRecord], network: [NetworkAuditRecord]) -> [UUID: AuditEscalation] {
+        var listed = Set<String>()
+        var uploads: [String: [FileAuditRecord]] = [:]
+        for record in files {
+            if record.kind == "listing" { listed.insert(record.path) }
+            if record.kind == "auth", record.action == "upload", record.threatOutcome != .blocked, let key = record.attribution?.rootKey {
+                uploads[key, default: []].append(record)
+            }
+        }
+        var connections: [String: [NetworkAuditRecord]] = [:]
+        for record in network where record.novel == true && record.isOutboundCandidate {
+            if let key = record.rootKey { connections[key, default: []].append(record) }
+        }
+        guard !uploads.isEmpty || !connections.isEmpty else { return [:] }
+        for key in uploads.keys { uploads[key]?.sort { $0.date < $1.date } }
+        for key in connections.keys { connections[key]?.sort { $0.date < $1.date } }
+        var result: [UUID: AuditEscalation] = [:]
+        for record in files where record.readsSecret && !listed.contains(record.path) {
+            guard let key = record.attribution?.rootKey else { continue }
+            let end = record.date.addingTimeInterval(window)
+            if let upload = uploads[key]?.first(where: { $0.date >= record.date && $0.date <= end }) {
+                let seconds = String(Int(upload.date.timeIntervalSince(record.date)))
+                result[record.id] = AuditEscalation(kind: .upload, evidenceID: upload.id, basisTemplate: "%{0} 秒后，%{1} 运行了上传命令：%{2}",
+                                                    basisArguments: [seconds, upload.application, upload.detail ?? upload.path])
+            } else if let connection = connections[key]?.first(where: { $0.date >= record.date && $0.date <= end }) {
+                let seconds = String(Int(connection.date.timeIntervalSince(record.date)))
+                result[record.id] = AuditEscalation(kind: .newDestination, evidenceID: connection.id, basisTemplate: "%{0} 秒后，%{1} 连上了 %{2}；这个 AI 启动的程序以前没连过这个地址",
+                                                    basisArguments: [seconds, connection.application, connection.remote])
+            }
+        }
+        return result
     }
     static func correlatedIDs(files: [FileAuditRecord], network: [NetworkAuditRecord]) -> Set<UUID> {
         var dates: [String: [Date]] = [:]

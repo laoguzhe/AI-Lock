@@ -1124,7 +1124,7 @@ private struct AIActivityAdvancedView: View {
                 Text(L10n.text("记录打开、创建、写入、关闭、修改后关闭、删除、移动、克隆、复制、硬链接、交换内容与截断事件；不能证明逐次 read/write、正文内容或数据外传。全机模式只保留敏感路径访问和 AI 进程树活动，跳过系统目录和重复事件。敏感标签按路径规则匹配，需人工核实。历史仅存本机路径和事件元数据，不保存文件正文；保留期、数量上限及系统事件缺口会影响完整性。"))
                 Text(L10n.text("「进程行为」只记录 AI 进程树：执行值得注意的系统命令（只存命令路径和首个子命令）、连接密钥代理或容器 socket、sudo / su / 切换到 root、向进程树以外发送信号、获取任务端口或附加调试器、移除隔离属性和挂载卷。这些是行为线索，不是恶意判定。"))
                 Text(L10n.text("AI 归属按扩展实时追踪的进程启动、派生和系统责任进程判断：AI 程序本身按名称规则识别，名称不匹配时再看 AI 工具为子进程设置的环境变量名（只记录变量名）；它启动的 shell、脚本和命令归入同一进程树。审计开始前已运行的进程按当时的父进程快照归属。由 AI 应用派生的进程也可能来自用户在该应用中的手动操作。"))
-                Text(L10n.text("「访问后联网」列出同一 AI 进程树在文件访问后 2 分钟内新建的连接，每 2 秒采样，只表示时间先后；已有长连接上的传输与极短连接无法观察。"))
+                Text(L10n.text("「访问后联网」列出同一 AI 进程树在文件访问后 2 分钟内新建的连接，每 2 秒采样，只表示时间先后；已有长连接上的传输与极短连接无法观察。「读取凭据后上传文件 / 连了新地址」只在三件事同时成立时出现：以读取方式打开或复制了存放密钥、令牌的文件（不含公钥、known_hosts、CA 证书、.env），读的不是该凭据的属主工具（如 ssh 读 ~/.ssh），并且 2 分钟内同一 AI 运行了上传命令，或它启动的程序用 TCP 连上了这个 AI 的程序以前没连过的外网地址。AI 工具自己连服务商、DNS、回环和局域网不算。开着系统代理时所有连接在系统层都是回环，只能靠上传命令这一条。"))
                 Text(L10n.text("模型用量仅从本机 Codex 与 Claude Code 会话日志读取。文件事件与模型会话只按项目目录和时间窗口作启发式关联，不代表因果关系；提示词、回复正文和凭据不会被保存。"))
             }
             .font(Lumen.Typo.caption())
@@ -1185,6 +1185,9 @@ private struct AIActivityAdvancedView: View {
             if let action = record.action { row["protectionAction"] = action }
             let followUps = AuditCorrelation.networkAfter(record, in: audit.network)
             if !followUps.isEmpty { row["networkAfterAccess"] = followUps.map(\.id.uuidString) }
+            if let escalation = audit.escalations[record.id] {
+                row["escalation"] = ["kind": escalation.kind.rawValue, "evidence": escalation.evidenceID.uuidString, "basis": escalation.basis]
+            }
             return row
         }
         let networkRows: [[String: Any]] = audit.network.map { connection in
@@ -1200,6 +1203,8 @@ private struct AIActivityAdvancedView: View {
                 "preexisting": connection.preexisting
             ]
             if let key = connection.rootKey { row["aiRootKey"] = key }
+            if let attribution = connection.attribution { row["attribution"] = attribution }
+            if let novel = connection.novel { row["novel"] = novel }
             return row
         }
         let activityRows: [[String: Any]] = activity.events.map { event in
@@ -1318,6 +1323,10 @@ private struct AuditEventDetail: View {
             }
 
             NoticeBar(level: .info, text: record.explanation, symbol: "info.circle")
+            if let escalation = audit.escalations[record.id] {
+                NoticeBar(level: .danger, text: L10n.text(escalation.threat.title) + "：" + L10n.format(escalation.basisTemplate, arguments: escalation.basisArguments),
+                          symbol: "icloud.and.arrow.up.fill")
+            }
 
             VStack(alignment: .leading, spacing: 5) {
                 MicroText("AI 关联")
@@ -1393,6 +1402,7 @@ private struct AuditEventDetail: View {
                     .foregroundStyle(Lumen.Palette.textFaint)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
+                let evidence = audit.escalations[record.id]?.evidenceID
                 ForEach(followUps.prefix(8)) { connection in
                     HStack(spacing: 8) {
                         MonoText(text: "+\(Int(connection.date.timeIntervalSince(record.date)))s", size: 10, color: Lumen.Palette.textFaint)
@@ -1404,6 +1414,11 @@ private struct AuditEventDetail: View {
                         MonoText(text: connection.protocolName + " " + connection.remote, size: 10, color: Lumen.Palette.textMuted)
                             .textSelection(.enabled)
                         if connection.isLoopback { Pill("本机回环", tone: .neutral) }
+                        else if connection.isSelf { Pill("AI 工具自身", tone: .neutral) }
+                        else if !connection.isExternal { Pill("局域网", tone: .neutral) }
+                        else if connection.protocolName != "TCP" { Pill("UDP", tone: .neutral) }
+                        else if connection.novel == true { Pill("新地址", tone: connection.id == evidence ? .danger : .caution) }
+                        else if connection.novel == false { Pill("以前连过", tone: .neutral) }
                         Spacer(minLength: 0)
                     }
                 }
@@ -1412,7 +1427,7 @@ private struct AuditEventDetail: View {
                         .font(Lumen.Typo.caption())
                         .foregroundStyle(Lumen.Palette.textFaint)
                 }
-                Text(L10n.text("同一 AI 进程树在访问后 2 分钟内建立的新连接，只说明时间先后，不能证明文件内容被发送。回环地址通常是本机代理或本地服务，真实目标不可见。"))
+                Text(L10n.text("同一 AI 进程树在访问后 2 分钟内建立的新连接，只说明时间先后，不能证明文件内容被发送。回环地址通常是本机代理或本地服务，真实目标不可见。只有读取了存放密钥的文件、随后由 AI 启动的程序连上以前没连过的地址，或运行了上传命令，才会升为「文件外传」高危。"))
                     .font(Lumen.Typo.caption())
                     .foregroundStyle(Lumen.Palette.textFaint)
                     .fixedSize(horizontal: false, vertical: true)

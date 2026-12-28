@@ -525,6 +525,8 @@ final class AuditExtensionClient: ObservableObject {
     @Published private(set) var events: [FileAuditRecord] = []
     @Published private(set) var network: [NetworkAuditRecord] = []
     @Published private(set) var correlated: Set<UUID> = []
+    /// Secret reads with evidence of what followed: an upload command or a connection to a new address.
+    @Published private(set) var escalations: [UUID: AuditEscalation] = [:]
     @Published private(set) var gaps: [String] = []
     @Published private(set) var reviewed: Set<UUID> = []
     @Published private(set) var filtered: UInt64 = 0
@@ -553,6 +555,12 @@ final class AuditExtensionClient: ObservableObject {
     var confirmOwner: (_ reason: String, _ done: @escaping (Bool) -> Void) -> Void = OwnerConfirmation.confirm
     private static let protectionKey = "audit.protection.v1"
     private static let alwaysAllowKey = "audit.alwaysAllow.v1"
+    /// Internet addresses programs started by each AI tool have reached, kept beyond the records so "new" stays new.
+    /// Shares the network page's memory as its seed; from then on this list is the audit's own.
+    private static let knownHostsKey = "audit.aiKnownHosts.v1"
+    private static let networkKnownHostsKey = "network.aiKnownHosts.v1"
+    private static let knownHostsLimit = 5000
+    private var knownAIHosts: [String: Set<String>] = [:]
     private let sealKey: SymmetricKey?
     private let historyQueue = DispatchQueue(label: "com.laogu.ailock.audit-history")
     /// Touched only on `historyQueue` once `init` has loaded it.
@@ -594,6 +602,7 @@ final class AuditExtensionClient: ObservableObject {
                 clearedAt = stored.clearedAt
                 gaps = Array(stored.gaps.suffix(20)); reviewed = stored.reviewed.intersection(Set(events.map(\.id)))
                 correlated = AuditCorrelation.correlatedIDs(files: events, network: network)
+                escalations = AuditCorrelation.escalations(files: events, network: network)
                 summarize()
                 if stored.legacy || events.count != stored.events.count || network.count != stored.network.count || reviewed.count != stored.reviewed.count { persist() }
                 historyTampered = stored.tampered
@@ -603,12 +612,24 @@ final class AuditExtensionClient: ObservableObject {
         } catch AuditHistoryStore.Failure.tooLarge {
             historyStatus = "本地历史超过大小限制，未加载"
         } catch { historyStatus = "本地历史加载失败：" + error.localizedDescription }
+        // The first run with novelty tracking takes everything already recorded, here and on the network page, as known.
+        if let stored = defaults.dictionary(forKey: Self.knownHostsKey) as? [String: [String]] {
+            knownAIHosts = stored.mapValues(Set.init)
+        } else {
+            knownAIHosts = AuditCorrelation.knownHosts(network)
+            for (tool, hosts) in (defaults.dictionary(forKey: Self.networkKnownHostsKey) as? [String: [String]]) ?? [:] {
+                knownAIHosts[tool, default: []].formUnion(hosts)
+            }
+            saveKnownHosts()
+        }
         let retention = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
             guard let self else { return }
             let retained = AuditRetention.trim(self.events, limit: Self.eventLimit), retainedNetwork = Self.retainedNetwork(self.network)
             guard retained.count != self.events.count || retainedNetwork.count != self.network.count else { return }
             self.events = retained; self.network = retainedNetwork
-            self.correlated = AuditCorrelation.correlatedIDs(files: retained, network: retainedNetwork); self.summarize(); self.persist()
+            self.correlated = AuditCorrelation.correlatedIDs(files: retained, network: retainedNetwork)
+            self.escalations = AuditCorrelation.escalations(files: retained, network: retainedNetwork)
+            self.summarize(); self.persist()
         }
         retentionTimer = retention; RunLoop.main.add(retention, forMode: .common)
     }
@@ -626,9 +647,12 @@ final class AuditExtensionClient: ObservableObject {
         }
         next.executables = executables.sorted()
         if next != summary { summary = next }
-        incidents = AuditThreatDigest.incidents(events, correlated: correlated)
+        incidents = AuditThreatDigest.incidents(events, escalations: escalations)
     }
-    func clearHistory() { clearedAt = Date(); events = []; network = []; pendingFiles = []; pendingNetwork = []; correlated = []; gaps = []; reviewed = []; filtered = 0; pendingFiltered = 0; summarize(); persist() }
+    private func saveKnownHosts() {
+        defaults.set(knownAIHosts.mapValues { Array($0.prefix(Self.knownHostsLimit)) }, forKey: Self.knownHostsKey)
+    }
+    func clearHistory() { clearedAt = Date(); events = []; network = []; pendingFiles = []; pendingNetwork = []; correlated = []; escalations = [:]; gaps = []; reviewed = []; filtered = 0; pendingFiltered = 0; summarize(); persist() }
     func markReviewed(_ record: FileAuditRecord) { reviewed.insert(record.id); summarize(); persist() }
     func markTimeoutsReviewed() {
         reviewed.formUnion(events.lazy.filter { $0.decision == "timeout-allowed" }.map(\.id))
@@ -893,20 +917,30 @@ final class AuditExtensionClient: ObservableObject {
         guard !pendingFiles.isEmpty || !pendingNetwork.isEmpty || pendingGapsChanged else { return }
         var knownFiles = Set(events.map(\.id)), knownNetwork = Set(network.map(\.id))
         let newFiles = pendingFiles.filter { knownFiles.insert($0.id).inserted }
-        let newNetwork = pendingNetwork.filter { knownNetwork.insert($0.id).inserted }
+        var newNetwork = pendingNetwork.filter { knownNetwork.insert($0.id).inserted }
         let gapsChanged = pendingGapsChanged
         pendingFiles = []; pendingNetwork = []; pendingGapsChanged = false
         if pendingFiltered > 0 { filtered &+= pendingFiltered; pendingFiltered = 0 }
         SecurityTimeline.shared.ingest(newFiles)
         if !newFiles.isEmpty { events = AuditRetention.trim(newFiles.reversed() + events, limit: Self.eventLimit) }
-        if !newNetwork.isEmpty { network = Self.retainedNetwork(newNetwork.reversed() + network) }
+        if !newNetwork.isEmpty {
+            // Arrival order, so the first connection to an address is the one marked; the memory outlives the records.
+            let remembered = knownAIHosts
+            AuditCorrelation.markNovel(&newNetwork, known: &knownAIHosts)
+            if knownAIHosts != remembered { saveKnownHosts() }
+            network = Self.retainedNetwork(newNetwork.reversed() + network)
+        }
         if !newFiles.isEmpty || !newNetwork.isEmpty {
-            let before = correlated
-            correlated = AuditCorrelation.correlatedIDs(files: events, network: network); summarize()
-            // A connection can arrive after the access it follows, so the pattern is reported when it completes.
-            let completed = events.filter { !before.contains($0.id) && correlated.contains($0.id) && $0.date >= auditStartedAt
-                && AuditThreatDigest.escalated($0, correlated: correlated) == AuditThreatDigest.credentialsThenNetwork }
-            if !completed.isEmpty { NotificationManager.shared.reportCredentialsThenNetwork(completed) }
+            let before = escalations
+            correlated = AuditCorrelation.correlatedIDs(files: events, network: network)
+            escalations = AuditCorrelation.escalations(files: events, network: network)
+            summarize()
+            // The upload or connection can arrive after the read it follows, so the pattern is reported when it completes.
+            let completed = events.compactMap { record -> (FileAuditRecord, AuditEscalation)? in
+                guard before[record.id] == nil, let escalation = escalations[record.id], record.date >= auditStartedAt else { return nil }
+                return (record, escalation)
+            }
+            if !completed.isEmpty { NotificationManager.shared.reportCredentialEscalations(completed) }
         }
         // After the incidents are published, so a notification opens a record the page already has.
         if !newFiles.isEmpty { NotificationManager.shared.reportAudit(newFiles.filter { $0.date >= auditStartedAt }) }

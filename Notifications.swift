@@ -137,18 +137,19 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    /// Credentials the AI got to, followed by a new connection from the same AI; found once the connection arrives.
-    func reportCredentialsThenNetwork(_ records: [FileAuditRecord]) {
+    /// A secret the AI read, followed by an upload command or a connection to a new address from the same AI; found
+    /// once the command or connection arrives.
+    func reportCredentialEscalations(_ items: [(record: FileAuditRecord, escalation: AuditEscalation)]) {
         guard auditEnabled else { return }
-        let threat = AuditThreatDigest.credentialsThenNetwork
-        for record in records {
+        for (record, escalation) in items {
+            let threat = escalation.threat
             let tool = record.aiTool, key = tool + "|" + threat.title
             guard !AuditExtensionClient.shared.notificationsMuted(tool: tool, title: threat.title), lastAuditAlert[key] == nil else { continue }
             lastAuditAlert[key] = Date()
             let content = UNMutableNotificationContent()
             content.title = L10n.text("发现 AI 危险操作")
             content.subtitle = tool + " · " + L10n.text(threat.title)
-            content.body = L10n.text(threat.risk) + "\n" + record.path
+            content.body = L10n.text(threat.risk) + "\n" + L10n.format(escalation.basisTemplate, arguments: escalation.basisArguments) + "\n" + record.path
             content.sound = .default
             content.categoryIdentifier = Self.auditCategory
             content.userInfo = ["tool": tool, "threat": threat.title]
