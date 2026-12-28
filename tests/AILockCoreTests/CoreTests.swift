@@ -392,6 +392,48 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(events.filter { $0.outcome == AIBehaviorDigest.unreportedOutcome }.map(\.subject), ["/Users/u/.npmrc"])
     }
 
+    /// The matcher looks only near each event and keeps verdicts between rounds; it must still say what comparing
+    /// every call with every event says, as calls arrive, finish and disappear.
+    func testKeptVerdictsEqualComparingEverything() throws {
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        var seed: UInt64 = 7
+        func random(_ limit: Int) -> Int { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return Int((seed >> 33) % UInt64(limit)) }
+        let files = [".ssh/id_rsa", ".npmrc", ".aws/credentials", ".zshrc", "p/.env", ".ssh/Cafe\u{301}_rsa"]
+        let tools = [("Claude Code", "/Users/u/.local/bin/claude"), ("Codex", "/usr/local/bin/codex")]
+        func call(_ id: Int, at offset: Int, outcome: String) -> AgentHookRecord {
+            AgentHookRecord(id: "\(id)", date: start.addingTimeInterval(Double(offset)), provider: tools[id % 2].0, sessionID: "s", callID: "\(id)", tool: "Bash", workingDirectory: "",
+                            path: "", command: "head ~/" + files[id % files.count].precomposedStringWithCanonicalMapping.uppercased(), target: "", outcome: outcome, decision: "", reason: "")
+        }
+        var records: [FileAuditRecord] = []
+        func addRecords(_ count: Int) throws {
+            for _ in 0..<count {
+                records.append(try XCTUnwrap(FileAuditRecord(["eventID": UUID().uuidString, "kind": random(3) == 0 ? "write" : "open", "path": "/Users/u/" + files[random(files.count)],
+                    "executable": "/bin/cat", "receivedAt": start.addingTimeInterval(Double(random(9_000))).timeIntervalSince1970, "pid": 7, "attribution": "descendant",
+                    "aiRootKey": "1@2", "aiRootPID": 1, "aiRootExecutable": tools[random(2)].1])))
+            }
+        }
+        var calls = (0..<40).map { call($0, at: random(9_000), outcome: $0 % 3 == 0 ? "执行中" : "已完成") }
+        // Exactly at the edges of a call's time.
+        for (offset, outcome) in [(600, "已完成"), (-5, "已完成"), (-600, "执行中"), (5, "执行中")] { calls.append(call(calls.count, at: 4_000 + offset, outcome: outcome)) }
+        try addRecords(200)
+        let matcher = AIBehaviorMatcher(), reporting: Set = ["Claude Code", "Codex"]
+        var explained = 0
+        for round in 0..<25 {
+            let found = matcher.unreported(records, calls: calls, reporting: reporting, muted: { _, _ in false }).map(\.id)
+            let expected = records.filter { record in
+                record.threat != nil && AIBehaviorDigest.event(audit: record) == nil && !calls.contains { AIBehaviorDigest.explains($0, record) }
+            }.map { "unreported:" + $0.id.uuidString }
+            XCTAssertEqual(found, expected, "round \(round)")
+            explained += records.count - expected.count
+            let index = random(calls.count), id = Int(calls[index].id)!
+            calls[index] = call(id, at: random(9_000), outcome: "已完成")
+            calls.remove(at: random(calls.count))
+            calls.append(call(100 + round, at: random(9_000), outcome: "执行中"))
+            try addRecords(5)
+        }
+        XCTAssertGreaterThan(explained, 100, "Some events must be accounted for, or nothing was compared")
+    }
+
     func testActionsGroupUnderTheInstructionThatLedToThem() throws {
         let lines = [
             #"{"type":"user","message":{"role":"user","content":"把 README 翻译成英文"},"timestamp":"2026-12-26T01:00:00.000Z","sessionId":"s1","cwd":"/Users/u/p"}"#,

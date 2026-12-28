@@ -1691,12 +1691,12 @@ final class AIBehaviorLog: ObservableObject {
     private let promptQueue = DispatchQueue(label: "com.laogu.ailock.agent-prompts")
     private let promptReader = AgentPromptReader()
 
-    private var day = Calendar.current.startOfDay(for: Date())
-    private var rows: [String: AgentHookRecord] = [:]
-    private var classified: [String: (signature: String, effects: [AIBehaviorClassifier.Effect])] = [:]
-    private var watermark = Date.distantPast
-    private var auditMark = ""
-    private var dirty = true
+    /// The digest is worked out on its own queue; the main thread only hands over the inputs and shows the result.
+    private let queue = DispatchQueue(label: "com.laogu.ailock.ai-behavior", qos: .utility)
+    private let digest = Digest()
+    private var working = false
+    private var requested = 0
+    private var shown = 0
     private var users = Set<String>()
     private var timer: Timer?
 
@@ -1716,47 +1716,99 @@ final class AIBehaviorLog: ObservableObject {
         timer = nil
     }
 
-    func refresh() {
-        let today = Calendar.current.startOfDay(for: Date())
-        if today != day { day = today; rows = [:]; classified = [:]; watermark = .distantPast; dirty = true }
-        for row in AgentHookHistory.records(after: max(watermark, day)) {
-            rows[row.id] = row
-            watermark = max(watermark, row.date)
-            dirty = true
-        }
-        let audit = AuditExtensionClient.shared.events
-        let mark = "\(audit.count)|\(audit.first?.id.uuidString ?? "")|\(audit.last?.id.uuidString ?? "")"
-        if mark != auditMark { auditMark = mark; dirty = true }
+    /// `wait` is for a caller that needs today's rows before it can lay itself out.
+    func refresh(wait: Bool = false) {
         if readsPrompts { refreshPrompts() }
+        // One round at a time: a slow one must not queue up others behind it.
+        guard wait || !working else { return }
+        let client = AuditExtensionClient.shared
+        let muted = Set(client.alwaysAllowed.filter(\.rule.isEmpty).map { $0.tool + "\u{1f}" + $0.title })
         // A call still waiting for its "after" report turns into "not completed" with time alone.
-        guard dirty || events.contains(where: { $0.outcome == "进行中" }) else { return }
-        dirty = false
-        let now = Date()
-        var hook: [AIBehaviorEvent] = []
-        let paired = AIBehaviorDigest.pairedCalls(Array(rows.values))
-        for call in paired {
-            let signature = [call.tool, call.path, call.command, call.target].joined(separator: "\u{1f}")
-            let effects: [AIBehaviorClassifier.Effect]
-            if let cached = classified[call.id], cached.signature == signature {
-                effects = cached.effects
-            } else {
-                effects = AIBehaviorDigest.effects(of: call)
-                classified[call.id] = (signature, effects)
-            }
-            hook += AIBehaviorDigest.events(for: call, effects: effects, now: now)
+        let input = Digest.Input(audit: client.events, reporting: Self.reporting, muted: muted,
+                                 pending: events.contains { $0.outcome == "进行中" })
+        requested += 1
+        let request = requested
+        if wait {
+            let found = queue.sync { digest.update(input) }
+            show(found, request: request)
+            return
         }
-        let todays = audit.filter { $0.isAI && $0.date >= today }
-        let unreported = AIBehaviorDigest.unreported(todays, calls: paired, reporting: Self.reporting,
-                                                     muted: AuditExtensionClient.shared.notificationsMuted)
-        let merged = AIBehaviorDigest.merge(hook: hook, audit: todays.compactMap(AIBehaviorDigest.event(audit:)) + unreported)
-        if merged != events { events = merged }
+        working = true
+        queue.async { [weak self, digest] in
+            let found = digest.update(input)
+            DispatchQueue.main.async {
+                self?.working = false
+                self?.show(found, request: request)
+            }
+        }
+    }
+
+    private func show(_ found: [AIBehaviorEvent]?, request: Int) {
+        // A round overtaken by one that waited is out of date.
+        guard request > shown else { return }
+        shown = request
+        if let found, found != events { events = found }
+    }
+
+    /// Everything kept between rounds. Touched on `queue` only.
+    private final class Digest {
+        struct Input {
+            let audit: [FileAuditRecord]
+            let reporting: Set<String>
+            let muted: Set<String>
+            let pending: Bool
+        }
+        private var day = Calendar.current.startOfDay(for: Date())
+        private var rows: [String: AgentHookRecord] = [:]
+        private var classified: [String: (signature: String, effects: [AIBehaviorClassifier.Effect])] = [:]
+        private var matcher = AIBehaviorMatcher()
+        private var watermark = Date.distantPast
+        private var auditMark = ""
+        private var dirty = true
+
+        func reset() {
+            rows = [:]; classified = [:]; matcher = AIBehaviorMatcher(); watermark = .distantPast; dirty = true
+        }
+
+        /// Nil when nothing changed since the last round.
+        func update(_ input: Input) -> [AIBehaviorEvent]? {
+            let today = Calendar.current.startOfDay(for: Date())
+            if today != day { day = today; reset() }
+            for row in AgentHookHistory.records(after: max(watermark, day)) {
+                rows[row.id] = row
+                watermark = max(watermark, row.date)
+                dirty = true
+            }
+            let audit = input.audit
+            let mark = "\(audit.count)|\(audit.first?.id.uuidString ?? "")|\(audit.last?.id.uuidString ?? "")"
+            if mark != auditMark { auditMark = mark; dirty = true }
+            guard dirty || input.pending else { return nil }
+            dirty = false
+            let now = Date()
+            var hook: [AIBehaviorEvent] = []
+            let paired = AIBehaviorDigest.pairedCalls(Array(rows.values))
+            for call in paired {
+                let signature = [call.tool, call.path, call.command, call.target].joined(separator: "\u{1f}")
+                let effects: [AIBehaviorClassifier.Effect]
+                if let cached = classified[call.id], cached.signature == signature {
+                    effects = cached.effects
+                } else {
+                    effects = AIBehaviorDigest.effects(of: call)
+                    classified[call.id] = (signature, effects)
+                }
+                hook += AIBehaviorDigest.events(for: call, effects: effects, now: now)
+            }
+            let todays = audit.filter { $0.isAI && $0.date >= today }
+            let unreported = matcher.unreported(todays, calls: paired, reporting: input.reporting) { input.muted.contains($0 + "\u{1f}" + $1) }
+            return AIBehaviorDigest.merge(hook: hook, audit: todays.compactMap(AIBehaviorDigest.event(audit:)) + unreported)
+        }
     }
 
     /// Tools whose calls reach the history, so that a system event none of their calls accounts for stands out.
     static var reporting: Set<String> { Set(AgentHookProvider.allCases.filter(AgentHookManager.shared.isConnected).map(\.rawValue)) }
 
     private func refreshPrompts() {
-        let since = day
+        let since = Calendar.current.startOfDay(for: Date())
         promptQueue.async { [weak self, promptReader] in
             let found = promptReader.prompts(since: since)
             DispatchQueue.main.async { if let self, self.prompts != found { self.prompts = found } }
@@ -1765,8 +1817,8 @@ final class AIBehaviorLog: ObservableObject {
 
     func clearHistory() {
         AgentHookHistory.clear()
-        rows = [:]; classified = [:]; watermark = .distantPast; dirty = true
-        refresh()
+        queue.sync { digest.reset() }
+        refresh(wait: true)
     }
 
     /// A past period, read once off the main thread.

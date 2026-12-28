@@ -2823,35 +2823,169 @@ enum AIBehaviorDigest {
     /// Whether a hook call accounts for a system event: the same tool, around the time the call ran, and the call
     /// names the file or program. An install script reading ~/.npmrc during `npm install` is not accounted for.
     static func explains(_ call: AgentHookRecord, _ record: FileAuditRecord) -> Bool {
-        guard call.provider == record.aiTool else { return false }
-        // A finished call carries the time of its "after" report; one still running, the time it started.
-        let window = call.outcome == "执行中" ? call.date.addingTimeInterval(-5)...call.date.addingTimeInterval(staleAfter)
-                                              : call.date.addingTimeInterval(-staleAfter)...call.date.addingTimeInterval(5)
-        guard window.contains(record.date) else { return false }
-        let named = [call.path, call.command, call.target].joined(separator: "\n").lowercased()
-        let names = [record.path, record.destination ?? "", record.executable].map { URL(fileURLWithPath: $0).lastPathComponent.lowercased() }
-        return names.contains { $0.count > 1 && named.contains($0) }
+        call.provider == record.aiTool && AIBehaviorMatcher.Call(call).explains(date: record.date, names: AIBehaviorMatcher.names(of: record))
     }
 
     /// Risky actions the system saw from AI tools that report through hooks, which no call of theirs accounts for.
     /// Uploads and downloads are shown already; `muted` holds what the user asked not to hear about again.
     static func unreported(_ records: [FileAuditRecord], calls: [AgentHookRecord], reporting: Set<String>,
                            muted: (_ tool: String, _ title: String) -> Bool = { _, _ in false }) -> [AIBehaviorEvent] {
+        AIBehaviorMatcher().unreported(records, calls: calls, reporting: reporting, muted: muted)
+    }
+}
+
+/// Sets risky system events against hook calls. Thousands of each meet here every few seconds, so what a record or a
+/// call says is worked out once, only calls close in time are compared, and verdicts are kept until a call near them
+/// changes. Used from one queue at a time.
+final class AIBehaviorMatcher {
+    /// The furthest a call's report can be from an event it accounts for.
+    static let reach = AIBehaviorDigest.staleAfter
+
+    struct Call {
+        let id: String
+        let date: Date
+        let running: Bool
+        /// Everything the call names, lowercased.
+        let text: [UInt8]
+
+        init(_ call: AgentHookRecord) {
+            id = call.id; date = call.date; running = call.outcome == "执行中"
+            text = AIBehaviorMatcher.bytes([call.path, call.command, call.target].joined(separator: "\n"))
+        }
+
+        func explains(date event: Date, names: [[UInt8]]) -> Bool {
+            // A finished call carries the time of its "after" report; one still running, the time it started.
+            let window = running ? date.addingTimeInterval(-5)...date.addingTimeInterval(AIBehaviorMatcher.reach)
+                                 : date.addingTimeInterval(-AIBehaviorMatcher.reach)...date.addingTimeInterval(5)
+            return window.contains(event) && names.contains { AIBehaviorMatcher.contains(text, $0) }
+        }
+    }
+
+    private struct Entry {
+        let tool: String
+        let date: Date
+        let decision: String?
+        /// The row to show when no call accounts for the record; nil for actions that are not risky or are shown already.
+        let event: AIBehaviorEvent?
+        let names: [[UInt8]]
+        var explained: Bool?
+    }
+
+    private var known: [String: (source: AgentHookRecord, call: Call)] = [:]
+    /// Per tool, oldest first.
+    private var calls: [String: [Call]] = [:]
+    private var entries: [UUID: Entry] = [:]
+
+    func unreported(_ records: [FileAuditRecord], calls: [AgentHookRecord], reporting: Set<String>,
+                    muted: (_ tool: String, _ title: String) -> Bool) -> [AIBehaviorEvent] {
         guard !reporting.isEmpty else { return [] }
-        let byTool = Dictionary(grouping: calls, by: \.provider)
+        update(calls)
+        if entries.count > records.count * 2 + 1000 {
+            let current = Set(records.map(\.id))
+            entries = entries.filter { current.contains($0.key) }
+        }
         return records.compactMap { record in
-            guard record.isAI, reporting.contains(record.aiTool), event(audit: record) == nil, let threat = record.threat, !muted(record.aiTool, threat.title),
-                  !(byTool[record.aiTool] ?? []).contains(where: { explains($0, record) }) else { return nil }
-            let kind: AIBehaviorKind
-            switch record.kind == "auth" ? record.action ?? "" : record.kind {
-            case "exec", "exec-downloaded": kind = .command
-            case "unlink": kind = .delete
-            case let change where AuditPathRules.modificationKinds.contains(change) || record.operation == "修改后关闭": kind = .modify
-            default: kind = .read
+            guard record.isAI else { return nil }
+            var entry: Entry
+            if let cached = entries[record.id], cached.decision == record.decision {
+                entry = cached
+            } else {
+                entry = Self.entry(for: record)
+                entries[record.id] = entry
             }
-            return AIBehaviorEvent(id: "unreported:" + record.id.uuidString, date: record.date, tool: record.aiTool, kind: kind, subject: record.path,
-                                   detail: threat.title, command: record.executable, workingDirectory: record.processMetadata["cwd"] ?? "",
-                                   outcome: unreportedOutcome, source: .audit)
+            guard let event = entry.event, reporting.contains(entry.tool), !muted(entry.tool, event.detail) else { return nil }
+            if entry.explained == nil {
+                entry.explained = isExplained(entry)
+                entries[record.id] = entry
+            }
+            return entry.explained == true ? nil : event
+        }
+    }
+
+    /// Takes over the current calls and forgets the verdicts that an added, changed or removed call could alter.
+    private func update(_ current: [AgentHookRecord]) {
+        var next: [String: (source: AgentHookRecord, call: Call)] = [:]
+        next.reserveCapacity(current.count)
+        var changed: [String: [Date]] = [:]
+        for source in current {
+            let previous = known.removeValue(forKey: source.id)
+            if let previous, Self.same(previous.source, source) {
+                next[source.id] = previous
+                continue
+            }
+            if let previous { changed[previous.source.provider, default: []].append(previous.source.date) }
+            changed[source.provider, default: []].append(source.date)
+            next[source.id] = (source, Call(source))
+        }
+        for removed in known.values { changed[removed.source.provider, default: []].append(removed.source.date) }
+        known = next
+        guard !changed.isEmpty else { return }
+        for tool in changed.keys {
+            changed[tool]?.sort()
+            calls[tool] = next.values.filter { $0.source.provider == tool }.map(\.call).sorted { $0.date < $1.date }
+        }
+        for (id, entry) in entries where entry.explained != nil {
+            guard let dates = changed[entry.tool] else { continue }
+            let index = Self.firstIndex(in: dates, from: entry.date.addingTimeInterval(-Self.reach)) { $0 }
+            if index < dates.count, dates[index] <= entry.date.addingTimeInterval(Self.reach) { entries[id]?.explained = nil }
+        }
+    }
+
+    private func isExplained(_ entry: Entry) -> Bool {
+        guard let calls = calls[entry.tool] else { return false }
+        let end = entry.date.addingTimeInterval(Self.reach)
+        var index = Self.firstIndex(in: calls, from: entry.date.addingTimeInterval(-Self.reach), date: \.date)
+        while index < calls.count, calls[index].date <= end {
+            if calls[index].explains(date: entry.date, names: entry.names) { return true }
+            index += 1
+        }
+        return false
+    }
+
+    private static func same(_ a: AgentHookRecord, _ b: AgentHookRecord) -> Bool {
+        a.date == b.date && a.outcome == b.outcome && a.provider == b.provider && a.path == b.path && a.command == b.command && a.target == b.target
+    }
+
+    private static func firstIndex<T>(in sorted: [T], from date: Date, date value: (T) -> Date) -> Int {
+        var low = 0, high = sorted.count
+        while low < high {
+            let middle = (low + high) / 2
+            if value(sorted[middle]) < date { low = middle + 1 } else { high = middle }
+        }
+        return low
+    }
+
+    private static func entry(for record: FileAuditRecord) -> Entry {
+        let tool = record.aiTool
+        guard AIBehaviorDigest.event(audit: record) == nil, let threat = record.threat else {
+            return Entry(tool: tool, date: record.date, decision: record.decision, event: nil, names: [], explained: nil)
+        }
+        let kind: AIBehaviorKind
+        switch record.kind == "auth" ? record.action ?? "" : record.kind {
+        case "exec", "exec-downloaded": kind = .command
+        case "unlink": kind = .delete
+        case let change where AuditPathRules.modificationKinds.contains(change) || record.operation == "修改后关闭": kind = .modify
+        default: kind = .read
+        }
+        let event = AIBehaviorEvent(id: "unreported:" + record.id.uuidString, date: record.date, tool: tool, kind: kind, subject: record.path,
+                                    detail: threat.title, command: record.executable, workingDirectory: record.processMetadata["cwd"] ?? "",
+                                    outcome: AIBehaviorDigest.unreportedOutcome, source: .audit)
+        return Entry(tool: tool, date: record.date, decision: record.decision, event: event, names: names(of: record), explained: nil)
+    }
+
+    /// Last path components a call would mention: the file, where it went, and the program.
+    static func names(of record: FileAuditRecord) -> [[UInt8]] {
+        [record.path, record.destination ?? "", record.executable].filter { !$0.isEmpty }
+            .map { URL(fileURLWithPath: $0).lastPathComponent }.filter { $0.count > 1 }.map(bytes)
+    }
+
+    /// Lowercased and in one Unicode form, so that a byte search finds what a text search would.
+    private static func bytes(_ text: String) -> [UInt8] { Array(text.lowercased().precomposedStringWithCanonicalMapping.utf8) }
+
+    private static func contains(_ text: [UInt8], _ name: [UInt8]) -> Bool {
+        guard !name.isEmpty, name.count <= text.count else { return false }
+        return text.withUnsafeBytes { haystack in
+            name.withUnsafeBytes { memmem(haystack.baseAddress!, haystack.count, $0.baseAddress!, $0.count) != nil }
         }
     }
 }

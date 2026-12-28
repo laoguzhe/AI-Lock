@@ -158,6 +158,8 @@ final class ProcessNetworkMonitor: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.laogu.ailock.process-network")
     private let interval: Int
     private var task: Process?
+    /// Keeps nettop's standard input open: at end of file, which is what /dev/null reads as, nettop spins on more than a core.
+    private var idleInput: Pipe?
     private var parser: NetTopParser
     private var wantsRunning = false
     private var generation = 0
@@ -182,7 +184,7 @@ final class ProcessNetworkMonitor: @unchecked Sendable {
         queue.sync {
             wantsRunning = false; generation += 1
             let process = task
-            task = nil; parser = NetTopParser(isLocal: isLocal); lastDataAt = nil
+            task = nil; idleInput = nil; parser = NetTopParser(isLocal: isLocal); lastDataAt = nil
             (process?.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
             if process?.isRunning == true { process?.terminate() }
         }
@@ -207,7 +209,8 @@ final class ProcessNetworkMonitor: @unchecked Sendable {
         process.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
         // CSV with one row per socket; -n keeps nettop from resolving names.
         process.arguments = ["-x", "-n", "-L", "0", "-s", String(interval), "-J", "time,interface,state,bytes_in,bytes_out"]
-        let pipe = Pipe()
+        let input = Pipe(), pipe = Pipe()
+        process.standardInput = input
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
@@ -226,15 +229,15 @@ final class ProcessNetworkMonitor: @unchecked Sendable {
             self?.queue.async { [weak self, weak process] in
                 guard let self, self.generation == request, self.task === process else { return }
                 (process?.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
-                self.task = nil; self.parser = NetTopParser(isLocal: self.isLocal); self.lastDataAt = nil
+                self.task = nil; self.idleInput = nil; self.parser = NetTopParser(isLocal: self.isLocal); self.lastDataAt = nil
                 self.retry(request)
             }
         }
-        task = process
+        task = process; idleInput = input
         do { try process.run() }
         catch {
             pipe.fileHandleForReading.readabilityHandler = nil
-            task = nil
+            task = nil; idleInput = nil
             retry(request)
         }
     }
