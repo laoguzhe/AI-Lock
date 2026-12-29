@@ -1886,13 +1886,6 @@ extension AIBehaviorEvent {
         let stripped = Self.leadingDirectoryChange.stringByReplacingMatches(in: subject, range: range, withTemplate: "")
         return stripped.isEmpty ? subject : stripped
     }
-    /// The file name instead of the whole path, and the first line of a multi-line command, for tight rows.
-    var shortSubject: String {
-        if [.read, .modify, .delete].contains(kind), subject.hasPrefix("/"), !subject.contains(", ") {
-            return subject.split(separator: "/").last.map(String.init) ?? subject
-        }
-        return displaySubject.split(separator: "\n", omittingEmptySubsequences: true).first.map(String.init) ?? subject
-    }
     var outcomeTone: PillTone {
         switch outcome {
         case "失败": return .danger

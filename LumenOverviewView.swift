@@ -684,7 +684,7 @@ private struct OverviewUploadRow: View {
 // MARK: - AI 行为
 // ============================================================================
 
-/// 今天各类行为的次数，加最近 3 条。点类别或记录打开「全部记录 › AI 行为」；弹窗打开后高度固定，不在里面展开。
+/// 今天各类行为的次数，不列单条记录：危险操作已经在顶部。点类别或「查看全部」打开「全部记录 › AI 行为」。
 private struct AIBehaviorSection: View {
     @ObservedObject private var log = AIBehaviorLog.shared
     @ObservedObject private var hooks = AgentHookManager.shared
@@ -692,7 +692,6 @@ private struct AIBehaviorSection: View {
     var body: some View {
         let events = log.events
         let counts = Dictionary(grouping: events, by: \.kind).mapValues(\.count)
-        let recent = Array(events.prefix(3))
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(L10n.text("AI 行为"))
@@ -712,7 +711,7 @@ private struct AIBehaviorSection: View {
                 }
                 .padding(6)
                 VStack(spacing: 0) {
-                    if recent.isEmpty {
+                    if events.isEmpty {
                         Text(L10n.text(hooks.detected.contains(where: { hooks.isConnected($0) })
                                        ? "今天 AI 还没有操作" : "接入 AI 工具后，这里会记录它读写了哪些文件、运行了哪些命令"))
                             .font(.system(size: 11 * Lumen.scale))
@@ -722,26 +721,19 @@ private struct AIBehaviorSection: View {
                             .padding(.horizontal, 12)
                             .padding(.vertical, 9)
                     } else {
-                        ForEach(Array(recent.enumerated()), id: \.element.id) { index, event in
-                            BehaviorRow(event: event) { AIActivityNavigation.showBehavior(nil, focus: event.id) }
-                                .overlay(alignment: .top) { if index > 0 { divider.padding(.leading, 34) } }
-                        }
-                        if events.count > recent.count {
-                            Button { AIActivityNavigation.showBehavior(nil) } label: {
-                                HStack(spacing: 2) {
-                                    Text(L10n.format("查看全部 %{0} 条", arguments: [String(events.count)]))
-                                    Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
-                                    Spacer(minLength: 0)
-                                }
-                                .font(.system(size: 10.5 * Lumen.scale))
-                                .foregroundStyle(Lumen.Palette.textMuted)
-                                .padding(.leading, 34)
-                                .frame(height: 26)
-                                .contentShape(Rectangle())
+                        Button { AIActivityNavigation.showBehavior(nil) } label: {
+                            HStack(spacing: 2) {
+                                Text(L10n.format("查看全部 %{0} 条", arguments: [String(events.count)]))
+                                Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
+                                Spacer(minLength: 0)
                             }
-                            .buttonStyle(.plain)
-                            .overlay(alignment: .top) { divider.padding(.leading, 34) }
+                            .font(.system(size: 10.5 * Lumen.scale))
+                            .foregroundStyle(Lumen.Palette.textMuted)
+                            .padding(.horizontal, 12)
+                            .frame(height: 28)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                     }
                 }
                 .overlay(alignment: .top) { divider }
@@ -795,45 +787,6 @@ private struct BehaviorTile: View {
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .help(L10n.text("查看明细"))
-    }
-}
-
-private struct BehaviorRow: View {
-    let event: AIBehaviorEvent
-    let action: () -> Void
-    @State private var hovering = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                Image(systemName: event.kind.symbol)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(event.kind.ink)
-                    .frame(width: 16)
-                Text(event.tool)
-                    .fontWeight(.semibold)
-                    .fixedSize()
-                Text(event.shortSubject)
-                    .foregroundStyle(Lumen.Palette.textMuted)
-                    .truncationMode(.middle)
-                Spacer(minLength: 4)
-                if !event.outcome.isEmpty { Pill(event.outcome, tone: event.outcomeTone) }
-                Text(event.date.formatted(.dateTime.hour().minute().locale(Locale(identifier: L10n.isEnglish ? "en_US" : "zh_CN"))))
-                    .font(Lumen.Typo.mono(10))
-                    .foregroundStyle(Lumen.Palette.textFaint)
-                    .fixedSize()
-            }
-            .font(.system(size: 11.5 * Lumen.scale))
-            .foregroundStyle(Lumen.Palette.text)
-            .lineLimit(1)
-            .padding(.horizontal, 10)
-            .frame(height: 30)
-            .background(hovering ? Lumen.Palette.fill : .clear)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
-        .help(L10n.text(event.kind.title) + (L10n.isEnglish ? ": " : "：") + event.subject)
     }
 }
 

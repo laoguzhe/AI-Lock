@@ -31,7 +31,7 @@ Click the AI Lock icon in the menu bar. The top of the popover shows today's ver
 
 Further down, in order:
 
-- today's AI behavior: how many files were read, edited and deleted, how many commands were run, how many times software was installed, plugins were used, web pages were visited and files were downloaded or uploaded, plus the latest 3 records. Click any category to open its full log;
+- today's AI behavior: how many files were read, edited and deleted, how many commands were run, how many times software was installed, plugins were used, web pages were visited and files were downloaded or uploaded. Click any category to open its full log;
 - the status of AI Activity and Network Activity;
 - a search field;
 - CPU, memory and disk usage rings with network speeds at the bottom.
