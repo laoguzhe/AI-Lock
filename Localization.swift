@@ -366,7 +366,6 @@ enum L10n {
         "收起菜单栏图标": "Collapse menu bar icons",
         "展开菜单栏图标": "Expand menu bar icons",
         "> 左侧为收纳区；收起后显示 <，点击展开。": "Icons to the left of > are hidden when collapsed. Click < to expand them.",
-        "在首页点击菜单栏收纳图标开启或关闭，绿色小点表示已开启。": "Click the Menu Bar Organizer icon on Home to turn it on or off. A green dot indicates it is enabled.",
         "当前系统的菜单栏布局暂不支持折叠。": "The menu bar layout on this system does not support collapsing yet.",
         "按住 ⌘ 把不常用图标拖到 > 左侧，常用图标和 AI Lock 留在右侧。默认离开菜单栏 15 秒后自动收起，箭头变成 <；点击 < 展开，恢复 >。": "Hold ⌘ and drag less-used icons to the left of >. Keep frequently used icons and AI Lock on the right. By default, icons collapse after 15 seconds away from the menu bar and the arrow becomes <. Click < to expand them and restore >.",
         "展开 15 秒后自动收起": "Collapse automatically after 15 seconds",

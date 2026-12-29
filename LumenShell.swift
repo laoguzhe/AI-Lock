@@ -22,10 +22,8 @@ enum ModuleCatalog {
         ])
     ]
 
-    /// 快捷工具不进侧栏，在「设置 › 快捷工具」里配置；首页弹窗仍以开关卡片出现。
-    static let quickTools: [DashboardWindow.Module] = [.dockLock, .menuBarOrganizer]
-
-    static var all: [DashboardWindow.Module] { groups.flatMap(\.modules) + quickTools }
+    /// 首页弹窗的功能卡片。快捷工具（程序坞锁定、菜单栏收纳）只在「设置 › 快捷工具」里开关和配置。
+    static var all: [DashboardWindow.Module] { groups.flatMap(\.modules) }
 
     /// 模块的短标题（侧栏用）
     static func shortTitle(_ module: DashboardWindow.Module) -> String {

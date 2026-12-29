@@ -25,7 +25,7 @@ On first launch, AI Lock installs its audit extension automatically. Approve the
 
 ## Menu bar: the verdict at a glance
 
-<p align="center"><img src="screenshots/menubar-popover.png" alt="Menu bar popover with today's blocked and unblocked high-risk actions, today's AI behavior, feature switches and search" width="380"></p>
+<p align="center"><img src="screenshots/menubar-popover.png" alt="Menu bar popover with today's blocked and unblocked high-risk actions, today's AI behavior, feature shortcuts and search" width="380"></p>
 
 Click the AI Lock icon in the menu bar. The top of the popover shows today's verdict: how many high-risk actions were blocked and how many were not, with the matching records listed below. Click a record to jump straight to its details in AI Activity.
 
@@ -33,9 +33,8 @@ Further down, in order:
 
 - today's AI behavior: how many files were read, edited and deleted, how many commands were run, how many times software was installed, plugins were used, web pages were visited and files were downloaded or uploaded, plus the latest 3 records. Click any category to open its full log;
 - the status of AI Activity and Network Activity;
-- switches for Dock Lock and Menu Bar Organizer;
 - a search field;
-- a bottom row with CPU, memory, disk and network readings.
+- CPU, memory and disk usage rings with network speeds at the bottom.
 
 Drag the feature cards in the popover to change their order.
 

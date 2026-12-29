@@ -3,14 +3,13 @@ import SwiftUI
 
 // ============================================================================
 //  菜单栏总览弹窗
-//  按杀毒软件的思路：先给今天拦住、没拦住和数据外泄的数量，紧跟着列出对应的操作，然后是今天的 AI 行为、功能开关和搜索。
-//  资源读数只留底部一行小字，超过预警阈值时变色。
+//  按杀毒软件的思路：先给今天拦住、没拦住和数据外泄的数量，紧跟着列出对应的操作，然后是今天的 AI 行为、功能入口和搜索。
+//  底部是资源仪表，超过预警阈值时变红。快捷工具的开关只在设置里。
 // ============================================================================
 
 struct LumenOverviewView: View {
     @ObservedObject private var localizationState = LumenLanguageState.shared
     @ObservedObject private var monitoring = MonitoringService.shared
-    @ObservedObject private var organizer = MenuBarOrganizer.shared
     @ObservedObject private var badgeCenter = ModuleBadgeCenter.shared
     @ObservedObject private var audit = AuditExtensionClient.shared
     @ObservedObject private var extensions = SystemExtensionController.shared
@@ -23,7 +22,6 @@ struct LumenOverviewView: View {
     @State private var query = ""
     @State private var searchResults: [SearchResult] = []
     @State private var needsDiskAccess = false
-    @State private var dockLockEnabled = DashboardWindow.dockLockEnabled
     @State private var dragging: String?
     /// 不直接观察网络记录器：它每 2 秒更新一次速率，弹窗只关心今天的上传记录。
     @State private var aiUploads: [OverviewUpload] = []
@@ -263,9 +261,8 @@ struct LumenOverviewView: View {
                     FeatureCard(
                         module: module,
                         status: featureStatus(module),
-                        isOn: switchState(module),
                         badge: module == .files ? nil : badgeCenter.badges[module.rawValue],
-                        action: { handleTap(module) }
+                        action: { open(module) }
                     )
                     .onDrag {
                         dragging = module.rawValue
@@ -282,25 +279,6 @@ struct LumenOverviewView: View {
         }
     }
 
-    private func handleTap(_ module: DashboardWindow.Module) {
-        switch module {
-        case .dockLock:
-            dockLockEnabled = DashboardWindow.toggleDockLock()
-        case .menuBarOrganizer:
-            organizer.toggleEnabled()
-        default:
-            open(module)
-        }
-    }
-
-    private func switchState(_ module: DashboardWindow.Module) -> Bool? {
-        switch module {
-        case .dockLock: return dockLockEnabled
-        case .menuBarOrganizer: return organizer.enabled
-        default: return nil
-        }
-    }
-
     private func featureStatus(_ module: DashboardWindow.Module) -> (text: String, tone: PillTone) {
         switch module {
         case .files:
@@ -308,10 +286,6 @@ struct LumenOverviewView: View {
             return audit.protection.mode == .off ? ("防护已关闭", .caution) : ("防护中", .active)
         case .network:
             return NetworkActivityRecorder.shared.paused ? ("已暂停记录", .caution) : ("正在记录", .active)
-        case .dockLock:
-            return dockLockEnabled ? ("已开启", .active) : ("未开启", .neutral)
-        case .menuBarOrganizer:
-            return organizer.enabled ? ("已开启", .active) : ("未开启", .neutral)
         default:
             return ("", .neutral)
         }
@@ -326,10 +300,9 @@ struct LumenOverviewView: View {
         return result
     }
 
-    /// 设置已在顶栏，不再占一张卡片。
     private var featureModules: [DashboardWindow.Module] {
         let byID = Dictionary(uniqueKeysWithValues: ModuleCatalog.all.map { ($0.rawValue, $0) })
-        return orderedModuleIDs.compactMap { byID[$0] }.filter { $0 != .preferences }
+        return orderedModuleIDs.compactMap { byID[$0] }
     }
 
     // ---------------------------------------------------------------- 搜索与资源
@@ -357,7 +330,7 @@ struct LumenOverviewView: View {
             .padding(.horizontal, 10)
             .frame(height: 30)
             .lumenPanel(radius: 8)
-            resourceLine
+            resourcePanel
         }
     }
 
@@ -403,42 +376,73 @@ struct LumenOverviewView: View {
         .lumenPanel(radius: 8)
     }
 
-    private var resourceLine: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 10) {
-                metric("处理器", String(format: "%.0f%%", snapshot.cpuUsage * 100), warning: snapshot.cpuUsage * 100 >= alerts.threshold(for: .cpu))
-                metric("内存", String(format: "%.0f%%", memoryFraction * 100), warning: memoryAlert)
-                metric("磁盘", String(format: "%.0f%%", diskFraction * 100), warning: diskLow)
-                networkMetric
-                Spacer(minLength: 0)
+    private var resourcePanel: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 0) {
+                ResourceGauge(title: "处理器", fraction: snapshot.cpuUsage,
+                              warning: snapshot.cpuUsage * 100 >= alerts.threshold(for: .cpu))
+                ResourceGauge(title: "内存", fraction: memoryFraction, warning: memoryAlert,
+                              detail: usage(snapshot.memoryUsed, snapshot.memoryTotal))
+                ResourceGauge(title: "磁盘", fraction: diskFraction, warning: diskLow,
+                              detail: usage(snapshot.diskUsed, snapshot.diskTotal))
+                Rectangle().fill(Lumen.Palette.hairline).frame(width: 1, height: 44)
+                networkGauge
             }
+            .padding(.vertical, 9)
+            .lumenPanel(radius: 10)
             if let otherAlerts {
-                Text(otherAlerts).foregroundStyle(Lumen.Palette.cautionInk)
+                Text(otherAlerts)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Lumen.Palette.cautionInk)
+                    .lineLimit(1)
+                    .padding(.horizontal, 2)
             }
         }
-        .font(.system(size: 10, weight: .medium))
-        .lineLimit(1)
-        .minimumScaleFactor(0.8)
-        .padding(.horizontal, 2)
     }
 
-    private func metric(_ title: String, _ value: String, warning: Bool) -> some View {
-        HStack(spacing: 3) {
-            Text(L10n.text(title)).foregroundStyle(Lumen.Palette.textFaint)
-            Text(value).monospacedDigit().foregroundStyle(warning ? Lumen.Palette.danger : Lumen.Palette.textMuted)
-        }
+    private func usage(_ used: UInt64, _ total: UInt64) -> String {
+        UnitFormat.bytes(used) + " / " + UnitFormat.bytes(total)
     }
 
-    private var networkMetric: some View {
-        let down = UnitFormat.rateParts(Double(snapshot.networkDownload))
-        let up = UnitFormat.rateParts(Double(snapshot.networkUpload))
-        let warning = Double(max(snapshot.networkDownload, snapshot.networkUpload)) >= alerts.threshold(for: .network) * 1_000_000
-        return HStack(spacing: 3) {
-            Text(L10n.text("网络")).foregroundStyle(Lumen.Palette.textFaint)
-            Text("↓\(down.value) \(down.unit) ↑\(up.value) \(up.unit)")
-                .monospacedDigit()
-                .foregroundStyle(warning ? Lumen.Palette.danger : Lumen.Palette.textMuted)
+    private var networkGauge: some View {
+        let limit = alerts.threshold(for: .network) * 1_000_000
+        return VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 4) {
+                rateRow("arrow.down", snapshot.networkDownload, ink: Lumen.Palette.downlink, limit: limit)
+                rateRow("arrow.up", snapshot.networkUpload, ink: Lumen.Palette.uplink, limit: limit)
+            }
+            .frame(height: 42)
+            Text(L10n.text("网络"))
+                .font(.system(size: 10 * Lumen.scale))
+                .foregroundStyle(Lumen.Palette.textMuted)
+                .padding(.leading, 21)
         }
+        .frame(width: 118)
+    }
+
+    private func rateRow(_ symbol: String, _ rate: UInt64, ink: Color, limit: Double) -> some View {
+        let parts = UnitFormat.rateParts(Double(rate))
+        let color = Double(rate) >= limit ? Lumen.Palette.danger : ink
+        return HStack(spacing: 5) {
+            Image(systemName: symbol)
+                .font(.system(size: 8, weight: .bold))
+                .foregroundStyle(color)
+                .frame(width: 16, height: 16)
+                .background(color.opacity(0.12), in: Circle())
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(parts.value)
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(Double(rate) >= limit ? Lumen.Palette.danger : Lumen.Palette.text)
+                Text(parts.unit)
+                    .font(.system(size: 9))
+                    .foregroundStyle(Lumen.Palette.textFaint)
+            }
+            .lineLimit(1)
+            .fixedSize()
+            Spacer(minLength: 0)
+        }
+        .frame(width: 92)
     }
 
     /// 底部读数之外的预警（摄像头、麦克风、电池等）。
@@ -469,6 +473,51 @@ struct LumenOverviewView: View {
         let free = snapshot.diskTotal > snapshot.diskUsed ? snapshot.diskTotal - snapshot.diskUsed : 0
         guard snapshot.diskTotal > 0 else { return false }
         return Double(free) / Double(snapshot.diskTotal) * 100 <= alerts.threshold(for: .diskFreePercent)
+    }
+}
+
+// ============================================================================
+// MARK: - 资源圆环
+// ============================================================================
+
+/// 圆环表示占用比例，中间是百分比；超过预警阈值时变红。
+private struct ResourceGauge: View {
+    let title: String
+    let fraction: Double
+    let warning: Bool
+    var detail = ""
+
+    var body: some View {
+        let value = min(1, max(0, fraction))
+        let ink = warning ? Lumen.Palette.danger : Lumen.Palette.active
+        VStack(spacing: 5) {
+            ZStack {
+                Circle().stroke(Lumen.Palette.fillStrong, lineWidth: 4.5)
+                Circle()
+                    .trim(from: 0, to: value)
+                    .stroke(ink, style: StrokeStyle(lineWidth: 4.5, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                HStack(alignment: .firstTextBaseline, spacing: 0) {
+                    Text(String(format: "%.0f", value * 100))
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                    Text("%").font(.system(size: 8, weight: .medium))
+                }
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .frame(maxWidth: 28)
+                .foregroundStyle(warning ? Lumen.Palette.dangerInk : Lumen.Palette.text)
+            }
+            .frame(width: 38, height: 38)
+            .padding(2)
+            Text(L10n.text(title))
+                .font(.system(size: 10 * Lumen.scale))
+                .foregroundStyle(Lumen.Palette.textMuted)
+        }
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
+        .help(detail)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -795,8 +844,6 @@ private struct BehaviorRow: View {
 private struct FeatureCard: View {
     let module: DashboardWindow.Module
     let status: (text: String, tone: PillTone)
-    /// 非 nil 时卡片是开关，点一下切换；nil 时点一下打开对应页面。
-    let isOn: Bool?
     let badge: String?
     let action: () -> Void
 
@@ -830,16 +877,12 @@ private struct FeatureCard: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
                 Spacer(minLength: 0)
-                if let isOn {
-                    MiniSwitch(isOn: isOn)
-                } else {
-                    if let badge {
-                        MonoText(text: badge, size: 9, color: Lumen.Palette.textFaint)
-                    }
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(Lumen.Palette.textGhost)
+                if let badge {
+                    MonoText(text: badge, size: 9, color: Lumen.Palette.textFaint)
                 }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Lumen.Palette.textGhost)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 9)
@@ -850,25 +893,6 @@ private struct FeatureCard: View {
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .help(L10n.text(module.displayTitle))
-    }
-}
-
-/// 只做显示的小开关；点击由整张卡片处理，避免开关和卡片各响应一次。
-private struct MiniSwitch: View {
-    let isOn: Bool
-
-    var body: some View {
-        Capsule()
-            .fill(isOn ? Lumen.Palette.active : Lumen.Palette.hairlineHard)
-            .frame(width: 26, height: 15)
-            .overlay(alignment: isOn ? .trailing : .leading) {
-                Circle()
-                    .fill(.white)
-                    .frame(width: 11, height: 11)
-                    .shadow(color: .black.opacity(0.18), radius: 1, y: 0.5)
-                    .padding(2)
-            }
-            .animation(.easeOut(duration: 0.15), value: isOn)
     }
 }
 

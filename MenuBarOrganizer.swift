@@ -299,8 +299,6 @@ struct MenuBarOrganizerSettingsView: View {
         let _ = localizationFollowsSystem
         VStack(alignment: .leading, spacing: 16) {
             Text(L10n.text("菜单栏收纳")).font(.title2)
-            Text(L10n.text("在首页点击菜单栏收纳图标开启或关闭，绿色小点表示已开启。"))
-                .font(.callout).foregroundStyle(.secondary)
             if !MenuBarOrganizer.supportsFolding {
                 Text(L10n.text("当前系统的菜单栏布局暂不支持折叠。"))
                     .font(.callout).foregroundStyle(.secondary)
