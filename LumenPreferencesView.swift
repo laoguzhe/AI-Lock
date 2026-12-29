@@ -23,9 +23,11 @@ struct LumenPreferencesView: View {
 
     static let sectionKey = "preferences.selectedSection"
 
-    /// 设置分节直接列在主窗口侧栏里，排在 AI 安全模块之后。
+    /// 设置分节直接列在主窗口侧栏里：通用设置在最上面，其余排在 AI 安全模块之后。
+    static let leadingGroups: [(String, [String])] = [
+        ("常规", ["通用设置"])
+    ]
     static let groups: [(String, [String])] = [
-        ("常规", ["通用设置"]),
         ("监控", ["预警阈值"]),
         ("快捷工具", ["程序坞锁定", "菜单栏收纳"])
     ]
@@ -38,7 +40,7 @@ struct LumenPreferencesView: View {
 
     static func normalized(_ stored: String) -> String {
         let name = legacyNames[stored] ?? stored
-        return groups.contains { $0.1.contains(name) } ? name : "通用设置"
+        return (leadingGroups + groups).contains { $0.1.contains(name) } ? name : "通用设置"
     }
 
     static func symbol(_ section: String) -> String {

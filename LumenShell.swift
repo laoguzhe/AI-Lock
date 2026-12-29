@@ -15,7 +15,7 @@ struct ModuleGroup: Identifiable {
 
 enum ModuleCatalog {
     /// 侧栏顺序。这里同时是"模块在界面上的自然顺序"的唯一定义。
-    /// 设置不是独立模块项：它的各分节直接接在后面（见 LumenPreferencesView.groups）。
+    /// 设置不是独立模块项：通用设置排在最上面，其余分节接在后面（见 LumenPreferencesView.leadingGroups 与 groups）。
     static let groups: [ModuleGroup] = [
         ModuleGroup(id: "security", title: "AI 安全", modules: [
             .files, .network
@@ -145,6 +145,8 @@ struct LumenSidebar: View {
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 0) {
+                    settingsGroups(LumenPreferencesView.leadingGroups)
+
                     ForEach(ModuleCatalog.groups) { group in
                         groupTitle(group.title)
                         ForEach(group.modules, id: \.rawValue) { module in
@@ -160,21 +162,7 @@ struct LumenSidebar: View {
                         }
                     }
 
-                    ForEach(Array(LumenPreferencesView.groups.enumerated()), id: \.offset) { _, group in
-                        groupTitle(group.0)
-                        ForEach(group.1, id: \.self) { section in
-                            SidebarItem(
-                                title: section,
-                                symbol: LumenPreferencesView.symbol(section),
-                                help: section,
-                                selected: selection == .preferences && LumenPreferencesView.normalized(storedSection) == section,
-                                badge: nil
-                            ) {
-                                storedSection = section
-                                selection = .preferences
-                            }
-                        }
-                    }
+                    settingsGroups(LumenPreferencesView.groups)
                 }
                 .padding(.bottom, Lumen.Metrics.s4)
             }
@@ -184,6 +172,24 @@ struct LumenSidebar: View {
         .background(Lumen.Palette.rail)
         .overlay(alignment: .trailing) {
             Rectangle().fill(Lumen.Palette.hairline).frame(width: 1)
+        }
+    }
+
+    private func settingsGroups(_ groups: [(String, [String])]) -> some View {
+        ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
+            groupTitle(group.0)
+            ForEach(group.1, id: \.self) { section in
+                SidebarItem(
+                    title: section,
+                    symbol: LumenPreferencesView.symbol(section),
+                    help: section,
+                    selected: selection == .preferences && LumenPreferencesView.normalized(storedSection) == section,
+                    badge: nil
+                ) {
+                    storedSection = section
+                    selection = .preferences
+                }
+            }
         }
     }
 
