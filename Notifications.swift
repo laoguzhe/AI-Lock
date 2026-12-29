@@ -255,7 +255,8 @@ final class AuditPromptPanelController {
             id = upload.id.uuidString
             content = AnyView(NetworkUploadPromptView(prompt: upload, queued: queued, onResize: { [weak self] in self?.fit() }).id(upload.id))
         } else {
-            panel?.orderOut(nil); shownID = nil; return
+            // A hidden view would go on counting down every second for as long as the app runs.
+            panel?.orderOut(nil); panel?.contentView = nil; host = nil; shownID = nil; return
         }
         let panel = self.panel ?? Self.makePanel()
         self.panel = panel
@@ -344,11 +345,9 @@ private struct AuditPromptView: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
             }
-            Picker(L10n.text("这次的选择记住多久"), selection: $memory) {
-                Text(L10n.text("只这一次")).tag(AnswerMemory.once)
-                Text(L10n.text("本次运行")).tag(AnswerMemory.run)
-                Text(L10n.text("1 小时")).tag(AnswerMemory.hour)
-            }
+            StablePicker(L10n.text("这次的选择记住多久"), selection: $memory, options: [
+                (.once, L10n.text("只这一次")), (.run, L10n.text("本次运行")), (.hour, L10n.text("1 小时"))
+            ])
             .pickerStyle(.segmented)
             .font(Lumen.Typo.dense())
             .help(L10n.text("「本次运行」：这个 AI 这次运行期间同类操作不再询问；「1 小时」：一小时内这个 AI 的同类操作直接放行，拦截时按「本次运行」处理"))
