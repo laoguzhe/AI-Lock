@@ -25,7 +25,7 @@ On first launch, AI Lock installs its audit extension automatically. Approve the
 
 ## Menu bar: the verdict at a glance
 
-<p align="center"><img src="screenshots/menubar-popover.png" alt="Menu bar popover with today's blocked and unblocked high-risk actions, today's AI behavior, feature shortcuts and search" width="380"></p>
+<p align="center"><img src="screenshots/menubar-popover.png" alt="Menu bar popover with today's blocked and unblocked high-risk actions, today's AI behavior and feature shortcuts" width="380"></p>
 
 Click the AI Lock icon in the menu bar. The top of the popover shows today's verdict: how many high-risk actions were blocked and how many were not, with the matching records listed below. Click a record to jump straight to its details in AI Activity.
 
@@ -33,7 +33,6 @@ Further down, in order:
 
 - today's AI behavior: how many files were read, edited and deleted, how many commands were run, how many times software was installed, plugins were used, web pages were visited and files were downloaded or uploaded. Click any category to open its full log;
 - the status of AI Activity and Network Activity;
-- a search field;
 - CPU, memory and disk usage rings with network speeds at the bottom.
 
 Drag the feature cards in the popover to change their order.
@@ -44,10 +43,10 @@ Drag the feature cards in the popover to change their order.
 
 AI Activity is the first page of the main window. It gives the verdict first, then the details:
 
-- **Status banner:** whether any high-risk action went unblocked today. You can switch the protection mode right from the banner.
+- **Status banner:** whether any high-risk action went unblocked today. If protection is not running or is turned off, a button there fixes it or turns it back on.
 - **Today's counts:** risky, blocked and allowed actions today, plus the 7-day total.
 - **Running AI:** how many programs each AI tool has started and how much CPU and memory they use. Expand a tool to see which programs.
-- **AI Tool Setup Check:** reads the configuration of Claude Code, Codex, Cursor, Gemini CLI, Windsurf, OpenCode and the Claude desktop app and points out, in plain words, settings that skip every confirmation, turn approvals or the sandbox off, turn on every plug-in a project brings, hooks you added, newly added MCP plug-ins and plug-ins that download their latest version on every start. The full list of MCP plug-ins is one click away.
+- **AI Tool Setup Check:** reads the configuration of Claude Code, Codex, Cursor, Gemini CLI, Windsurf, OpenCode and the Claude desktop app and points out, in plain words, settings that skip every confirmation, turn approvals or the sandbox off, turn on every plug-in a project brings or run risky commands without confirmation, hooks you added, requests sent to an unofficial address, and keys kept in plain text (old backups included; it names the file, never the key). It also points out MCP plug-ins that are new, can reach your whole home folder, are not encrypted or download their latest version on every start. Findings of the same kind share one row that opens for details. The full list of MCP plug-ins is one click away.
 - **Trend and breakdown:**
   - 7-day trend;
   - counts by AI tool;
@@ -63,7 +62,7 @@ AI Lock sends a notification in two cases: programs an AI started are still runn
 
 The local path under Always Allowed is blurred in this screenshot.
 
-Protection applies only to AI tools and the commands they start; other programs are unaffected. There are four modes, switchable from the AI Activity overview or AI Activity › Settings:
+Protection applies only to AI tools and the commands they start; other programs are unaffected. There are four modes, switchable in AI Activity › Settings:
 
 | Mode | What happens |
 | --- | --- |
@@ -188,7 +187,7 @@ You can copy or export a report.
 
 ![Quick action bar showing Network Activity and Network Diagnostics for the “网络” (network) query](screenshots/quick-search.png)
 
-Double-press ⌘ to open it. With the quick action bar you can:
+Double-press ⌘ in any app to open it. Settings › General Settings › Quick Search shows the current shortcut and lets you record your own; you can also click the search bar there to open it. With the quick action bar you can:
 
 - search local apps, files and folders indexed by Spotlight, and AI Lock pages;
 - navigate with the keyboard; results are sorted by recent use;
@@ -197,7 +196,7 @@ Double-press ⌘ to open it. With the quick action bar you can:
 
 Ordinary search text is never executed automatically.
 
-The supplemental local index includes hidden files and folders, and the app keeps a bounded name cache for common folders. The menu bar popover has the same search field at the bottom.
+The supplemental local index includes hidden files and folders, and the app keeps a bounded name cache for common folders.
 
 ## Quick tools
 
@@ -226,13 +225,12 @@ Settings normally reload within a few seconds.
 
 Settings no longer open in a separate window; each section is listed directly in the main window sidebar:
 
-- **General:** General Settings — theme, text size, language, menu bar metrics, launch at login, plus version, update check and data locations.
-- **Monitoring:** Alert Thresholds.
-- **Quick Tools:** Dock Lock, Menu Bar Organizer.
+- **General:** General Settings — theme, text size, language, quick search and its shortcut, menu bar metrics, launch at login, and alert thresholds; the version number at the bottom right checks for updates when clicked.
+- **Quick Tools:** Dock Lock, Menu Bar Organizer, with Quit AI Lock below them.
 
 Protection mode, always-allowed actions, protection scope and AI Call Monitoring are not here; open them with Settings at the top right of the AI Activity page.
 
-Alert Thresholds has two parts:
+General Settings › Alert Thresholds has two parts:
 
 - **AI risk alerts:** one switch that sends system notifications when an AI's risky action is detected or blocked, when an AI leaves programs running after it quits, or when a program started by AI keeps the CPU busy for a long time.
 - **Resource thresholds:** CPU, memory, free disk space, network rate, battery level and temperature, with a notification when a threshold is crossed. Camera and microphone use reminders are here too, off by default.
@@ -247,7 +245,7 @@ AI Lock's records stay on your Mac and are not uploaded. Some features need your
 
 - **Audit extension (Endpoint Security):** required for AI Activity, blocking and system-wide network records. It installs on first launch; approve it in System Settings and give AI Lock Audit Extension Full Disk Access. The extension must be signed with a provisioning profile that carries the capability and embedded in the app; ordinary privacy permissions alone cannot enable it.
 - **Accessibility:** required for DockLock and some global shortcut actions.
-- **Input Monitoring:** required to open the quick action bar by double-pressing ⌘ while another app is active. macOS asks on first launch; you can also allow AI Lock under System Settings › Privacy & Security › Input Monitoring.
+- **Input Monitoring:** required to open the quick action bar with its shortcut while another app is active. macOS asks on first launch; you can also allow AI Lock under System Settings › Privacy & Security › Input Monitoring.
 - **Full Disk Access (main app):** extends file search. App and action search remain available without it.
 
 AI Lock does not present an unauthorized feature as successfully collecting data. Local records can be deleted from the relevant pages. Before enabling collection, review each feature's description and choose a scope and retention period that suit you.

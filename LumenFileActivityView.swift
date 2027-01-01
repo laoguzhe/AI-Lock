@@ -128,6 +128,11 @@ struct AIProtectionVerdict {
                                        detail: L10n.text("你不在电脑前时，AI 的这些操作按设置放行了，记录在下方（标为「超时放行」）。确认都没问题就点「知道了」。"),
                                        action: (L10n.text("知道了"), { audit.markTimeoutsReviewed() }))
         }
+        if audit.protection.mode == .observe {
+            return AIProtectionVerdict(tone: .caution, symbol: "eye.fill", title: L10n.text("只记录，不拦截"),
+                                       detail: L10n.format("AI 的危险操作只会记下来，不会询问你。今天记录了 %{0} 次，其中高危 %{1} 次没有被拦截。",
+                                                           arguments: [String(stats.today.total), String(stats.unblockedHighToday)]))
+        }
         if stats.unblockedHighToday > 0 {
             return AIProtectionVerdict(tone: .caution, symbol: "exclamationmark.shield.fill",
                                        title: L10n.format("今天有 %{0} 次高危操作没有被拦截", arguments: [String(stats.unblockedHighToday)]),
@@ -153,7 +158,6 @@ private struct AIProtectionDashboard: View {
     @State private var toolFilter: String?
     @State private var categoryFilter: AuditThreatCategory?
     @State private var visibleLimit = 20
-    @State private var confirmEnforce = false
     @State private var showingSettings = false
     @State private var hoveredDay: Date?
 
@@ -188,12 +192,6 @@ private struct AIProtectionDashboard: View {
                 .onReceive(NotificationCenter.default.publisher(for: .showAIIncident)) { _ in focusPendingIncident(proxy) }
             }
         }
-        .alert(L10n.text("开启自动拦截？"), isPresented: $confirmEnforce) {
-            Button(L10n.text("取消"), role: .cancel) {}
-            Button(L10n.text("开启自动拦截")) { setMode(.enforce) }
-        } message: {
-            Text(L10n.text("AI 以及它启动的命令（ssh、git、docker 等）访问受保护位置时会直接失败，不再询问你。如果某个 AI 工具因此无法正常工作，可以改回「询问我」。"))
-        }
         .sheet(isPresented: $showingSettings) {
             AIActivitySettingsSheet { showingSettings = false }
         }
@@ -206,12 +204,6 @@ private struct AIProtectionDashboard: View {
             Button(L10n.text("设置")) { showingSettings = true }
                 .lumenButton(.secondary, icon: "gearshape")
         }
-    }
-
-    private func setMode(_ mode: AuditProtectionMode) {
-        var settings = audit.protection
-        settings.mode = mode
-        audit.updateProtection(settings)
     }
 
     /// Opened from a record in the menu bar popover: clear filters, expand that record and bring it into view.
@@ -259,36 +251,13 @@ private struct AIProtectionDashboard: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            Spacer(minLength: Lumen.Metrics.s4)
-            modeCard
+            Spacer(minLength: 0)
         }
         .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(LinearGradient(colors: [colors.wash, colors.wash.opacity(0.2)], startPoint: .leading, endPoint: .trailing),
                     in: RoundedRectangle(cornerRadius: Lumen.Metrics.rPanel, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: Lumen.Metrics.rPanel, style: .continuous).strokeBorder(colors.ink.opacity(0.22), lineWidth: 1))
-    }
-
-    private var modeCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            MicroText("防护方式")
-            Picker("", selection: Binding(get: { audit.protection.mode }, set: { mode in
-                if mode == .enforce { confirmEnforce = true } else { setMode(mode) }
-            })) {
-                ForEach([AuditProtectionMode.ask, .enforce, .observe, .off], id: \.self) { Text(L10n.text($0.title)).tag($0) }
-            }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            .fixedSize()
-            .id(localizationState.revision)
-            Text(L10n.text(audit.protection.mode.detail))
-                .font(Lumen.Typo.caption())
-                .foregroundStyle(Lumen.Palette.textMuted)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(12)
-        .frame(width: 240, alignment: .leading)
-        .background(Lumen.Palette.raised.opacity(0.75), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     // ---------------------------------------------------------------- 今日统计
@@ -1388,7 +1357,7 @@ private struct AuditEventDetail: View {
                 .foregroundStyle(Lumen.Palette.textFaint)
                 .fixedSize(horizontal: false, vertical: true)
             if audit.protection.mode == .off || audit.protection.mode == .observe {
-                Text(L10n.text("当前未开启拦截；可在 AI 活动首页或「设置」中更改防护方式。"))
+                Text(L10n.text("当前未开启拦截；可在 AI 活动页右上角的「设置」中更改防护方式。"))
                     .font(Lumen.Typo.caption())
                     .foregroundStyle(Lumen.Palette.textFaint)
             }
@@ -2257,7 +2226,11 @@ final class AgentConfigInspector: ObservableObject {
     static let shared = AgentConfigInspector()
     @Published private(set) var findings: [AgentConfigFinding] = []
     @Published private(set) var servers: [AgentMCPServer] = []
+    /// Reading and reviewing happen here, one pass at a time.
+    private let queue = DispatchQueue(label: "ailock.agent-config", qos: .utility)
     private var files: [AgentConfigAudit.File] = []
+    /// Backups never change once written, so each is read once and only its findings are kept.
+    private var backups: [String: (stamp: String, findings: [AgentConfigFinding])] = [:]
     private static let knownKey = "agentConfig.knownMCP.v1"
     private static let sources: [(tool: String, path: String)] = [
         ("Claude Code", ".claude/settings.json"), ("Claude Code", ".claude.json"), ("Codex", ".codex/config.toml"), ("Cursor", ".cursor/mcp.json"),
@@ -2266,31 +2239,73 @@ final class AgentConfigInspector: ObservableObject {
     ]
 
     func refresh() {
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        queue.async { [weak self] in
+            guard let self else { return }
             let home = FileManager.default.homeDirectoryForCurrentUser.path
-            let files = Self.sources.compactMap { source -> AgentConfigAudit.File? in
-                let path = home + "/" + source.path
-                guard let size = (try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? Int, size <= 32 * 1024 * 1024,
-                      let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
-                return AgentConfigAudit.File(tool: source.tool, path: path, contents: text)
-            }
-            DispatchQueue.main.async { self?.files = files; self?.review() }
+            self.files = Self.sources.compactMap { Self.read(home + "/" + $0.path, tool: $0.tool, home: home) }
+            self.readBackups(home: home)
+            self.review(home: home)
         }
     }
 
     /// The servers listed now are the user's; later additions are reported again.
     func acknowledge() {
         UserDefaults.standard.set(servers.map(\.id), forKey: Self.knownKey)
-        review()
+        queue.async { [weak self] in self?.review(home: FileManager.default.homeDirectoryForCurrentUser.path) }
     }
 
-    private func review() {
-        if UserDefaults.standard.object(forKey: Self.knownKey) == nil {
-            UserDefaults.standard.set(AgentConfigAudit.review(files, knownServers: []).servers.map(\.id), forKey: Self.knownKey)
+    private static func read(_ path: String, tool: String, home: String) -> AgentConfigAudit.File? {
+        guard let size = (try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? Int, size <= 32 * 1024 * 1024,
+              let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        return AgentConfigAudit.File(tool: tool, path: path, contents: text, readableByOthers: othersCanRead(path, home: home))
+    }
+
+    /// Accounts on a Mac share the staff group, so its permission counts as well as everyone's. Each folder down from
+    /// the home folder has to let them through too.
+    private static func othersCanRead(_ path: String, home: String) -> Bool {
+        var folders: [String] = []
+        var folder = (path as NSString).deletingLastPathComponent
+        while folder.hasPrefix(home) { folders.append(folder); folder = (folder as NSString).deletingLastPathComponent }
+        func allows(_ path: String, group: Int, everyone: Int) -> Bool {
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: path), let mode = attributes[.posixPermissions] as? Int else { return false }
+            return attributes[.groupOwnerAccountID] as? Int == 20 ? mode & group != 0 : mode & everyone != 0
         }
-        let result = AgentConfigAudit.review(files, knownServers: Set(UserDefaults.standard.stringArray(forKey: Self.knownKey) ?? []))
-        if result.findings != findings { findings = result.findings }
-        if result.servers != servers { servers = result.servers }
+        return allows(path, group: 0o040, everyone: 0o004) && folders.allSatisfy { allows($0, group: 0o010, everyone: 0o001) }
+    }
+
+    /// Copies left beside a configuration file, by AI Lock, the AI tool or other software.
+    private func readBackups(home: String) {
+        var current: [String: (stamp: String, findings: [AgentConfigFinding])] = [:]
+        for source in Self.sources {
+            let path = home + "/" + source.path
+            let name = (path as NSString).lastPathComponent
+            let folders = [(path as NSString).deletingLastPathComponent] + (name == ".claude.json" ? [home + "/.claude/backups"] : [])
+            for folder in folders {
+                let entries = (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? []
+                for entry in entries where entry.hasPrefix(name + ".") && (entry.contains("bak") || entry.contains("backup")) {
+                    let copy = folder + "/" + entry
+                    guard let attributes = try? FileManager.default.attributesOfItem(atPath: copy) else { continue }
+                    let open = Self.othersCanRead(copy, home: home)
+                    let stamp = "\(attributes[.size] ?? 0)|\((attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)|\(open)"
+                    if let known = backups[copy], known.stamp == stamp { current[copy] = known; continue }
+                    let file = Self.read(copy, tool: source.tool, home: home)
+                    current[copy] = (stamp, file.map { AgentConfigAudit.secretFindings($0, backup: true, home: home) } ?? [])
+                }
+            }
+        }
+        backups = current
+    }
+
+    private func review(home: String) {
+        if UserDefaults.standard.object(forKey: Self.knownKey) == nil {
+            UserDefaults.standard.set(AgentConfigAudit.review(files, knownServers: [], home: home).servers.map(\.id), forKey: Self.knownKey)
+        }
+        let result = AgentConfigAudit.review(files, knownServers: Set(UserDefaults.standard.stringArray(forKey: Self.knownKey) ?? []), home: home)
+        let found = (result.findings + backups.values.flatMap(\.findings)).sorted { $0.level == $1.level ? $0.id < $1.id : $0.level > $1.level }
+        DispatchQueue.main.async {
+            if found != self.findings { self.findings = found }
+            if result.servers != self.servers { self.servers = result.servers }
+        }
     }
 }
 
@@ -2298,16 +2313,17 @@ final class AgentConfigInspector: ObservableObject {
 struct AgentConfigPanel: View {
     @ObservedObject private var inspector = AgentConfigInspector.shared
     @State private var showServers = false
+    @State private var expanded: Set<String> = []
     private let tick = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
 
     var body: some View {
         LumenPanel("AI 工具配置体检", code: "CONFIG") {
             VStack(alignment: .leading, spacing: 8) {
                 if inspector.findings.isEmpty {
-                    Text(L10n.text("没有发现放宽审批、关掉沙箱或新增插件的设置。"))
+                    Text(L10n.text("没有发现需要注意的设置。"))
                         .font(Lumen.Typo.dense()).foregroundStyle(Lumen.Palette.textMuted)
                 } else {
-                    ForEach(inspector.findings) { finding in row(finding) }
+                    ForEach(AgentConfigGroup.groups(inspector.findings)) { group in row(group) }
                 }
                 HStack(spacing: 8) {
                     Button(L10n.format(showServers ? "收起 MCP 插件清单" : "查看 MCP 插件清单（%{0} 个）", arguments: [String(inspector.servers.count)])) { showServers.toggle() }
@@ -2326,7 +2342,7 @@ struct AgentConfigPanel: View {
                             HStack(alignment: .firstTextBaseline, spacing: 8) {
                                 Text(server.tool).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint).frame(width: 90, alignment: .leading)
                                 Text(server.name).font(Lumen.Typo.dense()).foregroundStyle(Lumen.Palette.text).frame(width: 140, alignment: .leading).lineLimit(1)
-                                Text(server.launch).font(Lumen.Typo.mono(10.5)).foregroundStyle(Lumen.Palette.textMuted).lineLimit(1).truncationMode(.middle)
+                                Text(server.shown).font(Lumen.Typo.mono(10.5)).foregroundStyle(Lumen.Palette.textMuted).lineLimit(1).truncationMode(.middle)
                                     .textSelection(.enabled)
                             }
                         }
@@ -2340,15 +2356,41 @@ struct AgentConfigPanel: View {
         .onReceive(tick) { _ in inspector.refresh() }
     }
 
-    private func row(_ finding: AgentConfigFinding) -> some View {
+    private func row(_ group: AgentConfigGroup) -> some View {
+        let finding = group.findings[0]
         let tone: (symbol: String, ink: Color) = finding.level == .danger ? ("exclamationmark.octagon.fill", Lumen.Palette.danger)
             : finding.level == .caution ? ("exclamationmark.triangle.fill", Lumen.Palette.cautionInk) : ("info.circle", Lumen.Palette.textFaint)
+        let count = group.findings.count
+        let open = expanded.contains(group.id)
         return HStack(alignment: .top, spacing: 10) {
             Image(systemName: tone.symbol).font(.system(size: 12, weight: .semibold)).foregroundStyle(tone.ink).frame(width: 16)
             VStack(alignment: .leading, spacing: 2) {
-                Text(finding.tool + " · " + L10n.text(finding.title)).font(.system(size: 12.5 * Lumen.scale, weight: .semibold)).foregroundStyle(Lumen.Palette.text)
-                Text(finding.subject).font(Lumen.Typo.mono(10.5)).foregroundStyle(Lumen.Palette.textMuted).lineLimit(3).truncationMode(.middle).textSelection(.enabled)
+                Text(group.tools.joined(separator: L10n.isEnglish ? ", " : "、") + " · " + L10n.text(finding.title))
+                    .font(.system(size: 12.5 * Lumen.scale, weight: .semibold)).foregroundStyle(Lumen.Palette.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                if count == 1 {
+                    Text(finding.subject).font(Lumen.Typo.mono(10.5)).foregroundStyle(Lumen.Palette.textMuted).lineLimit(3).truncationMode(.middle).textSelection(.enabled)
+                }
                 Text(L10n.text(finding.detail)).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint).fixedSize(horizontal: false, vertical: true)
+                if count > 1 {
+                    Button(L10n.format(open ? "收起明细" : "查看明细（%{0} 项）", arguments: [String(count)])) {
+                        if open { expanded.remove(group.id) } else { expanded.insert(group.id) }
+                    }
+                    .lumenButton(.plain, compact: true)
+                    if open {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(group.findings) { item in
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Text(item.tool).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint).frame(width: 90, alignment: .leading)
+                                    Text(item.subject).font(Lumen.Typo.mono(10.5)).foregroundStyle(Lumen.Palette.textMuted).lineLimit(3).truncationMode(.middle)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                        }
+                        .padding(10)
+                        .background(Lumen.Palette.sunken, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
             }
         }
     }

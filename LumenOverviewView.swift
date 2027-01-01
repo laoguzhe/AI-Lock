@@ -3,8 +3,8 @@ import SwiftUI
 
 // ============================================================================
 //  菜单栏总览弹窗
-//  按杀毒软件的思路：先给今天拦住、没拦住和数据外泄的数量，紧跟着列出对应的操作，然后是今天的 AI 行为、功能入口和搜索。
-//  底部是资源仪表，超过预警阈值时变红。快捷工具的开关只在设置里。
+//  按杀毒软件的思路：先给今天拦住、没拦住和数据外泄的数量，紧跟着列出对应的操作，然后是今天的 AI 行为、功能入口。
+//  底部是资源仪表，超过预警阈值时变红。快速搜索和快捷工具的开关只在设置里。
 // ============================================================================
 
 struct LumenOverviewView: View {
@@ -19,15 +19,11 @@ struct LumenOverviewView: View {
     @AppStorage("overview.followSystemLanguage") private var followSystemLanguage = true
     @AppStorage("appearance.mode") private var appearanceMode = "system"
 
-    @State private var query = ""
-    @State private var searchResults: [SearchResult] = []
-    @State private var needsDiskAccess = false
     @State private var dragging: String?
     /// 不直接观察网络记录器：它每 2 秒更新一次速率，弹窗只关心今天的上传记录。
     @State private var aiUploads: [OverviewUpload] = []
 
     private var snapshot: SystemSnapshot { monitoring.snapshot }
-    private let search = QuickSearch.shared
     private let alerts = ResourceAlerts()
 
     var body: some View {
@@ -50,7 +46,7 @@ struct LumenOverviewView: View {
             VStack(alignment: .leading, spacing: 12) {
                 AIBehaviorSection()
                 if !featureModules.isEmpty { featureSection }
-                footer
+                resourcePanel
             }
             .padding(.horizontal, 14)
             .padding(.top, 12)
@@ -305,76 +301,7 @@ struct LumenOverviewView: View {
         return orderedModuleIDs.compactMap { byID[$0] }
     }
 
-    // ---------------------------------------------------------------- 搜索与资源
-
-    private var footer: some View {
-        VStack(spacing: 8) {
-            if !query.isEmpty { searchResultsSection }
-            HStack(spacing: 7) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Lumen.Palette.textFaint)
-                TextField(L10n.text("搜索应用、文件或快捷操作"), text: $query)
-                    .textFieldStyle(.plain)
-                    .font(Lumen.Typo.dense())
-                    .onChange(of: query) { _, value in
-                        search.search(value) { results in
-                            searchResults = results
-                            needsDiskAccess = search.requiresFullDiskAccess
-                        }
-                    }
-                    .onSubmit {
-                        if let first = searchResults.first { search.open(first); query = ""; searchResults = [] }
-                    }
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 30)
-            .lumenPanel(radius: 8)
-            resourcePanel
-        }
-    }
-
-    private var searchResultsSection: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            if needsDiskAccess {
-                Button(action: SearchDiskAccess.openSettings) {
-                    Label(L10n.text("文件访问被系统拦截，点此授权"), systemImage: "externaldrive.badge.exclamationmark")
-                        .font(Lumen.Typo.caption())
-                        .foregroundStyle(Lumen.Palette.cautionInk)
-                }
-                .buttonStyle(.plain)
-                .padding(.horizontal, 4)
-                .padding(.vertical, 3)
-            }
-            ForEach(searchResults.prefix(5)) { result in
-                Button {
-                    search.open(result)
-                    search.cancel()
-                    query = ""
-                    searchResults = []
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(nsImage: result.icon)
-                            .resizable().scaledToFit().frame(width: 20, height: 20)
-                        Text(L10n.text(result.title))
-                            .font(Lumen.Typo.dense())
-                            .foregroundStyle(Lumen.Palette.text)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        Text(L10n.text(result.typeLabel))
-                            .font(Lumen.Typo.caption())
-                            .foregroundStyle(Lumen.Palette.textFaint)
-                    }
-                    .padding(.horizontal, 8)
-                    .frame(height: 28)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(4)
-        .lumenPanel(radius: 8)
-    }
+    // ---------------------------------------------------------------- 资源
 
     private var resourcePanel: some View {
         VStack(alignment: .leading, spacing: 6) {

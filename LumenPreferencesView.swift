@@ -28,13 +28,11 @@ struct LumenPreferencesView: View {
         ("常规", ["通用设置"])
     ]
     static let groups: [(String, [String])] = [
-        ("监控", ["预警阈值"]),
         ("快捷工具", ["程序坞锁定", "菜单栏收纳"])
     ]
 
     /// 旧版本写入的分节名到这里统一归一，避免升级后落到空白页；已删除的分节回落到通用设置。
     private static let legacyNames: [String: String] = [
-        "监控预警": "预警阈值",
         "DockLock": "程序坞锁定"
     ]
 
@@ -45,7 +43,6 @@ struct LumenPreferencesView: View {
 
     static func symbol(_ section: String) -> String {
         switch section {
-        case "预警阈值": return "bell.badge"
         case "程序坞锁定": return "dock.rectangle"
         case "菜单栏收纳": return "menubar.rectangle"
         default: return "gearshape"
@@ -76,7 +73,6 @@ struct LumenPreferencesView: View {
     @ViewBuilder
     private var sectionContent: some View {
         switch selection {
-        case "预警阈值": thresholdsSection
         case "程序坞锁定": dockLockSection
         case "菜单栏收纳": menuBarSection
         default: generalSection
@@ -99,7 +95,7 @@ struct LumenPreferencesView: View {
 
     private var generalSection: some View {
         VStack(alignment: .leading, spacing: 0) {
-            sectionTitle("通用设置", "外观、语言、开机启动与版本信息。改动立即生效，无需重启。")
+            sectionTitle("通用设置", "外观、语言、快速搜索、开机启动、预警阈值与版本信息。阈值改完要点「保存阈值」，其他改动立即生效。")
 
             LumenPanel("外观", code: "APPEARANCE") {
                 VStack(spacing: 0) {
@@ -148,6 +144,9 @@ struct LumenPreferencesView: View {
                 }
             }
 
+            QuickSearchSettings()
+                .padding(.top, Lumen.Metrics.s3)
+
             LumenPanel("菜单栏指标", code: "STATUS") {
                 HStack(spacing: Lumen.Metrics.s5) {
                     statusMetric("cpu", title: "CPU", symbol: "cpu")
@@ -174,52 +173,29 @@ struct LumenPreferencesView: View {
                     .padding(.top, Lumen.Metrics.s2)
             }
 
-            LumenPanel("关于", code: "VERSION") {
-                VStack(alignment: .leading, spacing: 3) {
-                    DetailPair(key: "名称", value: "AI Lock")
-                    DetailPair(key: "版本", value: version, mono: true)
-                    DetailPair(key: "系统", value: ProcessInfo.processInfo.operatingSystemVersionString)
-                }
-            }
-            .padding(.top, Lumen.Metrics.s3)
-
-            Button(L10n.text("检查更新")) {
-                UpdateService.shared.checkForUpdate(showUpToDate: true)
-            }
-            .lumenButton(.secondary, icon: "arrow.clockwise")
-            .padding(.top, Lumen.Metrics.s3)
-
-            LumenPanel("数据位置", code: "STORAGE") {
-                VStack(alignment: .leading, spacing: 3) {
-                    DetailPair(key: "应用日志", value: "~/Library/Logs/AILock.log", mono: true)
-                    DetailPair(key: "Agent Hooks", value: "agent-hook-history.sqlite3", mono: true)
-                }
-            }
-            .padding(.top, Lumen.Metrics.s3)
-
-            NoticeBar(level: .info,
-                      text: "文件活动与 Agent Hooks 数据均保存在本机。删除可在对应模块中操作。")
+            LumenAlertsThresholdsView()
                 .padding(.top, Lumen.Metrics.s3)
 
             HStack(spacing: Lumen.Metrics.s3) {
-                Button(L10n.text("打开日志目录")) {
-                    NSWorkspace.shared.open(URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Logs"))
-                }
-                .lumenButton(.secondary, icon: "folder")
-
                 Button(L10n.text("查看项目主页")) {
                     if let url = URL(string: "https://github.com/laoguzhe/AI-Lock") {
                         NSWorkspace.shared.open(url)
                     }
                 }
                 .lumenButton(.secondary, icon: "link")
-            }
-            .padding(.top, Lumen.Metrics.s3)
 
-            HStack {
                 Spacer()
-                Button(L10n.text("退出 AI Lock")) { NSApplication.shared.terminate(nil) }
-                    .lumenButton(.danger, icon: "power")
+
+                // 版本号本身就是「检查更新」入口。
+                Button {
+                    UpdateService.shared.checkForUpdate(showUpToDate: true)
+                } label: {
+                    MonoText(text: "AI Lock \(version)", size: 12, color: Lumen.Palette.textFaint)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(L10n.text("检查更新"))
+                .accessibilityHint(L10n.text("检查更新"))
             }
             .padding(.top, Lumen.Metrics.s4)
         }
@@ -298,12 +274,6 @@ struct LumenPreferencesView: View {
         }
     }
 
-    // ---------------------------------------------------------------- 阈值
-
-    private var thresholdsSection: some View {
-        LumenAlertsThresholdsView()
-    }
-
     // ---------------------------------------------------------------- 快捷工具
 
     private var dockLockSection: some View {
@@ -324,6 +294,155 @@ struct LumenPreferencesView: View {
         let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—"
         return "\(short) (\(build))"
+    }
+}
+
+// ============================================================================
+// MARK: - 快速搜索（通用设置）
+// ============================================================================
+
+private struct QuickSearchSettings: View {
+    @StateObject private var recorder = QuickSearchShortcutRecorder()
+    @State private var hasAccess = DashboardWindow.hasInputMonitoringAccess
+
+    var body: some View {
+        LumenPanel("快速搜索", code: "SEARCH") {
+            VStack(alignment: .leading, spacing: 0) {
+                searchBar
+                SettingRow("全局快捷键", detail: recorder.recording
+                           ? (recorder.needsModifier ? "需要同时按住 ⌘、⌥ 或 ⌃，Esc 取消" : "请按下快捷键组合，Esc 取消")
+                           : "在任何应用里按下，都会弹出快速搜索") {
+                    HStack(spacing: Lumen.Metrics.s2) {
+                        Button(L10n.text(recorder.recording ? "正在录制…" : "录制快捷键")) {
+                            if recorder.recording { recorder.stop() } else { recorder.start() }
+                        }
+                        .lumenButton(recorder.recording ? .primary : .secondary, compact: true)
+                        if recorder.isCustom {
+                            Button(L10n.text("恢复为双击 ⌘")) { recorder.reset() }
+                                .lumenButton(.secondary, compact: true)
+                        }
+                    }
+                }
+                if !hasAccess {
+                    NoticeBar(level: .caution, text: "还没有「输入监控」权限，快捷键在其他应用里不起作用。")
+                        .padding(.top, Lumen.Metrics.s3)
+                    Button(L10n.text("打开输入监控设置")) { DashboardWindow.openInputMonitoringSettings() }
+                        .lumenButton(.primary, icon: "lock.open", compact: true)
+                        .padding(.top, Lumen.Metrics.s2)
+                }
+            }
+        }
+        .onAppear { hasAccess = DashboardWindow.hasInputMonitoringAccess }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            hasAccess = DashboardWindow.hasInputMonitoringAccess
+        }
+        .onDisappear { recorder.stop() }
+    }
+
+    /// 外观是搜索条，点一下打开和快捷键相同的全局快速搜索。
+    private var searchBar: some View {
+        Button {
+            recorder.stop()
+            DashboardWindow.openLauncher()
+        } label: {
+            HStack(spacing: Lumen.Metrics.s2) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Lumen.Palette.textFaint)
+                Text(L10n.text("搜索应用、文件或快捷操作"))
+                    .font(Lumen.Typo.body())
+                    .foregroundStyle(Lumen.Palette.textFaint)
+                Spacer(minLength: Lumen.Metrics.s2)
+                if !recorder.isCustom {
+                    Text(L10n.text("连按两次"))
+                        .font(Lumen.Typo.caption())
+                        .foregroundStyle(Lumen.Palette.textFaint)
+                }
+                HStack(spacing: 4) {
+                    ForEach(Array(recorder.keys.enumerated()), id: \.offset) { _, key in
+                        Text(key)
+                            .font(.system(size: 12 * Lumen.scale, weight: .medium))
+                            .foregroundStyle(Lumen.Palette.text)
+                            .padding(.horizontal, 6)
+                            .frame(minWidth: 24, minHeight: 22)
+                            .background(Lumen.Palette.raised, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .strokeBorder(Lumen.Palette.hairline, lineWidth: 1))
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: 38)
+            .background(Lumen.Palette.sunken, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(Lumen.Palette.hairline, lineWidth: 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(L10n.text("打开快速搜索"))
+    }
+}
+
+/// 用本地事件监听录制，⌘ 组合键也能录到，不会先被菜单或窗口拿走。
+@MainActor
+private final class QuickSearchShortcutRecorder: ObservableObject {
+    @Published private(set) var recording = false
+    @Published private(set) var needsModifier = false
+    @Published private(set) var isCustom = DashboardWindow.hasCustomQuickActionShortcut
+
+    private var monitor: Any?
+    private var resignObserver: NSObjectProtocol?
+
+    var keys: [String] { DashboardWindow.quickActionShortcutKeys }
+
+    func start() {
+        guard !recording else { return }
+        recording = true
+        needsModifier = false
+        DashboardWindow.isRecordingQuickActionShortcut = true
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            self.capture(event)
+            return nil
+        }
+        // 切到别的窗口或应用就放弃录制，否则快捷键会一直停用。
+        resignObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.stop() }
+        }
+    }
+
+    func stop() {
+        guard recording else { return }
+        recording = false
+        needsModifier = false
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
+        monitor = nil
+        resignObserver = nil
+        // 等这次按键处理完再恢复，避免刚录好的组合立刻触发一次。
+        DispatchQueue.main.async { DashboardWindow.isRecordingQuickActionShortcut = false }
+    }
+
+    func reset() {
+        stop()
+        DashboardWindow.resetQuickActionShortcut()
+        isCustom = false
+    }
+
+    private func capture(_ event: NSEvent) {
+        guard !event.isARepeat else { return }
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if event.keyCode == 53, modifiers.isEmpty { return stop() } // Esc
+        // 只按 Shift 会和正常打字冲突。
+        guard !modifiers.isDisjoint(with: [.command, .option, .control]) else {
+            needsModifier = true
+            return
+        }
+        DashboardWindow.saveQuickActionShortcut(keyCode: event.keyCode, modifiers: modifiers)
+        isCustom = true
+        stop()
     }
 }
 
@@ -508,7 +627,7 @@ struct LumenAIAuditSettingsView: View {
 }
 
 // ============================================================================
-// MARK: - 预警阈值
+// MARK: - 预警阈值（通用设置里的一段）
 // ============================================================================
 
 struct LumenAlertsThresholdsView: View {
@@ -533,23 +652,22 @@ struct LumenAlertsThresholdsView: View {
 
     var body: some View {
         let _ = localizationState.revision
-        ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: 0) {
-            SettingRow("AI 风险提醒", detail: "AI 的危险操作被发现或拦截、AI 退出后留下程序、AI 启动的程序长时间占满处理器时，发系统通知。开关即时生效。") {
-                LumenToggle(isOn: $auditAlerts)
-            }
-            .onChange(of: auditAlerts) { _, enabled in
-                if enabled { NotificationManager.shared.requestAuthorization { notificationsDenied = $0 == .denied } }
-            }
-            .onAppear { refreshNotificationStatus() }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                refreshNotificationStatus()
-            }
-            if auditAlerts && notificationsDenied {
-                NoticeBar(level: .caution, text: "通知未授权：请在系统设置 › 通知 中允许 AI Lock 发送通知。")
-            }
-            LumenPanel("阈值", code: "ALERT") {
+        VStack(alignment: .leading, spacing: 0) {
+            LumenPanel("预警阈值", code: "ALERT") {
                 VStack(spacing: 0) {
+                    SettingRow("AI 风险提醒", detail: "AI 的危险操作被发现或拦截、AI 退出后留下程序、AI 启动的程序长时间占满处理器时，发系统通知。开关即时生效。") {
+                        LumenToggle(isOn: $auditAlerts)
+                    }
+                    .onChange(of: auditAlerts) { _, enabled in
+                        if enabled { NotificationManager.shared.requestAuthorization { notificationsDenied = $0 == .denied } }
+                    }
+                    .onAppear { refreshNotificationStatus() }
+                    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                        refreshNotificationStatus()
+                    }
+                    if auditAlerts && notificationsDenied {
+                        NoticeBar(level: .caution, text: "通知未授权：请在系统设置 › 通知 中允许 AI Lock 发送通知。")
+                    }
                     SettingRow("摄像头使用提醒", detail: "需要启用后，才会在 macOS 报告摄像头正在使用时提醒") {
                         LumenToggle(isOn: Binding(
                             get: { cameraMonitoringEnabled },
@@ -617,11 +735,8 @@ struct LumenAlertsThresholdsView: View {
             NoticeBar(level: .info,
                       text: "电池仅在使用电池供电时参与判断。摄像头与麦克风监视默认关闭。")
                 .padding(.top, Lumen.Metrics.s3)
-            }
-            .padding(.bottom, Lumen.Metrics.s3)
         }
-        .scrollIndicators(.visible)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
         .onAppear {
             alerts = AppSettings.shared.alerts; savedAlerts = alerts
             cameraMonitoringEnabled = UserDefaults.standard.bool(forKey: "alert.camera.enabled"); savedCamera = cameraMonitoringEnabled

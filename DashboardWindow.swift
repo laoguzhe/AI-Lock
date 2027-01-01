@@ -264,6 +264,67 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
         UserDefaults.standard.bool(forKey: quickActionShortcutEnabledKey)
     }
 
+    /// 当前打开快速搜索的按键，逐个键帽列出；没有自定义时是双击 ⌘。
+    static var quickActionShortcutKeys: [String] {
+        guard hasCustomQuickActionShortcut else { return ["⌘", "⌘"] }
+        let modifiers = UserDefaults.standard.integer(forKey: quickActionShortcutModifiersKey)
+        let keyCode = UInt16(clamping: UserDefaults.standard.integer(forKey: quickActionShortcutKeyCodeKey))
+        return [(4, "⌃"), (2, "⌥"), (8, "⇧"), (1, "⌘")].filter { modifiers & $0.0 != 0 }.map(\.1) + [shortcutKeyTitle(keyCode)]
+    }
+
+    /// 录制快捷键期间为 true：此时按下的键只用来录制，不触发快速搜索。
+    static var isRecordingQuickActionShortcut = false {
+        didSet { commandDetector.reset() }
+    }
+
+    static func saveQuickActionShortcut(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) {
+        UserDefaults.standard.set(Int(keyCode), forKey: quickActionShortcutKeyCodeKey)
+        UserDefaults.standard.set(eventModifierMask(modifiers), forKey: quickActionShortcutModifiersKey)
+        UserDefaults.standard.set(true, forKey: quickActionShortcutEnabledKey)
+        commandDetector.reset()
+    }
+
+    static func resetQuickActionShortcut() {
+        [quickActionShortcutEnabledKey, quickActionShortcutKeyCodeKey, quickActionShortcutModifiersKey]
+            .forEach(UserDefaults.standard.removeObject(forKey:))
+        commandDetector.reset()
+    }
+
+    private static func shortcutKeyTitle(_ keyCode: UInt16) -> String {
+        let functionKeys = [kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10,
+                            kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20]
+        if let index = functionKeys.firstIndex(of: Int(keyCode)) { return "F\(index + 1)" }
+        switch Int(keyCode) {
+        case kVK_Space: return L10n.text("空格")
+        case kVK_Return, kVK_ANSI_KeypadEnter: return "↩"
+        case kVK_Tab: return "⇥"
+        case kVK_Delete: return "⌫"
+        case kVK_ForwardDelete: return "⌦"
+        case kVK_LeftArrow: return "←"
+        case kVK_RightArrow: return "→"
+        case kVK_UpArrow: return "↑"
+        case kVK_DownArrow: return "↓"
+        case kVK_Home: return "↖"
+        case kVK_End: return "↘"
+        case kVK_PageUp: return "⇞"
+        case kVK_PageDown: return "⇟"
+        default: break
+        }
+        // 字母和符号按当前键盘布局显示。
+        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData),
+              let bytes = CFDataGetBytePtr(Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue()) else { return "?" }
+        var deadKeyState: UInt32 = 0
+        var length = 0
+        var characters = [UniChar](repeating: 0, count: 8)
+        let status = UCKeyTranslate(UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self),
+                                    keyCode, UInt16(kUCKeyActionDisplay), 0, UInt32(LMGetKbdType()),
+                                    OptionBits(kUCKeyTranslateNoDeadKeysMask), &deadKeyState, characters.count,
+                                    &length, &characters)
+        guard status == noErr, length > 0 else { return "?" }
+        return String(utf16CodeUnits: characters, count: length).uppercased()
+    }
+
     private static func eventModifierMask(_ flags: CGEventFlags) -> Int {
         var mask = 0
         if flags.contains(.maskCommand) { mask |= 1 }
@@ -381,9 +442,20 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
         _ = CGRequestListenEventAccess()
     }
 
+    static var hasInputMonitoringAccess: Bool { CGPreflightListenEventAccess() }
+
+    /// 把 AI Lock 加进「输入监控」列表，并打开系统设置的对应页面。
+    static func openInputMonitoringSettings() {
+        _ = CGRequestListenEventAccess()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     private static func handleInputEvent(isKeyDown: Bool, keyCode: Int64, modifiers: Int, isRepeat: Bool,
                                          isCommandKey: Bool, commandDown: Bool, otherKey: Bool, timestamp: TimeInterval,
                                          detectDoubleTap: Bool = true) {
+        guard !isRecordingQuickActionShortcut else { return }
         if isKeyDown, !isRepeat, matchesQuickActionShortcut(keyCode: keyCode, modifiers: modifiers) {
             triggerCustomQuickActionShortcut()
             return
@@ -427,6 +499,7 @@ final class DashboardWindow: NSWindowController, NSWindowDelegate {
     }
 
     fileprivate static func handleCommandDoubleTap(commandDown: Bool, otherKey: Bool, timestamp: TimeInterval) {
+        guard !isRecordingQuickActionShortcut else { return }
         if commandDetector.update(commandDown: commandDown, otherKey: otherKey, timestamp: timestamp) {
             log("Command 双击已识别，打开快捷操作条")
             openLauncher()

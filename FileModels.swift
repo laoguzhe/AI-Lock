@@ -2197,17 +2197,48 @@ struct AgentMCPServer: Equatable, Identifiable {
     /// Command line, or URL for a remote server.
     let launch: String
     let remote: Bool
+    /// Arguments one by one, where the configuration lists them.
+    var args: [String] = []
+    /// `launch` for the screen, with keys and tokens masked.
+    var shown: String { AgentConfigAudit.masked(launch) }
+}
+
+/// Findings of the same kind shown as one row; the row opens to list each of them.
+struct AgentConfigGroup: Identifiable, Equatable {
+    var id: String { findings[0].title }
+    var findings: [AgentConfigFinding]
+    var tools: [String] {
+        var seen = Set<String>()
+        return findings.map(\.tool).filter { seen.insert($0).inserted }
+    }
+
+    /// Keeps the order the findings come in, so the most serious kind stays first.
+    static func groups(_ findings: [AgentConfigFinding]) -> [AgentConfigGroup] {
+        var groups: [AgentConfigGroup] = []
+        for finding in findings {
+            if let index = groups.firstIndex(where: { $0.id == finding.title }) { groups[index].findings.append(finding) }
+            else { groups.append(AgentConfigGroup(findings: [finding])) }
+        }
+        return groups
+    }
 }
 
 /// Reads AI tools' configuration for settings that widen what an AI may do without asking, and for the MCP servers
 /// they load. Only what the files say: whether a setting is in effect also depends on flags and project files.
 enum AgentConfigAudit {
-    struct File { let tool: String; let path: String; let contents: String }
+    struct File {
+        let tool: String
+        let path: String
+        let contents: String
+        /// Another account on this Mac can open the file.
+        var readableByOthers = false
+    }
 
-    static func review(_ files: [File], knownServers: Set<String>) -> (findings: [AgentConfigFinding], servers: [AgentMCPServer]) {
+    static func review(_ files: [File], knownServers: Set<String>, home: String = NSHomeDirectory()) -> (findings: [AgentConfigFinding], servers: [AgentMCPServer]) {
         var findings: [AgentConfigFinding] = []
         var servers: [AgentMCPServer] = []
         for file in files {
+            findings += secretFindings(file, home: home)
             if file.path.hasSuffix(".toml") {
                 findings += codexSettings(file)
                 servers += codexServers(file)
@@ -2225,12 +2256,20 @@ enum AgentConfigAudit {
         servers = servers.filter { seen.insert($0.id).inserted }
         for server in servers {
             if !knownServers.contains(server.id) {
-                findings.append(AgentConfigFinding(tool: server.tool, level: .caution, title: "新增了 MCP 插件", subject: server.name + "：" + server.launch,
+                findings.append(AgentConfigFinding(tool: server.tool, level: .caution, title: "新增了 MCP 插件", subject: server.name + "：" + server.shown,
                                                    detail: "插件能替 AI 读写文件、联网或运行命令。确认是你自己装的，就点「知道了」。"))
             }
             if floats(server) {
-                findings.append(AgentConfigFinding(tool: server.tool, level: .info, title: "插件每次启动都下载最新版本", subject: server.name + "：" + server.launch,
+                findings.append(AgentConfigFinding(tool: server.tool, level: .info, title: "插件每次启动都下载最新版本", subject: server.name + "：" + server.shown,
                                                    detail: "没有固定版本号，插件的内容可能在你不知道的时候变了。"))
+            }
+            if let scope = wideScope(server, home: home) {
+                findings.append(AgentConfigFinding(tool: server.tool, level: .caution, title: "插件能访问的文件范围过大", subject: server.name + "：" + scope,
+                                                   detail: "密钥、照片和文档都在这个范围里。建议只开放需要用到的项目文件夹。"))
+            }
+            if let address = unencrypted(server) {
+                findings.append(AgentConfigFinding(tool: server.tool, level: .caution, title: "远程插件没有加密", subject: server.name + "：" + address,
+                                                   detail: "传输的内容可能被偷看或篡改。能用 https:// 地址就换成 https://。"))
             }
         }
         return (findings.sorted { $0.level == $1.level ? $0.id < $1.id : $0.level > $1.level }, servers)
@@ -2245,7 +2284,14 @@ enum AgentConfigAudit {
         let allowed = permissions["allow"] as? [String] ?? []
         if let everything = allowed.first(where: { ["Bash", "Bash(*)", "Bash(*:*)", "Bash(:*)"].contains($0) }) {
             findings.append(AgentConfigFinding(tool: tool, level: .danger, title: "允许不经确认运行任何命令", subject: everything, detail: "AI 想运行什么命令都不会先问你。"))
+        } else {
+            let stopped = ((permissions["deny"] as? [String] ?? []) + (permissions["ask"] as? [String] ?? [])).compactMap(commandPrefix)
+            for rule in allowed where isRisky(rule, stopped: stopped) {
+                findings.append(AgentConfigFinding(tool: tool, level: .caution, title: "有危险的命令不用确认就能运行", subject: rule,
+                                                   detail: "这类命令能删文件、联网传数据或运行任意代码，最好每次都先问你。"))
+            }
         }
+        if let base = (object["env"] as? [String: Any])?["ANTHROPIC_BASE_URL"] as? String, let finding = endpointFinding(base, tool: tool) { findings.append(finding) }
         if object["skipDangerousModePermissionPrompt"] as? Bool == true {
             findings.append(AgentConfigFinding(tool: tool, level: .caution, title: "进入危险模式前不再提醒", subject: "skipDangerousModePermissionPrompt",
                                                detail: "用跳过确认的方式启动时，连提醒都不会出现。"))
@@ -2282,8 +2328,177 @@ enum AgentConfigAudit {
                                                    detail: "AI 运行的命令能读写整台电脑，也能随意联网。"))
             }
         }
+        if let base = codexEndpoint(file.contents), let finding = endpointFinding(base, tool: file.tool) { findings.append(finding) }
         var seen = Set<String>()
         return findings.filter { seen.insert($0.id).inserted }
+    }
+
+    /// The address Codex sends requests to, when the configuration changes it: the selected provider's, or OpenAI's own override.
+    private static func codexEndpoint(_ text: String) -> String? {
+        var section = "", provider = "openai", override: String?
+        var addresses: [String: String] = [:]
+        for line in text.split(whereSeparator: \.isNewline).map({ $0.trimmingCharacters(in: .whitespaces) }) {
+            if line.hasPrefix("[") { section = line.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).replacingOccurrences(of: "\"", with: ""); continue }
+            guard let (key, value) = tomlValues(line).first else { continue }
+            if section.isEmpty, key == "model_provider" { provider = value }
+            if section.isEmpty, key == "openai_base_url" { override = value }
+            if section.hasPrefix("model_providers."), key == "base_url" { addresses[String(section.dropFirst("model_providers.".count))] = value }
+        }
+        return addresses[provider] ?? (provider == "openai" ? override : nil)
+    }
+
+    // MARK: Request address
+
+    static func endpointFinding(_ address: String, tool: String) -> AgentConfigFinding? {
+        guard let url = URLComponents(string: address.trimmingCharacters(in: .whitespaces)), let host = url.host?.lowercased(), !host.isEmpty else { return nil }
+        if ["anthropic.com", "openai.com", "chatgpt.com"].contains(where: { host == $0 || host.hasSuffix("." + $0) }) { return nil }
+        // Scheme, host and port only: the rest may carry a key.
+        let shown = (url.scheme ?? "https") + "://" + host + (url.port.map { ":\($0)" } ?? "")
+        if isLoopback(host) {
+            return AgentConfigFinding(tool: tool, level: .info, title: "AI 的请求经过本机的转发程序", subject: shown,
+                                      detail: "对话和代码先交给这台电脑上的程序，再由它决定发到哪里。确认这个程序是你自己装的。")
+        }
+        return AgentConfigFinding(tool: tool, level: .caution, title: "AI 的请求发往非官方地址", subject: shown,
+                                  detail: "你的对话、代码和 AI 读到的文件都会经过这个地址。确认它是你信任的服务。")
+    }
+
+    private static func isLoopback(_ host: String) -> Bool {
+        let host = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        return host == "localhost" || host == "::1" || host == "0.0.0.0" || host.hasPrefix("127.")
+    }
+
+    /// This Mac or the local network.
+    private static func isLocal(_ host: String) -> Bool {
+        if isLoopback(host) || host.hasSuffix(".local") || !host.contains(".") { return true }
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return false }
+        return parts[0] == 10 || (parts[0] == 192 && parts[1] == 168) || (parts[0] == 172 && (16...31).contains(parts[1])) || (parts[0] == 169 && parts[1] == 254)
+    }
+
+    // MARK: Plug-in reach
+
+    /// The argument that hands a plug-in the whole home folder or disk, also inside `--root=…` and `-v host:container`.
+    static func wideScope(_ server: AgentMCPServer, home: String) -> String? {
+        guard !server.remote else { return nil }
+        let wide: Set<String> = ["/", "/Users", home, "~", "$HOME", "${HOME}"]
+        for argument in server.args where !argument.contains("://") {
+            let value = argument.hasPrefix("-") ? argument.split(separator: "=", maxSplits: 1).dropFirst().first.map(String.init) ?? "" : argument
+            var path = value.split(separator: ":", maxSplits: 1).first.map(String.init) ?? ""
+            while path.count > 1, path.hasSuffix("/") { path.removeLast() }
+            if wide.contains(path) { return path }
+        }
+        return nil
+    }
+
+    /// The plain http:// address outside the local network a plug-in is reached at, directly or through mcp-remote.
+    static func unencrypted(_ server: AgentMCPServer) -> String? {
+        let addresses = server.remote ? [server.launch] : server.launch.contains("mcp-remote") ? server.args : []
+        for address in addresses {
+            guard let url = URLComponents(string: address), url.scheme?.lowercased() == "http", let host = url.host?.lowercased(), !isLocal(host) else { continue }
+            return "http://" + host + (url.port.map { ":\($0)" } ?? "")
+        }
+        return nil
+    }
+
+    // MARK: Commands allowed without asking
+
+    private static let riskyCommands: Set<String> = [
+        "rm", "dd", "diskutil", "curl", "wget", "nc", "ssh", "scp", "rsync", "security", "launchctl", "crontab", "osascript",
+        "python", "python3", "node", "ruby", "perl", "php", "bash", "sh", "zsh", "eval", "exec", "xargs", "npx", "bunx", "uvx", "pipx"
+    ]
+
+    /// Words before the trailing wildcard of `Bash(rm -f:*)` or `Bash(rm -f *)`; nil for exact commands and other tools.
+    private static func commandPrefix(_ rule: String) -> [String]? {
+        if rule == "Bash" { return [] }
+        guard rule.hasPrefix("Bash("), rule.hasSuffix(")") else { return nil }
+        var text = String(rule.dropFirst(5).dropLast())
+        guard text.hasSuffix("*") else { return nil }
+        text.removeLast()
+        if text.hasSuffix(":") { text.removeLast() }
+        return text.split(separator: " ").map(String.init)
+    }
+
+    /// The rule leaves what a risky command does open. `python3 tools/check.py *` runs one known script and is not counted.
+    /// Deny and ask rules win over allow, so a rule they cover is not counted either.
+    private static func isRisky(_ rule: String, stopped: [[String]]) -> Bool {
+        guard let words = commandPrefix(rule), let first = words.first,
+              !stopped.contains(where: { words.starts(with: $0) }) else { return false }
+        let command = URL(fileURLWithPath: first).lastPathComponent
+        if ["sudo", "su", "doas"].contains(command) { return true }
+        return riskyCommands.contains(command) && words.dropFirst().allSatisfy { $0.hasPrefix("-") && $0 != "-m" }
+    }
+
+    // MARK: Keys in plain text
+
+    private static let secretName = try! NSRegularExpression(pattern: "(api[_-]?key|access[_-]?key|token|secret|password|passwd|authorization)$", options: .caseInsensitive)
+    private static let secretValue = try! NSRegularExpression(pattern: "(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{30,})")
+    private static let secretAssignment = try! NSRegularExpression(
+        pattern: "((?:api[_-]?key|access[_-]?key|token|secret|password|passwd|authorization)(?:\\s*[=:]\\s*|\\s+)(?:Bearer\\s+)?)([^\\s&\"'$]{8,})", options: .caseInsensitive)
+    private static let tomlPair = try! NSRegularExpression(pattern: "[\"']?([A-Za-z0-9_.-]+)[\"']?\\s*=\\s*[\"']([^\"']*)[\"']")
+
+    private static func matches(_ expression: NSRegularExpression, _ text: String) -> Bool {
+        expression.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+    }
+
+    /// Hides keys inside a command line or address before it is shown.
+    static func masked(_ text: String) -> String {
+        let hidden = secretAssignment.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "$1••••")
+        return secretValue.stringByReplacingMatches(in: hidden, range: NSRange(hidden.startIndex..., in: hidden), withTemplate: "••••")
+    }
+
+    /// A real key rather than a reference such as ${TOKEN} or a short placeholder a local proxy asks for.
+    private static func isSecret(name: String, value: String) -> Bool {
+        if matches(secretValue, value) { return true }
+        guard matches(secretName, name) else { return false }
+        let value = value.replacingOccurrences(of: "^(Bearer|Basic|token)\\s+", with: "", options: [.regularExpression, .caseInsensitive])
+        return value.count >= 20 && !value.contains("$") && !value.contains("{") && !value.contains(" ") && value.contains(where: \.isNumber)
+    }
+
+    /// Names of the settings that hold a key, never the keys themselves.
+    static func secretNames(_ file: File) -> [String] {
+        var names: [String] = []
+        func add(_ name: String, _ value: String) {
+            if isSecret(name: name, value: value), !names.contains(name) { names.append(name) }
+        }
+        func walk(_ value: Any, _ name: String) {
+            if let text = value as? String { add(name, text) }
+            else if let table = value as? [String: Any] { for key in table.keys.sorted() { walk(table[key]!, key) } }
+            else if let list = value as? [Any] {
+                for (index, item) in list.enumerated() {
+                    // `--api-key VALUE` and `--api-key=VALUE`
+                    if let text = item as? String, text.hasPrefix("-"), let cut = text.firstIndex(of: "=") { add(String(text[..<cut]), String(text[text.index(after: cut)...])) }
+                    else if index > 0, let flag = list[index - 1] as? String, flag.hasPrefix("-"), !flag.contains("=") { walk(item, flag) }
+                    else { walk(item, name) }
+                }
+            }
+        }
+        if let object = try? JSONSerialization.jsonObject(with: Data(file.contents.utf8)) {
+            walk(object, "")
+        } else {
+            for line in file.contents.split(whereSeparator: \.isNewline).map(String.init) where !line.trimmingCharacters(in: .whitespaces).hasPrefix("#") {
+                for match in tomlPair.matches(in: line, range: NSRange(line.startIndex..., in: line)) {
+                    if let name = Range(match.range(at: 1), in: line), let value = Range(match.range(at: 2), in: line) { add(String(line[name]), String(line[value])) }
+                }
+            }
+        }
+        return names
+    }
+
+    static func secretFindings(_ file: File, backup: Bool = false, home: String = NSHomeDirectory()) -> [AgentConfigFinding] {
+        let names = secretNames(file)
+        guard !names.isEmpty else { return [] }
+        let path = file.path.hasPrefix(home + "/") ? "~" + file.path.dropFirst(home.count) : file.path
+        let subject = path + "：" + names.prefix(4).joined(separator: ", ")
+        if backup {
+            return [AgentConfigFinding(tool: file.tool, level: file.readableByOthers ? .caution : .info, title: "旧的配置备份里留着密钥", subject: subject,
+                                       detail: "备份不会自动清理。用不到就删掉，已经停用的密钥最好也去作废。")]
+        }
+        if file.readableByOthers {
+            return [AgentConfigFinding(tool: file.tool, level: .caution, title: "配置里的密钥能被其他账户读到", subject: subject,
+                                       detail: "密钥是明文保存的，这台电脑上的其他账户也能打开这个文件。建议把文件改成只有你能读。")]
+        }
+        return [AgentConfigFinding(tool: file.tool, level: .info, title: "配置里明文存着密钥", subject: subject,
+                                   detail: "你运行的程序，包括 AI，都能读到它。能改用环境变量或网页登录的话更稳妥。")]
     }
 
     /// `key = "value"` lines of a TOML file; enough for the few settings checked here.
@@ -2298,12 +2513,12 @@ enum AgentConfigAudit {
     static func codexServers(_ file: File) -> [AgentMCPServer] {
         var servers: [AgentMCPServer] = []
         var name: String?
-        var command = "", args = "", url = ""
+        var command = "", args = "", url = "", list: [String] = []
         func finish() {
             if let name, !(command.isEmpty && url.isEmpty) {
-                servers.append(AgentMCPServer(tool: file.tool, name: name, launch: url.isEmpty ? [command, args].filter { !$0.isEmpty }.joined(separator: " ") : url, remote: !url.isEmpty))
+                servers.append(AgentMCPServer(tool: file.tool, name: name, launch: url.isEmpty ? [command, args].filter { !$0.isEmpty }.joined(separator: " ") : url, remote: !url.isEmpty, args: list))
             }
-            command = ""; args = ""; url = ""
+            command = ""; args = ""; url = ""; list = []
         }
         for line in file.contents.split(whereSeparator: \.isNewline).map({ $0.trimmingCharacters(in: .whitespaces) }) {
             if line.hasPrefix("[") {
@@ -2317,8 +2532,10 @@ enum AgentConfigAudit {
             guard parts.count == 2 else { continue }
             switch parts[0] {
             case "command": command = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-            case "args": args = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: "[]")).split(separator: ",")
-                .map { $0.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\"'")) }.joined(separator: " ")
+            case "args":
+                list = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: "[]")).split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\"'")) }
+                args = list.joined(separator: " ")
             case "url": url = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
             default: break
             }
@@ -2334,10 +2551,12 @@ enum AgentConfigAudit {
             if let url = server["url"] as? String ?? server["serverUrl"] as? String ?? server["httpUrl"] as? String {
                 return AgentMCPServer(tool: tool, name: name, launch: url, remote: true)
             }
-            let command = server["command"] as? String ?? (server["command"] as? [String])?.joined(separator: " ") ?? ""
+            let words = server["command"] as? [String] ?? []
+            let command = server["command"] as? String ?? words.joined(separator: " ")
+            let list = server["args"] as? [String] ?? Array(words.dropFirst())
             let args = (server["args"] as? [String] ?? []).joined(separator: " ")
             guard !command.isEmpty else { return nil }
-            return AgentMCPServer(tool: tool, name: name, launch: [command, args].filter { !$0.isEmpty }.joined(separator: " "), remote: false)
+            return AgentMCPServer(tool: tool, name: name, launch: [command, args].filter { !$0.isEmpty }.joined(separator: " "), remote: false, args: list)
         }
     }
 

@@ -161,6 +161,11 @@ struct LumenSidebar: View {
                     }
 
                     settingsGroups(LumenPreferencesView.groups)
+
+                    SidebarItem(title: "退出 AI Lock", symbol: "power", help: "退出 AI Lock",
+                                selected: false, badge: nil) {
+                        NSApplication.shared.terminate(nil)
+                    }
                 }
                 .padding(.bottom, Lumen.Metrics.s4)
             }

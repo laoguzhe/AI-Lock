@@ -693,6 +693,50 @@ final class CoreTests: XCTestCase {
         XCTAssertFalse(AgentConfigAudit.floats(AgentMCPServer(tool: "x", name: "y", launch: "node server.js", remote: false)))
     }
 
+    func testAgentConfigurationReviewFindsKeysAddressesCommandsAndReach() {
+        let home = "/Users/u", key = "abcdefghij1234567890xyz"
+        func review(_ path: String, _ contents: String, open: Bool = false) -> [AgentConfigFinding] {
+            AgentConfigAudit.review([AgentConfigAudit.File(tool: "T", path: home + "/" + path, contents: contents, readableByOthers: open)], knownServers: [], home: home).findings
+        }
+        func subjects(_ findings: [AgentConfigFinding], _ title: String) -> [String] { findings.filter { $0.title == title }.map(\.subject) }
+
+        // Keys: named without being shown; references and placeholders are not keys.
+        let stored = #"{"env":{"ANTHROPIC_AUTH_TOKEN":"\#(key)","OTHER_TOKEN":"PROXY_MANAGED","REF_TOKEN":"${SOME_LONG_VARIABLE_NAME_1}"}}"#
+        XCTAssertEqual(subjects(review(".claude/settings.json", stored), "配置里明文存着密钥"), ["~/.claude/settings.json：ANTHROPIC_AUTH_TOKEN"])
+        XCTAssertEqual(subjects(review(".claude/settings.json", stored, open: true), "配置里的密钥能被其他账户读到").count, 1)
+        let server = #"{"mcpServers":{"a":{"command":"npx","args":["-y","a@1.0.0","--api-key","\#(key)"]},"b":{"url":"https://b.example/mcp?token=\#(key)","headers":{"Authorization":"Bearer \#(key)"}}}}"#
+        let shown = review(".cursor/mcp.json", server)
+        XCTAssertEqual(subjects(shown, "配置里明文存着密钥"), ["~/.cursor/mcp.json：--api-key, Authorization"])
+        XCTAssertFalse(shown.contains { $0.subject.contains(key) }, "A key never reaches the screen")
+        let toml = "[mcp_servers.x]\nurl = \"https://x.example\"\nbearer_token_env_var = \"SOME_LONG_VARIABLE_NAME_1\"\nhttp_headers = { \"Authorization\" = \"Bearer \(key)\" }\n"
+        XCTAssertEqual(subjects(review(".codex/config.toml", toml), "配置里明文存着密钥"), ["~/.codex/config.toml：Authorization"])
+
+        // Request address
+        func address(_ url: String) -> [AgentConfigFinding] { review(".claude/settings.json", #"{"env":{"ANTHROPIC_BASE_URL":"\#(url)"}}"#) }
+        XCTAssertEqual(subjects(address("https://u:p@relay.example/v1?key=1"), "AI 的请求发往非官方地址"), ["https://relay.example"])
+        XCTAssertEqual(address("http://127.0.0.1:15721").map(\.level), [.info])
+        XCTAssertTrue(address("https://api.anthropic.com").isEmpty)
+        XCTAssertFalse(address("https://anthropic.com.evil.example").isEmpty)
+        let providers = "[model_providers.relay]\nbase_url = \"https://relay.example/v1\"\n"
+        XCTAssertEqual(review(".codex/config.toml", "model_provider = \"relay\"\n" + providers).map(\.title), ["AI 的请求发往非官方地址"])
+        XCTAssertTrue(review(".codex/config.toml", providers).isEmpty, "A provider that is not selected gets no requests")
+
+        // Commands: open-ended risky ones only, and not where deny or ask already stops them.
+        let rules = #"{"permissions":{"allow":["Bash(rm -f:*)","Bash(curl *)","Bash(python3 tools/check.py *)","Bash(python3 -m pytest *)","Bash(sudo:*)","Bash(ls:*)","Bash(rm x)","Read"],"deny":["Bash(sudo:*)"]}}"#
+        XCTAssertEqual(subjects(review(".claude/settings.json", rules), "有危险的命令不用确认就能运行"), ["Bash(curl *)", "Bash(rm -f:*)"])
+
+        // Plug-in reach and encryption
+        let plugins = #"{"mcpServers":{"all":{"command":"npx","args":["fs@1.0.0","/Users/u/"]},"one":{"command":"npx","args":["fs@1.0.0","/Users/u/project"]},"box":{"command":"docker","args":["run","-v","/:/host","img"]},"#
+            + #""plain":{"url":"http://mcp.example/sse"},"lan":{"url":"http://192.168.1.5/sse"},"tls":{"url":"https://mcp.example"},"bridge":{"command":"npx","args":["mcp-remote@1.0.0","http://far.example/mcp"]}}}"#
+        let reach = review(".cursor/mcp.json", plugins)
+        XCTAssertEqual(subjects(reach, "插件能访问的文件范围过大"), ["all：/Users/u", "box：/"])
+        XCTAssertEqual(subjects(reach, "远程插件没有加密"), ["bridge：http://far.example", "plain：http://mcp.example"])
+
+        let groups = AgentConfigGroup.groups(reach)
+        XCTAssertEqual(groups.count, Set(reach.map(\.title)).count)
+        XCTAssertEqual(groups.flatMap(\.findings).count, reach.count)
+    }
+
     func testRiskyOperationsAreReadFromWhatACommandRuns() {
         let cases: [(String, String?)] = [
             ("rm -rf build", "rm -rf"), ("rm -r -f build", "rm -rf"), ("cd p && rm --recursive --force x", "rm -rf"), ("rm build/a.o", nil),
