@@ -11,6 +11,7 @@ import SwiftUI
 struct LumenPreferencesView: View {
     @ObservedObject private var localizationState = LumenLanguageState.shared
     @ObservedObject private var language = LumenLanguageState.shared
+    @ObservedObject private var updater = UpdateService.shared
     @AppStorage(LumenPreferencesView.sectionKey) private var storedSection = "通用设置"
     @AppStorage("overview.language") private var selectedEnglish = false
     @AppStorage("overview.followSystemLanguage") private var followSystemLanguage = true
@@ -186,16 +187,26 @@ struct LumenPreferencesView: View {
 
                 Spacer()
 
-                // 版本号本身就是「检查更新」入口。
                 Button {
                     UpdateService.shared.checkForUpdate(showUpToDate: true)
                 } label: {
-                    MonoText(text: "AI Lock \(version)", size: 12, color: Lumen.Palette.textFaint)
-                        .contentShape(Rectangle())
+                    HStack(spacing: 5) {
+                        if updater.isChecking {
+                            ProgressView().controlSize(.small).scaleEffect(0.75)
+                            Text(L10n.text("正在检查版本更新…"))
+                        } else {
+                            Text(L10n.format("版本：%{0} · 检查更新", arguments: [version]))
+                                .underline()
+                        }
+                    }
+                    .font(Lumen.Typo.caption())
+                    .foregroundStyle(Lumen.Palette.activeInk)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help(L10n.text("检查更新"))
                 .accessibilityHint(L10n.text("检查更新"))
+                .disabled(updater.isChecking)
             }
             .padding(.top, Lumen.Metrics.s4)
         }

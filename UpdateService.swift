@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CryptoKit
 import Foundation
 
@@ -86,11 +87,11 @@ private enum UpdateStage: Sendable {
 }
 
 @MainActor
-final class UpdateService {
+final class UpdateService: ObservableObject {
     static let shared = UpdateService()
 
     private let manifestURL = URL(string: "https://github.com/laoguzhe/AI-Lock/releases/latest/download/AILock-update.json")!
-    private var checking = false
+    @Published private(set) var isChecking = false
     private var progressWindow: NSWindow?
     private var progressLabel: NSTextField?
     private var progressDetail: NSTextField?
@@ -99,10 +100,10 @@ final class UpdateService {
     private init() {}
 
     func checkForUpdate(showUpToDate: Bool = false) {
-        guard !checking else { return }
-        checking = true
+        guard !isChecking else { return }
+        isChecking = true
         Task {
-            defer { checking = false }
+            defer { isChecking = false }
             do {
                 var request = URLRequest(url: manifestURL)
                 request.cachePolicy = .reloadIgnoringLocalCacheData

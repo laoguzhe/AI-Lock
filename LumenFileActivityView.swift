@@ -170,13 +170,17 @@ private struct AIProtectionDashboard: View {
                     VStack(alignment: .leading, spacing: Lumen.Metrics.s3) {
                         hero(stats)
                         tiles(stats)
-                        HStack(alignment: .top, spacing: Lumen.Metrics.s3) {
-                            trendPanel(stats).frame(maxWidth: .infinity)
-                            toolPanel(stats).frame(width: 300)
-                        }
+                        trendPanel(stats)
                         categoryPanel(stats)
                         LumenPanel("AI 工具", code: "TOOLS") {
-                            AIRunningPanel(embedded: true)
+                            VStack(alignment: .leading, spacing: Lumen.Metrics.s4) {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    subsectionHeading("各 AI 工具", code: "BY TOOL")
+                                    toolPanelContent(stats)
+                                }
+                                Rectangle().fill(Lumen.Palette.hairline).frame(height: 1)
+                                AIRunningPanel(embedded: true)
+                            }
                         }
                         recentPanel
                         Text(L10n.text("危险程度和说明按规则推断，帮你快速判断；需要核实时点「详情」或「全部记录」。"))
@@ -379,15 +383,15 @@ private struct AIProtectionDashboard: View {
 
     // ---------------------------------------------------------------- 按 AI 工具
 
-    private func toolPanel(_ stats: AuditThreatStats) -> some View {
+    private func toolPanelContent(_ stats: AuditThreatStats) -> some View {
         let tools = Array(stats.tools.prefix(6))
         let top = max(1, tools.first?.count ?? 1)
-        return LumenPanel("各 AI 工具", code: "BY TOOL") {
+        return Group {
             if tools.isEmpty {
                 Text(L10n.text("近 7 天还没有 AI 触发危险操作。"))
                     .font(Lumen.Typo.caption())
                     .foregroundStyle(Lumen.Palette.textFaint)
-                    .frame(maxWidth: .infinity, minHeight: 150, alignment: .center)
+                    .frame(maxWidth: .infinity, minHeight: 72, alignment: .center)
             } else {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(tools, id: \.name) { tool in
@@ -430,6 +434,14 @@ private struct AIProtectionDashboard: View {
                     }
                 }
             }
+        }
+    }
+
+    private func subsectionHeading(_ title: String, code: String) -> some View {
+        HStack(spacing: Lumen.Metrics.s2) {
+            Rectangle().fill(Lumen.Palette.active).frame(width: 3, height: 12).clipShape(RoundedRectangle(cornerRadius: 1.5))
+            Text(L10n.text(title)).font(Lumen.Typo.heading()).foregroundStyle(Lumen.Palette.text)
+            MonoText(text: code, size: 9, weight: .semibold, color: Lumen.Palette.textGhost).tracking(1.1).padding(.leading, 2)
         }
     }
 

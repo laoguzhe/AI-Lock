@@ -898,6 +898,8 @@ enum L10n {
         "热压力（2 偏高 / 3 严重）": "Thermal Pressure (2 Elevated / 3 Critical)",
         "检查更新": "Check for Updates",
         "版本：%{0}": "Version: %{0}",
+        "版本：%{0} · 检查更新": "Version: %{0} · Check for Updates",
+        "正在检查版本更新…": "Checking for updates…",
         "状态": "State",
         "状态 / 变化": "State / Change",
         "状态变化": "State Changed",
