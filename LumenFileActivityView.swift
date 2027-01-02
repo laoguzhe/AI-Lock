@@ -2347,7 +2347,7 @@ struct AgentConfigPanel: View {
     private var configContent: some View {
         let findings = inspector.findings.filter { toolFilter == nil || $0.tool == toolFilter }
         let servers = inspector.servers.filter { toolFilter == nil || $0.tool == toolFilter }
-        VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 8) {
             if findings.isEmpty {
                 Text(L10n.text("没有发现需要注意的设置。"))
                     .font(Lumen.Typo.dense()).foregroundStyle(Lumen.Palette.textMuted)
