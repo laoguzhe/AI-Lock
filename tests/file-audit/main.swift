@@ -52,6 +52,14 @@ for path in [url.path, url.path + "-wal", url.path + "-shm"] where FileManager.d
     let permissions = try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as! NSNumber
     precondition(permissions.intValue == 0o600, "History files are private: " + path)
 }
+// Every way a request is stopped counts as blocked, not only the automatic mode.
+let decisions = ["denied", "user-denied", "timeout-denied", "user-allowed", "timeout-allowed", "would-deny"].map { decision in
+    FileAuditRecord(["eventID": UUID().uuidString, "kind": "auth", "authEvent": "open", "decision": decision, "path": "/Users/test/.ssh/id_ed25519",
+                     "executable": "/Applications/Claude.app/Contents/MacOS/Claude", "receivedAt": Date().timeIntervalSince1970, "pid": 42])!
+}
+let decidedURL = root.appendingPathComponent("decided.json")
+try JSONEncoder().encode(Fixture(events: decisions, gaps: [], reviewed: [])).write(to: decidedURL)
+precondition(AuditExtensionClient(historyURL: root.appendingPathComponent("decided.sqlite3")).summary.blocked == 3, "Blocked count covers policy, user and timeout decisions")
 client.clearHistory()
 waitFor { AuditExtensionClient(historyURL: url).events.isEmpty }
 let brokenURL = root.appendingPathComponent("broken.sqlite3")

@@ -526,7 +526,7 @@ struct LumenNetworkView: View {
     private static let columns: [ColumnSpec] = [
         .flex("程序", min: 200, ideal: 260),
         .fixed("最近活动", 96),
-        .fixed("地址", 48, alignment: .trailing, numeric: true),
+        .fixed("地址数", 48, alignment: .trailing, numeric: true),
         .fixed("范围", 118),
         .fixed("已上传", 78, alignment: .trailing, numeric: true),
         .fixed("已下载", 78, alignment: .trailing, numeric: true),
@@ -865,6 +865,8 @@ private struct NetworkProgramRow: View {
                     .frame(width: 78, alignment: .trailing)
                     .padding(.horizontal, 10)
                 MonoText(text: NetworkActivityTime.relative(program.firstSeen), size: 10.5, color: Lumen.Palette.textFaint)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                     .frame(width: 96, alignment: .trailing)
                     .padding(.horizontal, 10)
             }

@@ -512,16 +512,21 @@ struct LumenAIAuditSettingsView: View {
                     if audit.protection.mode == .ask {
                         Text(L10n.text("弹窗通常出现在屏幕右上角。超时后按下面的选项处理。"))
                             .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
-                        Picker(L10n.text("没来得及回答时"), selection: Binding(get: { audit.protection.timeoutBlocks }, set: { blocks in
-                            var settings = audit.protection
-                            settings.timeoutBlocks = blocks
-                            audit.updateProtection(settings)
-                        })) {
-                            Text(L10n.text("放行（AI 能继续工作）")).tag(false)
-                            Text(L10n.text("拦截（更安全）")).tag(true)
+                        // The label sits above the control: beside it, a longer translation is squeezed to one letter per line.
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(L10n.text("没来得及回答时")).font(Lumen.Typo.dense())
+                            Picker(L10n.text("没来得及回答时"), selection: Binding(get: { audit.protection.timeoutBlocks }, set: { blocks in
+                                var settings = audit.protection
+                                settings.timeoutBlocks = blocks
+                                audit.updateProtection(settings)
+                            })) {
+                                Text(L10n.text("放行（AI 能继续工作）")).tag(false)
+                                Text(L10n.text("拦截（更安全）")).tag(true)
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .fixedSize()
                         }
-                        .pickerStyle(.segmented)
-                        .frame(maxWidth: 340)
                     }
                     Text(L10n.text(audit.protectionStatus)).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
                 }

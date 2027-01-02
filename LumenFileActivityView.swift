@@ -732,7 +732,8 @@ private struct AIActivityAdvancedView: View {
     }
 
     private var subtitle: String {
-        UnitFormat.joined([audit.status, audit.historyStatus])
+        // Translated one by one: the joined line matches no catalog entry.
+        UnitFormat.joined([L10n.text(audit.status), L10n.text(audit.historyStatus)])
     }
 
     @ViewBuilder
@@ -1116,7 +1117,7 @@ private struct AIActivityAdvancedView: View {
             trailing: [
                 L10n.format("显示 %{0} / %{1} 条", arguments: [String(records.count), String(audit.events.count)]),
                 L10n.format("AI 敏感访问 %{0} 条", arguments: [String(audit.summary.aiSensitive)]),
-                L10n.format("已拦截 %{0} 次", arguments: [String(audit.summary.denied)]),
+                L10n.format("已拦截 %{0} 次", arguments: [String(audit.summary.blocked)]),
                 selectedRecord == nil ? "选中事件查看详情" : "已选中 1 项"
             ]
         )

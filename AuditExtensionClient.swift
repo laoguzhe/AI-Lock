@@ -548,7 +548,8 @@ final class AuditExtensionClient: ObservableObject {
     /// Recomputed only when events or review marks change; the page must not rescan events per render.
     struct Summary: Equatable {
         var aiSensitive = 0
-        var denied = 0
+        /// Stopped by the policy, by the user's answer or by an unanswered prompt.
+        var blocked = 0
         /// Requests allowed because nobody answered in time, until the user has looked at them.
         var unreviewedTimeouts = 0
         var executables: [String] = []
@@ -654,7 +655,7 @@ final class AuditExtensionClient: ObservableObject {
         var executables = Set<String>()
         for record in events {
             if record.isAI && record.sensitiveReason != nil { next.aiSensitive += 1 }
-            if record.decision == "denied" { next.denied += 1 }
+            if record.threatOutcome == .blocked { next.blocked += 1 }
             if record.decision == "timeout-allowed" && !reviewed.contains(record.id) { next.unreviewedTimeouts += 1 }
             executables.insert(record.executable)
         }

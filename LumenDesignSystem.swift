@@ -622,6 +622,8 @@ struct GridHeader: View {
             ForEach(Array(columns.enumerated()), id: \.offset) { _, column in
                 Text(L10n.text(column.title))
                     .microLabel()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
                     .frame(width: fixedWidth(column), alignment: column.alignment)
                     .padding(.horizontal, 10)
                     .frame(maxWidth: isFlexible(column) ? .infinity : nil, alignment: column.alignment)
