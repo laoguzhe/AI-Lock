@@ -9,6 +9,12 @@ struct NetTopFlow: Equatable {
     let interface: String
     var bytesIn: UInt64
     var bytesOut: UInt64
+
+    /// The proxy's outbound socket accounts for the network leg of these transfers.
+    var isLocalHop: Bool {
+        interface == "lo0" || remote.hasPrefix("127.") || remote.hasPrefix("[::1]:") ||
+            remote.hasPrefix("[::ffff:127.") || remote.hasPrefix("198.18.") || remote.hasPrefix("198.19.")
+    }
 }
 
 /// Parses nettop's CSV log: a header line per frame, then one row per process followed by a row per socket.
@@ -35,6 +41,7 @@ struct NetTopParser {
     private var currentTime: TimeInterval?
     private var currentPID: pid_t?
     private(set) var rates: [pid_t: Rate] = [:]
+    private(set) var networkRate: Rate?
     /// Bytes per process summed over every complete frame since the last `takeBytes()`.
     private var accumulated: [pid_t: Sample] = [:]
 
@@ -112,9 +119,10 @@ struct NetTopParser {
 
     private mutating func finishSample() {
         defer { lastFrame = currentFrame; lastTime = currentTime; sockets = [:] }
-        guard let currentTime, let lastTime, currentTime > lastTime else { rates = [:]; return }
+        guard let currentTime, let lastTime, currentTime > lastTime else { rates = [:]; networkRate = nil; return }
         let interval = currentTime - lastTime
         var updated: [pid_t: Rate] = [:]
+        var networkIn = 0.0, networkOut = 0.0
         for (pid, frame) in currentFrame {
             let previous = lastFrame[pid] ?? Frame()
             var sample = Sample(bytesIn: 0, bytesOut: 0)
@@ -134,6 +142,10 @@ struct NetTopParser {
                 } else {
                     sample.bytesIn &+= bytesIn; sample.bytesOut &+= bytesOut
                     sample.flows.append(flow)
+                    if !flow.isLocalHop {
+                        networkIn += Double(bytesIn)
+                        networkOut += Double(bytesOut)
+                    }
                 }
             }
             // A process whose sockets are not listed falls back to its total, which needs a baseline.
@@ -149,6 +161,7 @@ struct NetTopParser {
             accumulated[pid] = merged
         }
         rates = updated
+        networkRate = (networkIn / interval, networkOut / interval)
     }
 }
 
@@ -194,6 +207,13 @@ final class ProcessNetworkMonitor: @unchecked Sendable {
         queue.sync {
             guard let lastDataAt, ProcessInfo.processInfo.systemUptime - lastDataAt < Double(interval) + 4 else { return [:] }
             return parser.rates
+        }
+    }
+
+    func networkRate() -> Rate? {
+        queue.sync {
+            guard let lastDataAt, ProcessInfo.processInfo.systemUptime - lastDataAt < Double(interval) + 4 else { return nil }
+            return parser.networkRate
         }
     }
 

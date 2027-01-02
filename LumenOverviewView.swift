@@ -3,7 +3,7 @@ import SwiftUI
 
 // ============================================================================
 //  菜单栏总览弹窗
-//  按杀毒软件的思路：先给今天拦住、没拦住和数据外泄的数量，紧跟着列出对应的操作，然后是今天的 AI 行为、功能入口。
+//  按杀毒软件的思路：先给今天拦住、没拦住和上传风险的数量，紧跟着列出对应的操作，然后是今天的 AI 行为、功能入口。
 //  底部是资源仪表，超过预警阈值时变红。快速搜索和快捷工具的开关只在设置里。
 // ============================================================================
 
@@ -129,7 +129,7 @@ struct LumenOverviewView: View {
                     HStack(alignment: .top, spacing: 22) {
                         heroCount("已拦截", stats.today.blocked, ink: Lumen.Palette.activeInk)
                         heroCount("未拦截", stats.unblockedHighToday, ink: Lumen.Palette.cautionInk)
-                        heroCount("数据外泄", leaks, ink: Lumen.Palette.dangerInk)
+                        heroCount("上传风险", leaks, ink: Lumen.Palette.dangerInk)
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 4) {
@@ -170,7 +170,7 @@ struct LumenOverviewView: View {
         }
     }
 
-    /// 数据真正发出去的次数。AI 启动的程序大量上传时，弹窗出现前数据已经发出，所以不论怎么回答都算；
+    /// 上传风险记录数。AI 启动的程序大量上传时，弹窗出现前数据已经发出，所以不论怎么回答都算；
     /// 上传命令只算没被拦下的，它们同时也算在「未拦截」里。
     private var leaksToday: Int {
         aiUploads.count + audit.incidents.filter {
@@ -535,10 +535,9 @@ private struct OverviewUpload: Equatable, Identifiable {
 
     /// 只有 AI 启动的程序会被询问；「仅记录」是普通程序，或 AI 工具自己和它的服务通信。
     static func today(_ programs: [NetworkProgram]) -> [OverviewUpload] {
-        let today = Calendar.current.startOfDay(for: Date())
         return programs.flatMap { program in
-            program.bursts.filter { $0.date >= today && $0.outcome != "仅记录" }.map {
-                OverviewUpload(id: $0.id, date: $0.date, tool: program.aiTool ?? "AI", program: program.name, bytes: $0.bytes, outcome: $0.outcome)
+            program.bursts.filter { $0.countsToday && $0.outcome != "仅记录" }.map {
+                OverviewUpload(id: $0.id, date: $0.date, tool: $0.aiTool ?? "AI", program: program.name, bytes: $0.bytes, outcome: $0.outcome)
             }
         }
         .sorted { $0.date > $1.date }

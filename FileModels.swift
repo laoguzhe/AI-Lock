@@ -1346,6 +1346,18 @@ struct AuditConnectionDescriptor: Codable, Equatable {
 struct AuditConnectionSnapshot: Codable, Equatable {
     let generatedAt: Double
     let connections: [AuditConnectionDescriptor]
+    var supportsUploadEvidence: Bool? = nil
+}
+
+/// Only file metadata, never file contents, raw arguments or request bodies.
+struct AuditUploadEvidence: Codable, Equatable {
+    struct File: Codable, Equatable {
+        let path: String
+        let date: Date
+    }
+    let executable: String
+    let commandHost: String?
+    let files: [File]
 }
 
 /// A connection first observed for a process in an AI process tree. Sampled, so very short connections can be missed.

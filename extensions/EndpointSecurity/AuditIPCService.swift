@@ -3,6 +3,7 @@ import EndpointSecurity
 import os
 
 final class AuditIPCSession: NSObject, AILockAuditIPC {
+    fileprivate var uid: uid_t = .max
     weak var service: AuditIPCService?
     let events = AuditEventBuffer(capacity: 5000)
     fileprivate var root: String?
@@ -21,6 +22,9 @@ final class AuditIPCSession: NSObject, AILockAuditIPC {
     func configureTelemetry(_ enabled: Bool, reply: @escaping (Bool, String) -> Void) { service?.configureTelemetry(self, enabled: enabled, reply: reply) }
     func processSnapshot(reply: @escaping (Data?, String?) -> Void) { service?.processSnapshot(self, reply: reply) }
     func connectionSnapshot(reply: @escaping (Data?, String?) -> Void) { service?.connectionSnapshot(self, reply: reply) }
+    func uploadEvidence(_ pid: Int32, start: Int64, before: Double, reply: @escaping (Data?) -> Void) {
+        reply(service?.uploadEvidence(self, pid: pid, start: start, before: before))
+    }
     func answerPrompt(_ id: String, allow: Bool, remember: Bool, reply: @escaping (Bool, String) -> Void) {
         guard let service else { reply(false, "审计服务不可用"); return }
         service.prompts.answer(id, allow: allow, remember: remember, reply: reply)
@@ -162,6 +166,70 @@ final class AuditPromptBroker {
     }
 }
 
+/// Short-lived hints for AI processes. Ordinary opens do not enter the persistent file audit.
+private final class UploadEvidenceCache {
+    private struct Entry {
+        let uid: uid_t
+        let start: Int64
+        let version: UInt32
+        let executable: String
+        var command: AuditUploadEvidence?
+        var opens: [AuditUploadEvidence.File] = []
+        var updated = Date()
+    }
+    private let lock = NSLock()
+    private var entries: [Int32: Entry] = [:]
+
+    // An exec can reuse both the PID and start time, even when launching the same binary again.
+    func didExec(_ key: AuditProcessKey) {
+        lock.lock(); defer { lock.unlock() }
+        if entries[key.pid]?.version != key.version { entries.removeValue(forKey: key.pid) }
+    }
+
+    func remember(_ facts: AuditProcessFacts, uid: uid_t, path: String? = nil, command: AuditUpload? = nil) {
+        guard facts.start > 0 else { return }
+        let now = Date()
+        lock.lock(); defer { lock.unlock() }
+        let pid = facts.key.pid
+        if entries[pid]?.version != facts.key.version || entries[pid]?.start != facts.start || entries[pid]?.uid != uid {
+            if entries.count >= 256, let oldest = entries.min(by: { $0.value.updated < $1.value.updated }) {
+                entries.removeValue(forKey: oldest.key)
+            }
+            entries[pid] = Entry(uid: uid, start: facts.start, version: facts.key.version, executable: facts.executable)
+        }
+        entries[pid]?.updated = now
+        if let command {
+            let files = command.files.filter { $0.hasPrefix("/") && $0.utf8.count <= 1024 }.prefix(5)
+            guard !files.isEmpty else { return }
+            entries[pid]?.command = AuditUploadEvidence(executable: facts.executable, commandHost: String(command.host.prefix(255)),
+                                                       files: files.map { .init(path: $0, date: now) })
+        } else if let path {
+            entries[pid]?.opens.removeAll { $0.path == path }
+            entries[pid]?.opens.insert(.init(path: path, date: now), at: 0)
+            if (entries[pid]?.opens.count ?? 0) > 8 { entries[pid]?.opens.removeLast() }
+        }
+    }
+
+    func prune(activeUsers: Set<uid_t>) {
+        let cutoff = Date().addingTimeInterval(-90)
+        lock.lock(); defer { lock.unlock() }
+        entries = entries.filter { activeUsers.contains($0.value.uid) && $0.value.updated >= cutoff }
+        for pid in Array(entries.keys) {
+            entries[pid]?.opens.removeAll { $0.date < cutoff }
+            if let date = entries[pid]?.command?.files.first?.date, date < cutoff { entries[pid]?.command = nil }
+        }
+    }
+
+    func evidence(pid: Int32, start: Int64, uid: uid_t, before: Date) -> AuditUploadEvidence? {
+        lock.lock(); let entry = entries[pid]; lock.unlock()
+        guard let entry, entry.uid == uid, entry.start == start else { return nil }
+        func recent(_ file: AuditUploadEvidence.File) -> Bool { (0...60).contains(before.timeIntervalSince(file.date)) }
+        if let command = entry.command, command.files.contains(where: recent) { return command }
+        let files = Array(entry.opens.filter(recent).prefix(5))
+        return files.isEmpty ? nil : AuditUploadEvidence(executable: entry.executable, commandHost: nil, files: files)
+    }
+}
+
 /// Signed host connections own independent roots and bounded in-memory windows. One NOTIFY client feeds the
 /// process tree for every session; an optional AUTH client only sees protected paths via inverted target muting.
 /// Telemetry-only sessions keep the client alive with lifecycle and system events but no file events.
@@ -173,6 +241,7 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
     private let snapshotQueue = DispatchQueue(label: "com.laogu.ailock.audit-snapshot", qos: .userInitiated)
     private let lock = NSLock()
     private let tree = AuditProcessTree()
+    private let uploadCache = UploadEvidenceCache()
     private let repeats = AuditRepeatFilter()
     private let behaviorRepeats = AuditRepeatFilter(window: 60, capacity: 4096)
     private let rememberedRepeats = AuditRepeatFilter(window: 60, capacity: 1024)
@@ -211,6 +280,7 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
         lock.lock()
         guard sessions.count < 16 else { lock.unlock(); return false }
         let id = UUID(), session = AuditIPCSession(); session.service = self; sessions[id] = session
+        session.uid = connection.effectiveUserIdentifier
         lock.unlock()
         connection.setCodeSigningRequirement(AuditIPCIdentity.requirement(bundleID: "com.laogu.ailock", team: team))
         connection.exportedInterface = NSXPCInterface(with: AILockAuditIPC.self); connection.exportedObject = session
@@ -372,11 +442,20 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
                 }
             }
             do {
-                let data = try JSONEncoder().encode(AuditConnectionSnapshot(generatedAt: Date().timeIntervalSince1970, connections: connections))
+                let data = try JSONEncoder().encode(AuditConnectionSnapshot(generatedAt: Date().timeIntervalSince1970, connections: connections, supportsUploadEvidence: true))
                 lastConnections = (now, data)
                 reply(data, nil)
             } catch { reply(nil, error.localizedDescription) }
         }
+    }
+
+    fileprivate func uploadEvidence(_ session: AuditIPCSession, pid: Int32, start: Int64, before: Double) -> Data? {
+        lock.lock(); let allowed = session.telemetry && sessions.values.contains { $0 === session }; lock.unlock()
+        guard allowed, (0...15).contains(Date().timeIntervalSince1970 - before),
+              activeTargets().contains(where: { $0.root == "/" && $0.session.uid == session.uid }),
+              let evidence = uploadCache.evidence(pid: pid, start: start, uid: session.uid, before: Date(timeIntervalSince1970: before))
+        else { return nil }
+        return try? JSONEncoder().encode(evidence)
     }
 
     // MARK: NOTIFY client and process tree
@@ -398,7 +477,11 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
         fileEventsSubscribed = false
         let timer = DispatchSource.makeTimerSource(queue: samplerQueue)
         timer.schedule(deadline: .now(), repeating: 2, leeway: .milliseconds(500))
-        timer.setEventHandler { [weak self] in self?.sampleNetwork() }
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.uploadCache.prune(activeUsers: Set(self.activeTargets().filter { $0.root == "/" }.map { $0.session.uid }))
+            self.sampleNetwork()
+        }
         sampler = timer; timer.resume()
         return nil
     }
@@ -447,6 +530,7 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
         if let client { es_delete_client(client); self.client = nil }
         fileEventsSubscribed = false
         sampler?.cancel(); sampler = nil
+        uploadCache.prune(activeUsers: [])
         samplerQueue.async { [weak self] in self?.knownSockets = [:] }
         snapshotQueue.async { [weak self] in self?.identityCache = [:]; self?.portCache = nil; self?.lastSnapshot = nil; self?.lastConnections = nil }
     }
@@ -456,6 +540,22 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
         let gap = msg.version >= 2 ? tracker.observe(type: msg.event_type.rawValue, sequence: msg.seq_num) : 0
         if gap > 0 { broadcast(["kind": "kernel-events-dropped", "eventType": msg.event_type.rawValue, "count": String(gap)]) }
         let lifecycle = applyLifecycle(message, to: tree)
+        if msg.event_type == ES_EVENT_TYPE_NOTIFY_EXEC {
+            let target = msg.event.exec.target
+            let uid = target.pointee.audit_token.val.1
+            uploadCache.didExec(processKey(target.pointee.audit_token))
+            let executable = tokenString(target.pointee.executable.pointee.path)
+            if AuditUpload.tools.contains((executable as NSString).lastPathComponent.lowercased()),
+               activeTargets().contains(where: { $0.root == "/" && $0.session.uid == uid }),
+               let exec = execEvent(message), es_exec_arg_count(exec) <= 64 {
+                let facts = processFacts(target, version: msg.version)
+                let node = tree.resolve(facts)
+                if node.root != nil, let upload = AuditUpload.parse(executable: facts.executable,
+                        arguments: execArguments(exec, limit: 64), cwd: node.cwd), !upload.files.isEmpty {
+                    uploadCache.remember(facts, uid: uid, command: upload)
+                }
+            }
+        }
         if let behavior = auditBehavior(message, tree: tree, downloads: downloads) {
             if behavior.behavior.kind == "exec-downloaded", let root = behavior.node.root { tainted.mark(root.id) }
             guard auditBehaviorKeeps(behavior.behavior, facts: behavior.facts, node: behavior.node, repeats: behaviorRepeats) else { return }
@@ -473,6 +573,18 @@ final class AuditIPCService: NSObject, NSXPCListenerDelegate {
         trackDownload(file, facts: facts, node: node, downloads: downloads)
         let targets = activeTargets()
         guard !targets.isEmpty else { return }
+        if msg.event_type == ES_EVENT_TYPE_NOTIFY_OPEN, node.root != nil, msg.event.open.fflag & FREAD != 0,
+           !msg.event.open.file.pointee.path_truncated,
+           msg.event.open.file.pointee.stat.st_mode & S_IFMT == S_IFREG,
+           file.path.hasPrefix("/Users/") || file.path.hasPrefix("/Volumes/") || file.path.hasPrefix("/private/tmp/"),
+           file.path.utf8.count <= 1024, !file.path.contains("/Library/"), !file.path.contains("/node_modules/"),
+           !file.path.contains("/.git/"), !file.path.contains("/.cache/"),
+           !AuditPathRules.ownsSecret(executable: facts.executable, path: file.path) {
+            let uid = msg.process.pointee.audit_token.val.1
+            if targets.contains(where: { $0.root == "/" && $0.session.uid == uid }) {
+                uploadCache.remember(facts, uid: uid, path: file.path)
+            }
+        }
         var focus: Bool?
         let selections = targets.map { target -> Bool in
             guard target.root == "/" else { return auditPathMatches(file.path, file.destination, root: target.root) }

@@ -420,7 +420,7 @@ private struct NetworkUploadPromptView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 6) {
                         Pill("高危", tone: .danger)
-                        Text(L10n.text("文件外传")).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
+                        Text(L10n.text("上传风险")).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
                     }
                     Text(L10n.format("%{0} 启动的 %{1} 正在大量上传数据", arguments: [prompt.aiTool, prompt.program]))
                         .font(.system(size: 15 * Lumen.scale, weight: .semibold))
@@ -429,6 +429,14 @@ private struct NetworkUploadPromptView: View {
                                      arguments: [String(prompt.seconds), UnitFormat.bytes(UInt64(max(0, prompt.bytes)))]))
                         .font(Lumen.Typo.body())
                         .foregroundStyle(Lumen.Palette.textMuted)
+                    if let evidence = prompt.evidence, let file = evidence.files.first {
+                        Text(L10n.text(evidence.commandHost == nil ? "可能相关的文件" : "上传命令指定的文件")
+                             + " · " + (file.path as NSString).lastPathComponent)
+                            .font(Lumen.Typo.caption()).lineLimit(1).truncationMode(.middle)
+                            .help(file.path)
+                    } else {
+                        Text(L10n.text("内容未知")).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
+                    }
                     if !prompt.destinations.isEmpty {
                         Text(prompt.destinations.prefix(3).joined(separator: "\n"))
                             .font(Lumen.Typo.mono(11))

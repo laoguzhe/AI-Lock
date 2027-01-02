@@ -38,6 +38,8 @@ enum FlowRoute: Equatable {
 struct ProxyTable: Equatable {
     /// Loopback ports a proxy accepts clients on, with the proxy's name.
     var loopbackPorts: [Int: String] = [:]
+    /// Confirmed forwarding ports, as opposed to every listener (including a proxy's control UI).
+    var inboundPorts = Set<Int>()
     /// Proxies elsewhere on the network, keyed by `host:port`.
     var endpoints: [String: String] = [:]
     /// Name for connections to fake IP addresses (a TUN or fake-IP DNS proxy); nil when no proxy was found.
@@ -108,6 +110,7 @@ struct ProxyTable: Equatable {
                   let host = proxies[prefix + "Proxy"] as? String, let port = proxies[prefix + "Port"] as? Int, port > 0 else { continue }
             if isLoopback(host: host) {
                 table.loopbackPorts[port] = table.loopbackPorts[port] ?? ownerByPort[port] ?? "系统代理"
+                table.inboundPorts.insert(port)
             } else {
                 table.endpoints[endpoint(host: host, port: port)] = "系统代理"
             }
@@ -300,7 +303,7 @@ final class NetworkProxyService {
     // Guarded by `lock`.
     private var table = ProxyTable()
     /// Keyed by `network:sourcePort`; kept a minute past the last sighting so a socket that just closed still resolves.
-    private var relays: [String: (relay: ProxyRelay, seenAt: Date)] = [:]
+    private var relays: [String: (relay: ProxyRelay, seenAt: Date, received: ContinuousClock.Instant)] = [:]
     private var refreshing = false
     // Touched only on `queue`.
     private var listeners: [(executable: String, local: String)] = []
@@ -334,7 +337,10 @@ final class NetworkProxyService {
         }
         for controller in controllers {
             // The controller knows its own ports; that beats the generic label the system settings give.
-            for port in controller.inboundPorts() where table.loopbackPorts[port] == nil || table.loopbackPorts[port] == "系统代理" { table.loopbackPorts[port] = controller.name }
+            for port in controller.inboundPorts() {
+                table.inboundPorts.insert(port)
+                if table.loopbackPorts[port] == nil || table.loopbackPorts[port] == "系统代理" { table.loopbackPorts[port] = controller.name }
+            }
             if table.fakeIPProxy == nil || table.fakeIPProxy == "系统代理" { table.fakeIPProxy = controller.name }
         }
         lock.lock(); self.table = table; lock.unlock()
@@ -350,7 +356,8 @@ final class NetworkProxyService {
         // A controller that stopped answering is dropped and looked for again.
         if failures >= 3 { controllers = []; failures = 0; probedAt = .distantPast }
         lock.lock()
-        for relay in fresh { relays[relay.network + ":" + String(relay.sourcePort)] = (relay, now) }
+        let received = ContinuousClock.now
+        for relay in fresh { relays[relay.network + ":" + String(relay.sourcePort)] = (relay, now, received) }
         relays = relays.filter { now.timeIntervalSince($0.value.seenAt) < Self.relayRetention }
         lock.unlock()
     }
@@ -423,10 +430,14 @@ final class NetworkProxyService {
 
     // MARK: Lookups
 
-    private func relay(protocolName: String, local: String, seenSince: Date = .distantPast) -> ProxyRelay? {
+    private func relay(protocolName: String, local: String, seenSince: Date? = nil) -> ProxyRelay? {
         guard let (_, port) = ProxyTable.split(local) else { return nil }
         lock.lock(); defer { lock.unlock() }
-        guard let entry = relays[protocolName.lowercased() + ":" + String(port)], entry.seenAt >= seenSince else { return nil }
+        guard let entry = relays[protocolName.lowercased() + ":" + String(port)] else { return nil }
+        // Historical events carry a wall-clock date. Live sockets only trust a recent proxy response.
+        if let seenSince {
+            guard entry.seenAt >= seenSince else { return nil }
+        } else if entry.received.duration(to: .now) > .seconds(8) { return nil }
         return entry.relay
     }
 
@@ -435,7 +446,10 @@ final class NetworkProxyService {
         let table = currentTable
         let loopback = interface == "lo0" || ProxyTable.split(remote).map { ProxyTable.isLoopback(host: $0.host) } ?? false
         guard let via = table.proxy(for: remote) else { return loopback ? .local : .network(target: nil, via: nil) }
-        return .network(target: relay(protocolName: protocolName, local: local)?.target, via: via)
+        let target = relay(protocolName: protocolName, local: local)?.target
+        if loopback, target == nil, let port = ProxyTable.split(remote)?.port, !table.inboundPorts.contains(port) { return .local }
+        if let target, let host = ProxyTable.split(target)?.host, ProxyTable.isLoopback(host: host) { return .local }
+        return .network(target: target, via: via)
     }
 
     func isLocal(protocolName: String, local: String, remote: String, interface: String) -> Bool {

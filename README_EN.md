@@ -135,7 +135,7 @@ To protect privacy, the screenshot keeps only the summary and filter area; the p
 
 AI Lock records every program's network use in the background, one row per program (an app's helper processes count as the app). The top of the page shows the number of programs online today, programs online now, AI-related programs, large uploads today, and live speed.
 
-When a program started by an AI uploads more than 20 MB within a minute, AI Lock pauses it (apps excepted) and a prompt asks what to do:
+When a program started by an AI sends at least 20 MB over identifiable connections within 60 seconds, AI Lock pauses it (apps excepted) and a prompt asks what to do:
 
 - Block: ends the program at once; data already sent cannot be recalled;
 - Allow;
@@ -144,6 +144,10 @@ When a program started by an AI uploads more than 20 MB within a minute, AI Lock
 Without an answer within a minute, the program is resumed or ended as set under "When there's no answer in time". When a program started by an AI reaches an internet address for the first time, the program's details mark it "First reached by the AI" and you get a notification (at most one per AI and hour; you can silence it).
 
 Large uploads by other programs are only marked in the list.
+
+In Network Activity, open a program and expand **Upload analysis** under **Large upload**. With system-wide auditing and a compatible extension, AI Lock shows paths named in an upload command. If none are available, it can show up to five files that the same AI-related process opened for reading in the preceding 60 seconds. You can reveal them in Finder. Older records and events without evidence show “Contents unknown.” Neither a command nor an open event proves a file was sent. This feature does not read file contents, chat text or network request bodies.
+
+Today’s count follows the local calendar day. A new alert is possible after traffic drops below the threshold. Process totals without identifiable connections cannot trigger an alert. Live total speed excludes local proxy hops. Suspected duplicate relays through the same proxy port remain visible and are excluded from today’s count. Sampling and proxy detection can miss transfers.
 
 Search and filter the list (online now, today, all; network scope; AI-related only), export CSV, or pause or clear recording. Records stay on this Mac for 7 days.
 

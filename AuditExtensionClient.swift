@@ -133,6 +133,21 @@ final class ProcessTelemetryClient: ObservableObject {
         return latestConnections.snapshot
     }
 
+    func uploadEvidence(pid: Int32, start: Date, before: Date, completion: @escaping (AuditUploadEvidence) -> Void) {
+        guard freshConnectionSnapshot()?.supportsUploadEvidence == true,
+              let proxy = connection?.remoteObjectProxyWithErrorHandler({ _ in }) as? AILockAuditIPC else { return }
+        let current = generation
+        proxy.uploadEvidence?(pid, start: Int64((start.timeIntervalSince1970 * 1_000_000).rounded()),
+                              before: before.timeIntervalSince1970) { [weak self] data in
+            guard let data, data.count <= 64 * 1024,
+                  let evidence = try? JSONDecoder().decode(AuditUploadEvidence.self, from: data) else { return }
+            DispatchQueue.main.async {
+                guard self?.generation == current else { return }
+                completion(evidence)
+            }
+        }
+    }
+
     func acquire(_ owner: String) {
         owners.insert(owner)
         if timer == nil {

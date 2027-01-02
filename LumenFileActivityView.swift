@@ -174,10 +174,7 @@ private struct AIProtectionDashboard: View {
                         categoryPanel(stats)
                         LumenPanel("AI 工具", code: "TOOLS") {
                             VStack(alignment: .leading, spacing: Lumen.Metrics.s4) {
-                                VStack(alignment: .leading, spacing: 8) {
-                                    subsectionHeading("各 AI 工具", code: "BY TOOL")
-                                    toolPanelContent(stats)
-                                }
+                                toolPanelContent(stats)
                                 Rectangle().fill(Lumen.Palette.hairline).frame(height: 1)
                                 AIRunningPanel(embedded: true)
                             }
@@ -434,14 +431,6 @@ private struct AIProtectionDashboard: View {
                     }
                 }
             }
-        }
-    }
-
-    private func subsectionHeading(_ title: String, code: String) -> some View {
-        HStack(spacing: Lumen.Metrics.s2) {
-            Rectangle().fill(Lumen.Palette.active).frame(width: 3, height: 12).clipShape(RoundedRectangle(cornerRadius: 1.5))
-            Text(L10n.text(title)).font(Lumen.Typo.heading()).foregroundStyle(Lumen.Palette.text)
-            MonoText(text: code, size: 9, weight: .semibold, color: Lumen.Palette.textGhost).tracking(1.1).padding(.leading, 2)
         }
     }
 

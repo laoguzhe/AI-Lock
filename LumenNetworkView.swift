@@ -31,6 +31,7 @@ struct NetworkUploadPrompt: Identifiable, Equatable {
     var askedAt = Date()
     /// Stopped with SIGSTOP until answered; apps are left running, since a paused app hangs its windows.
     var paused = false
+    var evidence: AuditUploadEvidence?
 }
 
 enum NetworkUploadAnswer { case block, allow, allowAlways }
@@ -59,8 +60,7 @@ final class NetworkActivityRecorder: ObservableObject {
         let start: Date?
         var aiTool: String?
         var aiSelf = false
-        var endpoints: [String] = []
-        var instance: String { programID + "@" + (start.map { String($0.timeIntervalSince1970) } ?? "?") }
+        var proxyPorts = Set<Int>()
     }
 
     private var ledger = NetworkActivityLedger()
@@ -81,7 +81,14 @@ final class NetworkActivityRecorder: ObservableObject {
     /// Processes that only showed up in the traffic counters.
     private var resolvedProcesses: [pid_t: ProcessIdentity] = [:]
     /// Per process instance: when, how much went onto the network, and how much of it went where.
-    private var windows: [String: [(date: Date, bytes: Int64, destinations: [String: Int64])]] = [:]
+    private struct UploadSlice {
+        let date: Date
+        var bytes: Int64 = 0
+        var destinations: [String: Int64] = [:]
+        var proxyBytes: [Int: Int64] = [:]
+    }
+    private var windows: [String: [UploadSlice]] = [:]
+    private var clientUploads: [Int: Date] = [:]
     private var reported = Set<String>()
     private var dirty = false
     private var savedAt = Date()
@@ -155,6 +162,7 @@ final class NetworkActivityRecorder: ObservableObject {
         if value {
             timer?.invalidate(); timer = nil; traffic.stop()
             rates = [:]; total = nil
+            resetWindows()
             status = "已暂停记录"
         } else {
             resume()
@@ -172,7 +180,7 @@ final class NetworkActivityRecorder: ObservableObject {
 
     func clear() {
         ledger.clear()
-        reported = []
+        resetWindows()
         publish()
         save()
     }
@@ -215,6 +223,7 @@ final class NetworkActivityRecorder: ObservableObject {
         let novel = ledger.takeNovel(known: &knownAIHosts, learningProxied: Date().timeIntervalSince(proxyDestinationsSince) < Self.proxyLearningPeriod)
         if !novel.isEmpty { reportNovel(novel) }
         var processes: [pid_t: ProcessIdentity] = [:]
+        let proxyPorts = NetworkProxyService.shared.currentTable.inboundPorts
         for connection in observation.connections where connection.pid > 0 {
             let id = NetworkActivityLedger.id(executable: connection.executable, process: connection.process)
             var identity = processes[connection.pid] ?? ProcessIdentity(programID: id, executable: connection.executable, start: connection.processStartTime)
@@ -222,10 +231,8 @@ final class NetworkActivityRecorder: ObservableObject {
                 identity.aiTool = AuditAIRules.displayName(executable: root)
                 identity.aiSelf = connection.attribution == "self"
             }
-            let scope = NetworkEndpoint.scope(connection)
-            let endpoint = Self.label(target: connection.target, remote: connection.remote, via: connection.via)
-            if scope != "监听", scope != "未连接", scope != "本机", !identity.endpoints.contains(endpoint) {
-                if scope == "外网" { identity.endpoints.insert(endpoint, at: 0) } else { identity.endpoints.append(endpoint) }
+            if connection.state == "LISTEN", let port = ProxyTable.split(connection.local)?.port, proxyPorts.contains(port) {
+                identity.proxyPorts.insert(port)
             }
             processes[connection.pid] = identity
         }
@@ -243,19 +250,25 @@ final class NetworkActivityRecorder: ObservableObject {
         programs = ledger.programs.values.sorted { $0.lastSeen > $1.lastSeen }
         live = ledger.live
         connected = ledger.connected
-        let today = Calendar.current.startOfDay(for: Date())
-        ModuleBadgeCenter.shared.report(.network, programs.reduce(0) { $0 + $1.bursts.filter { $0.date >= today }.count })
+        ModuleBadgeCenter.shared.report(.network, programs.reduce(0) { $0 + $1.bursts.filter(\.countsToday).count })
     }
 
     // MARK: Traffic and large uploads
 
     private func identity(_ pid: pid_t) -> ProcessIdentity? {
-        if let identity = snapshotProcesses[pid] { return identity }
         guard pid > 0 else { return nil }
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
         guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { resolvedProcesses.removeValue(forKey: pid); return nil }
         let start = Date(timeIntervalSince1970: TimeInterval(info.pbi_start_tvsec) + TimeInterval(info.pbi_start_tvusec) / 1_000_000)
+        if let identity = snapshotProcesses[pid], identity.start == start { return identity }
+        if let descriptor = ProcessTelemetryClient.shared.descriptor(for: pid, start: start),
+           descriptor.start == Int64((start.timeIntervalSince1970 * 1_000_000).rounded()),
+           !descriptor.executable.isEmpty, let root = descriptor.aiRootExecutable {
+            return ProcessIdentity(programID: NetworkActivityLedger.id(executable: descriptor.executable, process: ""),
+                                   executable: descriptor.executable, start: start, aiTool: AuditAIRules.displayName(executable: root),
+                                   aiSelf: descriptor.attribution == "self")
+        }
         if let cached = resolvedProcesses[pid], cached.start == start { return cached }
         var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         let path = proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 ? String(cString: buffer) : nil
@@ -269,38 +282,67 @@ final class NetworkActivityRecorder: ObservableObject {
 
     private func applyTraffic(_ bytes: [pid_t: NetTopParser.Sample], rates processRates: [pid_t: ProcessNetworkMonitor.Rate], at now: Date) {
         var programRates: [String: NetworkRate] = [:]
-        var sum = NetworkRate(down: 0, up: 0)
-        for (pid, rate) in processRates {
+        for (pid, rate) in processRates where rate.down > 0 || rate.up > 0 {
             guard let identity = identity(pid) else { continue }
             programRates[identity.programID, default: NetworkRate(down: 0, up: 0)].down += max(0, rate.down)
             programRates[identity.programID, default: NetworkRate(down: 0, up: 0)].up += max(0, rate.up)
-            sum.down += max(0, rate.down); sum.up += max(0, rate.up)
         }
         if programRates != rates { rates = programRates }
-        let nextTotal = processRates.isEmpty ? nil : sum
+        let nextTotal = traffic.networkRate().map { NetworkRate(down: $0.down, up: $0.up) }
         if nextTotal != total { total = nextTotal }
+        windows = windows.compactMapValues { window in
+            let recent = window.filter { now.timeIntervalSince($0.date) < Self.uploadWindow }
+            return recent.isEmpty ? nil : recent
+        }
+        reported.formIntersection(windows.keys)
+        clientUploads = clientUploads.filter { now.timeIntervalSince($0.value) < Self.uploadWindow }
+        var pending: [(pid_t, ProcessIdentity, [UploadSlice], Int64)] = []
+        let proxyPorts = NetworkProxyService.shared.currentTable.inboundPorts
         for (pid, sample) in bytes {
             guard let identity = identity(pid) else { continue }
             ledger.addTraffic(id: identity.programID, executable: identity.executable, received: sample.bytesIn, sent: sample.bytesOut, local: sample.localBytes, at: now)
             dirty = true
-            guard sample.bytesOut > 0 else { continue }
-            var destinations: [String: Int64] = [:]
+            // Process totals without a socket can include local IPC. Only attributed flows can trigger a prompt.
+            guard let start = identity.start, sample.bytesOut > 0 else { continue }
+            var slice = UploadSlice(date: now)
             for flow in sample.flows where flow.bytesOut > 0 {
-                destinations[Self.label(flow), default: 0] += Int64(clamping: flow.bytesOut)
+                guard let peer = ProxyTable.split(flow.remote), peer.port > 0, !["", "*", "0.0.0.0", "::"].contains(peer.host),
+                      case .network(let target, let via) = NetworkProxyService.shared.route(protocolName: flow.protocolName,
+                          local: flow.local, remote: flow.remote, interface: flow.interface) else { continue }
+                let count = Int64(clamping: flow.bytesOut)
+                slice.bytes += count
+                slice.destinations[Self.label(target: target, remote: flow.remote, via: via), default: 0] += count
+                if ProxyTable.isLoopback(host: peer.host), proxyPorts.contains(peer.port) {
+                    slice.proxyBytes[peer.port, default: 0] += count
+                }
             }
-            var window = (windows[identity.instance] ?? []).filter { now.timeIntervalSince($0.date) < Self.uploadWindow }
-            window.append((now, Int64(clamping: sample.bytesOut), destinations))
-            windows[identity.instance] = window
-            let sent = window.reduce(Int64(0)) { $0 + $1.bytes }
-            if sent >= Self.uploadThreshold, reported.insert(identity.instance).inserted {
-                var byDestination: [String: Int64] = [:]
-                for entry in window { for (label, bytes) in entry.destinations { byDestination[label, default: 0] += bytes } }
-                let named = byDestination.sorted { $0.value > $1.value }.prefix(5).map { UnitFormat.bytes(UInt64(max(0, $0.value))) + " → " + $0.key }
-                report(pid: pid, identity: identity, bytes: sent, seconds: max(2, Int(now.timeIntervalSince(window[0].date)) + 2),
-                       destinations: named.isEmpty ? Array(identity.endpoints.prefix(5)) : named, at: now)
+            guard slice.bytes > 0 else { continue }
+            let instance = "\(pid)@\(start.timeIntervalSince1970):" + (identity.executable ?? identity.programID)
+            windows[instance, default: []].append(slice)
+            let window = windows[instance] ?? []
+            let sent = window.reduce(0) { $0 + $1.bytes }
+            guard sent >= Self.uploadThreshold else { continue }
+            for port in proxyPorts where window.reduce(0, { $0 + ($1.proxyBytes[port] ?? 0) }) >= Self.uploadThreshold {
+                clientUploads[port] = now
             }
+            if reported.insert(instance).inserted { pending.append((pid, identity, window, sent)) }
         }
-        windows = windows.filter { now.timeIntervalSince($0.value.last?.date ?? .distantPast) < Self.uploadWindow }
+        // Re-arm after a quiet window, including ticks with no outgoing bytes.
+        reported = reported.filter { (windows[$0]?.reduce(0) { $0 + $1.bytes } ?? 0) >= Self.uploadThreshold }
+        for (pid, identity, window, sent) in pending {
+            var byDestination: [String: Int64] = [:]
+            for entry in window { for (label, bytes) in entry.destinations { byDestination[label, default: 0] += bytes } }
+            let named = byDestination.sorted { $0.value > $1.value }.prefix(5).map { UnitFormat.bytes(UInt64(max(0, $0.value))) + " → " + $0.key }
+            let relay = identity.aiTool == nil && identity.proxyPorts.contains { clientUploads[$0] != nil }
+            report(pid: pid, identity: identity, bytes: sent, seconds: min(60, max(2, Int(now.timeIntervalSince(window[0].date)) + 2)),
+                   destinations: named, relay: relay, at: now)
+        }
+    }
+
+    private func resetWindows() {
+        windows = [:]
+        reported = []
+        clientUploads = [:]
     }
 
     /// "app.devin.ai:443 (Clash Verge)" when the proxy named the destination, "127.0.0.1:7890 (Clash Verge)" when it did not.
@@ -309,17 +351,12 @@ final class NetworkActivityRecorder: ObservableObject {
         return (target ?? remote) + " (" + via + ")"
     }
 
-    private static func label(_ flow: NetTopFlow) -> String {
-        switch NetworkProxyService.shared.route(protocolName: flow.protocolName, local: flow.local, remote: flow.remote, interface: flow.interface) {
-        case .local: return flow.remote
-        case .network(let target, let via): return label(target: target, remote: flow.remote, via: via)
-        }
-    }
-
-    private func report(pid: pid_t, identity: ProcessIdentity, bytes: Int64, seconds: Int, destinations: [String], at now: Date) {
-        var burst = NetworkUploadBurst(id: UUID(), date: now, bytes: bytes, seconds: seconds, destinations: destinations, outcome: "仅记录")
+    private func report(pid: pid_t, identity: ProcessIdentity, bytes: Int64, seconds: Int, destinations: [String], relay: Bool, at now: Date) {
+        var burst = NetworkUploadBurst(id: UUID(), date: now, bytes: bytes, seconds: seconds, destinations: destinations, outcome: "仅记录",
+                                       pid: pid, processStart: identity.start, executable: identity.executable,
+                                       aiTool: identity.aiTool, aiSelf: identity.aiSelf, relay: relay)
         // The AI tool's own traffic is its service talking to its vendor; programs it starts are what it does on your machine.
-        if let tool = identity.aiTool, !identity.aiSelf {
+        if let tool = identity.aiTool, !identity.aiSelf, !uploadPrompts.contains(where: { $0.pid == pid && $0.start == identity.start }) {
             let name = NetworkActivityLedger.name(id: identity.programID)
             var prompt = NetworkUploadPrompt(id: burst.id, pid: pid, start: identity.start, programID: identity.programID, program: name,
                                              executable: identity.executable, aiTool: tool, bytes: bytes, seconds: seconds, destinations: burst.destinations)
@@ -334,6 +371,14 @@ final class NetworkActivityRecorder: ObservableObject {
         ledger.record(burst, id: identity.programID, executable: identity.executable)
         dirty = true
         publish()
+        guard !relay, let start = identity.start else { return }
+        let id = burst.id, programID = identity.programID
+        ProcessTelemetryClient.shared.uploadEvidence(pid: pid, start: start, before: now) { [weak self] evidence in
+            guard let self, self.ledger.attach(evidence, burst: id, id: programID) else { return }
+            if let index = self.uploadPrompts.firstIndex(where: { $0.id == id }) { self.uploadPrompts[index].evidence = evidence }
+            self.dirty = true
+            self.publish()
+        }
     }
 
     func answer(_ prompt: NetworkUploadPrompt, _ answer: NetworkUploadAnswer) {
@@ -531,7 +576,7 @@ struct LumenNetworkView: View {
     private var summaryStrip: some View {
         let today = self.today
         let seenToday = recorder.programs.filter { $0.lastSeen >= today }
-        let bursts = recorder.programs.reduce(0) { $0 + $1.bursts.filter { $0.date >= today }.count }
+        let bursts = recorder.programs.reduce(0) { $0 + $1.bursts.filter(\.countsToday).count }
         return HStack(spacing: Lumen.Metrics.s3) {
             tile("今天联网的程序", "\(seenToday.count)", symbol: "app.connected.to.app.below.fill")
             tile("正在联网", "\(recorder.connected.count)", symbol: "arrow.left.arrow.right")
@@ -770,10 +815,10 @@ private struct NetworkProgramRow: View {
                         .foregroundStyle(Lumen.Palette.text)
                         .lineLimit(1)
                     if let tool = program.aiTool {
-                        Pill(program.aiSelf ? "AI" : L10n.format("由 %{0} 启动", arguments: [tool]), tone: .caution)
-                            .help(program.aiSelf ? tool : L10n.format("这个程序由 %{0} 启动", arguments: [tool]))
+                        Pill(program.aiSelf ? "AI" : L10n.format("曾由 %{0} 启动", arguments: [tool]), tone: .caution)
+                            .help(program.aiSelf ? tool : L10n.format("这个程序曾由 %{0} 启动，具体上传来源见记录", arguments: [tool]))
                     }
-                    if let burst = program.bursts.last, Date().timeIntervalSince(burst.date) < 86400 {
+                    if let burst = program.bursts.last(where: \.countsToday) {
                         Pill("大量上传", tone: .danger, symbol: "icloud.and.arrow.up")
                             .help(L10n.format("约 %{0} 秒内上传了 %{1}", arguments: [String(burst.seconds), UnitFormat.bytes(UInt64(max(0, burst.bytes)))]))
                     }
@@ -813,7 +858,7 @@ private struct NetworkProgramRow: View {
                     .padding(.horizontal, 10)
 
                 MonoText(text: program.uploaded > 0 ? UnitFormat.bytes(UInt64(program.uploaded)) : "—", size: 10.5,
-                         color: program.bursts.isEmpty ? Lumen.Palette.textMuted : Lumen.Palette.dangerInk)
+                         color: program.bursts.contains(where: \.countsToday) ? Lumen.Palette.dangerInk : Lumen.Palette.textMuted)
                     .frame(width: 78, alignment: .trailing)
                     .padding(.horizontal, 10)
                 MonoText(text: program.downloaded > 0 ? UnitFormat.bytes(UInt64(program.downloaded)) : "—", size: 10.5, color: Lumen.Palette.textMuted)
@@ -901,6 +946,67 @@ private extension View {
 // MARK: - 程序详情
 // ============================================================================
 
+private struct UploadAnalysisView: View {
+    let burst: NetworkUploadBurst
+
+    private var summary: String {
+        if burst.relay == true { return "疑似代理转发" }
+        guard let evidence = burst.evidence else { return "内容未知" }
+        return evidence.commandHost == nil ? "可能相关的文件" : "上传命令指定的文件"
+    }
+
+    private var basis: String {
+        if burst.pid == nil { return "旧记录没有保存文件线索，所列地址也可能只是当时的连接。" }
+        if burst.relay == true { return "同期有程序向这个代理端口大量发送数据，可能是同一笔传输，未重复计入今日次数。" }
+        guard let evidence = burst.evidence else { return "只记录到发送流量，无法确认发送了哪些文件或文字。" }
+        return evidence.commandHost == nil
+            ? "同一进程在提醒前 60 秒内以可读方式打开过这些文件。打开文件不代表上传。"
+            : "同一进程的上传命令指定了以下路径。无法确认实际发送的内容或传输是否完成。"
+    }
+
+    var body: some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L10n.text(basis)).foregroundStyle(Lumen.Palette.textMuted)
+                if let pid = burst.pid {
+                    HStack {
+                        Text("PID \(String(pid))")
+                        if let tool = burst.aiTool {
+                            Text(L10n.format(burst.aiSelf == true ? "%{0} 本身" : "由 %{0} 启动", arguments: [tool]))
+                        } else { Text(L10n.text("未确认 AI 来源")) }
+                    }
+                    if let executable = burst.executable {
+                        Text(verbatim: executable).font(Lumen.Typo.mono(11)).textSelection(.enabled)
+                    }
+                }
+                if let evidence = burst.evidence {
+                    if let host = evidence.commandHost {
+                        Text(L10n.format("命令目标 · %{0} → %{1}", arguments: [(evidence.executable as NSString).lastPathComponent, host]))
+                            .textSelection(.enabled)
+                    }
+                    ForEach(Array(evidence.files.enumerated()), id: \.offset) { _, file in
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(file.date.formatted(date: .omitted, time: .standard)).foregroundStyle(Lumen.Palette.textFaint)
+                            Text(verbatim: file.path).font(Lumen.Typo.mono(11)).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button(L10n.text("在访达中显示")) {
+                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: file.path)])
+                            }.lumenButton(.plain)
+                        }
+                    }
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 4)
+        } label: {
+            Text(L10n.text("上传内容分析") + " · " + L10n.text(summary))
+        }
+        .font(Lumen.Typo.caption())
+        .foregroundStyle(Lumen.Palette.text)
+    }
+}
+
 private struct NetworkProgramDetailView: View {
     @ObservedObject private var recorder = NetworkActivityRecorder.shared
     let programID: String
@@ -955,7 +1061,7 @@ private struct NetworkProgramDetailView: View {
                     DetailPair(key: "本机程序间传输", value: UnitFormat.bytes(UInt64(program.localTransferred)))
                 }
                 if let tool = program.aiTool {
-                    DetailPair(key: "AI 关系", value: program.aiSelf ? L10n.format("%{0} 本身", arguments: [tool]) : L10n.format("由 %{0} 启动", arguments: [tool]))
+                    DetailPair(key: "曾关联的 AI", value: program.aiSelf ? L10n.format("%{0} 本身", arguments: [tool]) : L10n.format("由 %{0} 启动", arguments: [tool]))
                 }
                 Text(L10n.text("流量从记录开始累计，不含和本机其他程序之间的传输；每隔几秒查看一次连接，很短的连接可能没被记下，但它的流量仍计入累计。"))
                     .font(Lumen.Typo.caption())
@@ -970,23 +1076,25 @@ private struct NetworkProgramDetailView: View {
         LumenPanel("大量上传", code: "\(program.bursts.count)") {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(program.bursts.reversed()) { burst in
-                    HStack(alignment: .firstTextBaseline, spacing: Lumen.Metrics.s3) {
-                        Text(burst.date.formatted(date: .abbreviated, time: .standard))
-                            .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
-                            .frame(width: 140, alignment: .leading)
-                        VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .firstTextBaseline, spacing: Lumen.Metrics.s3) {
+                            Text(burst.date.formatted(date: .abbreviated, time: .standard))
+                                .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
                             Text(L10n.format("约 %{0} 秒内上传了 %{1}", arguments: [String(burst.seconds), UnitFormat.bytes(UInt64(max(0, burst.bytes)))]))
                                 .font(Lumen.Typo.dense()).foregroundStyle(Lumen.Palette.text)
-                            if !burst.destinations.isEmpty {
-                                MonoText(text: burst.destinations.joined(separator: "  "), size: 10.5, color: Lumen.Palette.textMuted)
-                                    .lineLimit(2)
-                            }
+                            Spacer(minLength: 0)
+                            Pill(burst.outcome, tone: burst.outcome == "你已拦截" ? .active : burst.outcome == "仅记录" ? .neutral : .caution)
                         }
-                        Spacer(minLength: 0)
-                        Pill(burst.outcome, tone: burst.outcome == "你已拦截" ? .active : burst.outcome == "仅记录" ? .neutral : .caution)
-                    }
+                        if !burst.destinations.isEmpty {
+                            Text(verbatim: burst.destinations.joined(separator: "  "))
+                                .font(Lumen.Typo.mono(11)).foregroundStyle(Lumen.Palette.textMuted)
+                                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        }
+                        UploadAnalysisView(burst: burst)
+                    }.padding(.vertical, 4)
+                    Divider()
                 }
-                Text(L10n.text("上传量按程序统计，不含和本机其他程序之间的传输；地址前的数字是这段时间发往它的量，经代理的连接按代理报告的真实去向列出。只有 AI 启动的程序会弹窗询问。"))
+                Text(L10n.text("按进程统计 60 秒内的发送量，达到 20 MB 时记录。代理未提供去向时显示代理地址。文件线索来自全机审计，不读取文件正文。"))
                     .font(Lumen.Typo.caption())
                     .foregroundStyle(Lumen.Palette.textFaint)
                     .fixedSize(horizontal: false, vertical: true)

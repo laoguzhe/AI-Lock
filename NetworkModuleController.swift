@@ -87,6 +87,16 @@ struct NetworkUploadBurst: Codable, Identifiable, Equatable {
     let destinations: [String]
     /// "仅记录", "等待你的选择", "你已拦截", "你已放行", "总是允许", "未回答，程序已结束".
     var outcome: String
+    // Optional so a legacy entry never borrows the program's current AI or file history.
+    var pid: Int32?
+    var processStart: Date?
+    var executable: String?
+    var aiTool: String?
+    var aiSelf: Bool?
+    var evidence: AuditUploadEvidence?
+    var relay: Bool?
+
+    var countsToday: Bool { relay != true && Calendar.current.isDateInToday(date) }
 }
 
 /// Everything one program did on the network: one row on the page. Helpers inside an app bundle count as the app.
@@ -143,7 +153,7 @@ struct NetworkActivityLedger {
     private(set) var connected = Set<String>()
     private var sockets = Set<String>()
     /// Destinations added since the last `takeNovel`, as program id and destination id.
-    private var fresh: [(String, String)] = []
+    private var fresh: [(String, String, String)] = []
 
     init(programs: [NetworkProgram] = []) {
         for program in programs { self.programs[program.id] = program }
@@ -195,7 +205,9 @@ struct NetworkActivityLedger {
                 program.destinations.append(NetworkDestination(id: key, protocolName: connection.protocolName, endpoint: endpoint, scope: scope,
                                                                service: NetworkEndpoint.service(endpoint: endpoint), firstSeen: now, lastSeen: now, connections: 1,
                                                                via: connection.via, address: connection.targetAddress))
-                if scope == "外网", program.aiTool != nil, !program.aiSelf { fresh.append((id, key)) }
+                if scope == "外网", connection.aiRootExecutable != nil, let tool = program.aiTool, !program.aiSelf {
+                    fresh.append((id, key, tool))
+                }
             }
             programs[id] = program
         }
@@ -212,8 +224,8 @@ struct NetworkActivityLedger {
     mutating func takeNovel(known: inout [String: Set<String>], learningProxied: Bool = false) -> [(tool: String, program: String, endpoint: String)] {
         defer { fresh = [] }
         var novel: [(tool: String, program: String, endpoint: String)] = []
-        for (id, key) in fresh {
-            guard var program = programs[id], let tool = program.aiTool, let index = program.destinations.firstIndex(where: { $0.id == key }) else { continue }
+        for (id, key, tool) in fresh {
+            guard var program = programs[id], let index = program.destinations.firstIndex(where: { $0.id == key }) else { continue }
             let destination = program.destinations[index]
             let isNew = known[tool, default: []].insert(destination.host).inserted
             // A new domain counts even on an address reached before: unrelated sites share the same CDN addresses.
@@ -256,9 +268,19 @@ struct NetworkActivityLedger {
         programs[id]?.bursts[index].outcome = outcome
     }
 
+    mutating func attach(_ evidence: AuditUploadEvidence, burst: UUID, id: String) -> Bool {
+        guard let index = programs[id]?.bursts.firstIndex(where: { $0.id == burst }),
+              programs[id]?.bursts[index].executable == evidence.executable else { return false }
+        programs[id]?.bursts[index].evidence = evidence
+        return true
+    }
+
     mutating func trim(now: Date) {
         let cutoff = now.addingTimeInterval(-Self.retention)
         programs = programs.filter { $0.value.lastSeen >= cutoff || live.contains($0.key) }
+        for id in Array(programs.keys) where (programs[id]?.bursts.first?.date ?? .distantFuture) < cutoff {
+            programs[id]?.bursts.removeAll { $0.date < cutoff }
+        }
         for (id, program) in programs where program.destinations.count > Self.destinationLimit {
             programs[id]?.destinations = Array(program.destinations.sorted { $0.lastSeen > $1.lastSeen }.prefix(Self.destinationLimit))
         }
