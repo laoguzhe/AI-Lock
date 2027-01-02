@@ -170,13 +170,14 @@ private struct AIProtectionDashboard: View {
                     VStack(alignment: .leading, spacing: Lumen.Metrics.s3) {
                         hero(stats)
                         tiles(stats)
-                        AIRunningPanel()
-                        AgentConfigPanel()
                         HStack(alignment: .top, spacing: Lumen.Metrics.s3) {
                             trendPanel(stats).frame(maxWidth: .infinity)
                             toolPanel(stats).frame(width: 300)
                         }
                         categoryPanel(stats)
+                        LumenPanel("AI 工具", code: "TOOLS") {
+                            AIRunningPanel(embedded: true)
+                        }
                         recentPanel
                         Text(L10n.text("危险程度和说明按规则推断，帮你快速判断；需要核实时点「详情」或「全部记录」。"))
                             .font(Lumen.Typo.caption())
@@ -2311,49 +2312,74 @@ final class AgentConfigInspector: ObservableObject {
 
 /// Settings that let an AI act without asking, and the MCP servers each tool loads, in plain words.
 struct AgentConfigPanel: View {
+    var embedded = false
+    var toolFilter: String? = nil
     @ObservedObject private var inspector = AgentConfigInspector.shared
     @State private var showServers = false
     @State private var expanded: Set<String> = []
     private let tick = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
 
+    init(embedded: Bool = false, toolFilter: String? = nil) {
+        self.embedded = embedded
+        self.toolFilter = toolFilter
+    }
+
     var body: some View {
-        LumenPanel("AI 工具配置体检", code: "CONFIG") {
-            VStack(alignment: .leading, spacing: 8) {
-                if inspector.findings.isEmpty {
-                    Text(L10n.text("没有发现需要注意的设置。"))
-                        .font(Lumen.Typo.dense()).foregroundStyle(Lumen.Palette.textMuted)
-                } else {
-                    ForEach(AgentConfigGroup.groups(inspector.findings)) { group in row(group) }
-                }
-                HStack(spacing: 8) {
-                    Button(L10n.format(showServers ? "收起 MCP 插件清单" : "查看 MCP 插件清单（%{0} 个）", arguments: [String(inspector.servers.count)])) { showServers.toggle() }
-                        .lumenButton(.plain, compact: true)
-                        .disabled(inspector.servers.isEmpty)
-                    Spacer(minLength: 4)
-                    if inspector.findings.contains(where: { $0.title == "新增了 MCP 插件" }) {
-                        Button(L10n.text("知道了")) { inspector.acknowledge() }
-                            .lumenButton(.secondary, compact: true)
-                            .help(L10n.text("把现在的插件都记为你自己装的，以后再有新增时提醒"))
+        Group {
+            if embedded {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: Lumen.Metrics.s2) {
+                        Rectangle().fill(Lumen.Palette.active).frame(width: 3, height: 12).clipShape(RoundedRectangle(cornerRadius: 1.5))
+                        Text(L10n.text("AI 工具配置体检")).font(Lumen.Typo.heading()).foregroundStyle(Lumen.Palette.text)
+                        MonoText(text: "CONFIG", size: 9, weight: .semibold, color: Lumen.Palette.textGhost).tracking(1.1).padding(.leading, 2)
                     }
+                    .padding(.bottom, 9)
+                    configContent
                 }
-                if showServers {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(inspector.servers) { server in
-                            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                Text(server.tool).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint).frame(width: 90, alignment: .leading)
-                                Text(server.name).font(Lumen.Typo.dense()).foregroundStyle(Lumen.Palette.text).frame(width: 140, alignment: .leading).lineLimit(1)
-                                Text(server.shown).font(Lumen.Typo.mono(10.5)).foregroundStyle(Lumen.Palette.textMuted).lineLimit(1).truncationMode(.middle)
-                                    .textSelection(.enabled)
-                            }
-                        }
-                    }
-                    .padding(10)
-                    .background(Lumen.Palette.sunken, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                }
+            } else {
+                LumenPanel("AI 工具配置体检", code: "CONFIG") { configContent }
             }
         }
         .onAppear { inspector.refresh() }
         .onReceive(tick) { _ in inspector.refresh() }
+    }
+
+    private var configContent: some View {
+        let findings = inspector.findings.filter { toolFilter == nil || $0.tool == toolFilter }
+        let servers = inspector.servers.filter { toolFilter == nil || $0.tool == toolFilter }
+        VStack(alignment: .leading, spacing: 8) {
+            if findings.isEmpty {
+                Text(L10n.text("没有发现需要注意的设置。"))
+                    .font(Lumen.Typo.dense()).foregroundStyle(Lumen.Palette.textMuted)
+            } else {
+                ForEach(AgentConfigGroup.groups(findings)) { group in row(group) }
+            }
+            HStack(spacing: 8) {
+                Button(L10n.format(showServers ? "收起 MCP 插件清单" : "查看 MCP 插件清单（%{0} 个）", arguments: [String(servers.count)])) { showServers.toggle() }
+                    .lumenButton(.plain, compact: true)
+                    .disabled(servers.isEmpty)
+                Spacer(minLength: 4)
+                if findings.contains(where: { $0.title == "新增了 MCP 插件" }) {
+                    Button(L10n.text("知道了")) { inspector.acknowledge() }
+                        .lumenButton(.secondary, compact: true)
+                        .help(L10n.text("把现在的插件都记为你自己装的，以后再有新增时提醒"))
+                }
+            }
+            if showServers {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(servers) { server in
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(server.tool).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint).frame(width: 90, alignment: .leading)
+                            Text(server.name).font(Lumen.Typo.dense()).foregroundStyle(Lumen.Palette.text).frame(width: 140, alignment: .leading).lineLimit(1)
+                            Text(server.shown).font(Lumen.Typo.mono(10.5)).foregroundStyle(Lumen.Palette.textMuted).lineLimit(1).truncationMode(.middle)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+                .padding(10)
+                .background(Lumen.Palette.sunken, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        }
     }
 
     private func row(_ group: AgentConfigGroup) -> some View {

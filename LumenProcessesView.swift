@@ -310,6 +310,7 @@ final class AIProcessWatcher: ObservableObject {
 // ============================================================================
 
 struct AIRunningPanel: View {
+    var embedded = false
     @ObservedObject private var watcher = AIProcessWatcher.shared
     @State private var expanded: String?
     @State private var pending: [MonitoredProcess] = []
@@ -318,24 +319,22 @@ struct AIRunningPanel: View {
     private static let shownPerGroup = 8
 
     var body: some View {
-        let groups = watcher.groups
-        LumenPanel("正在运行的 AI", code: "RUNNING", trailing: AnyView(
-            Button(L10n.text("全部进程")) { AIActivityNavigation.showProcesses() }
-                .lumenButton(.plain, compact: true)
-                .disabled(!watcher.available)
-        )) {
-            VStack(alignment: .leading, spacing: 2) {
-                if !watcher.available {
-                    note(L10n.text("连接审计扩展后，这里会显示正在运行的 AI，以及它们启动的程序。"))
-                } else if groups.isEmpty {
-                    note(L10n.text("现在没有 AI 在运行。"))
-                } else {
-                    ForEach(groups) { group in
-                        row(group)
-                        if expanded == group.id { details(group) }
-                    }
+        Group {
+            if embedded {
+                VStack(alignment: .leading, spacing: 0) {
+                    sectionHeader("正在运行的 AI", code: "RUNNING", trailing: AnyView(
+                        Button(L10n.text("全部进程")) { AIActivityNavigation.showProcesses() }
+                            .lumenButton(.plain, compact: true)
+                            .disabled(!watcher.available)
+                    ))
+                    runningContent
                 }
-                if let message { note(message).padding(.top, 4) }
+            } else {
+                LumenPanel("正在运行的 AI", code: "RUNNING", trailing: AnyView(
+                    Button(L10n.text("全部进程")) { AIActivityNavigation.showProcesses() }
+                        .lumenButton(.plain, compact: true)
+                        .disabled(!watcher.available)
+                )) { runningContent }
             }
         }
         .alert(confirmTitle, isPresented: $confirming) {
@@ -344,6 +343,34 @@ struct AIRunningPanel: View {
         } message: {
             Text(L10n.text("会先请求正常退出，3 秒后仍在运行的会被强制结束。未保存的内容可能丢失。"))
         }
+    }
+
+    private var runningContent: some View {
+        let groups = watcher.groups
+        return VStack(alignment: .leading, spacing: 2) {
+            if !watcher.available {
+                note(L10n.text("连接审计扩展后，这里会显示正在运行的 AI，以及它们启动的程序。"))
+            } else if groups.isEmpty {
+                note(L10n.text("现在没有 AI 在运行。"))
+            } else {
+                ForEach(groups) { group in
+                    row(group)
+                    if expanded == group.id { details(group) }
+                }
+            }
+            if let message { note(message).padding(.top, 4) }
+        }
+    }
+
+    private func sectionHeader(_ title: String, code: String, trailing: AnyView?) -> some View {
+        HStack(spacing: Lumen.Metrics.s2) {
+            Rectangle().fill(Lumen.Palette.active).frame(width: 3, height: 12).clipShape(RoundedRectangle(cornerRadius: 1.5))
+            Text(L10n.text(title)).font(Lumen.Typo.heading()).foregroundStyle(Lumen.Palette.text)
+            MonoText(text: code, size: 9, weight: .semibold, color: Lumen.Palette.textGhost).tracking(1.1).padding(.leading, 2)
+            Spacer(minLength: Lumen.Metrics.s2)
+            if let trailing { trailing }
+        }
+        .padding(.bottom, 9)
     }
 
     private var confirmTitle: String {
@@ -441,6 +468,8 @@ struct AIRunningPanel: View {
                 }
             }
             .padding(.top, 4)
+            Rectangle().fill(Lumen.Palette.hairline).frame(height: 1).padding(.vertical, 7)
+            AgentConfigPanel(embedded: true, toolFilter: group.tool)
         }
         .padding(.leading, 40)
         .padding(.trailing, 6)

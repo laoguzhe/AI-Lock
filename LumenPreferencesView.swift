@@ -455,7 +455,7 @@ struct AIActivitySettingsSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            PageHeader(title: "AI 活动设置", eyebrow: "AI / SETTINGS") {
+            PageHeader(title: "AI 活动设置", subtitle: "选择 AI 遇到敏感操作时的处理方式") {
                 Button(L10n.text("完成"), action: onClose)
                     .lumenButton(.primary)
                     .keyboardShortcut(.cancelAction)
@@ -478,11 +478,13 @@ struct LumenAIAuditSettingsView: View {
     @ObservedObject private var extensions = SystemExtensionController.shared
     @State private var confirmEnforce = false
     @State private var exceptions = ""
+    @State private var showAdvanced = false
+    @State private var showAllowed = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Lumen.Metrics.s4) {
-            LumenPanel("防护方式", code: "MODE") {
-                VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
+        VStack(alignment: .leading, spacing: Lumen.Metrics.s3) {
+            LumenPanel("遇到危险操作时", symbol: "hand.raised") {
+                VStack(alignment: .leading, spacing: Lumen.Metrics.s3) {
                     Picker(L10n.text("防护方式"), selection: Binding(get: { audit.protection.mode }, set: { mode in
                         if mode == .enforce { confirmEnforce = true; return }
                         var settings = audit.protection
@@ -494,12 +496,11 @@ struct LumenAIAuditSettingsView: View {
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     Text(L10n.text(audit.protection.mode.detail))
-                        .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textMuted)
+                        .font(Lumen.Typo.dense()).foregroundStyle(Lumen.Palette.textMuted)
                         .fixedSize(horizontal: false, vertical: true)
                     if audit.protection.mode == .ask {
-                        Text(L10n.text("询问弹窗出现在屏幕右上角；到系统规定的截止时间（通常十几秒）仍未回答时，按下面的设置处理并记录。"))
+                        Text(L10n.text("弹窗通常出现在屏幕右上角。超时后按下面的选项处理。"))
                             .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
-                            .fixedSize(horizontal: false, vertical: true)
                         Picker(L10n.text("没来得及回答时"), selection: Binding(get: { audit.protection.timeoutBlocks }, set: { blocks in
                             var settings = audit.protection
                             settings.timeoutBlocks = blocks
@@ -508,41 +509,48 @@ struct LumenAIAuditSettingsView: View {
                             Text(L10n.text("放行（AI 能继续工作）")).tag(false)
                             Text(L10n.text("拦截（更安全）")).tag(true)
                         }
-                        .pickerStyle(.radioGroup)
-                        .font(Lumen.Typo.dense())
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 340)
                     }
                     Text(L10n.text(audit.protectionStatus)).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
                 }
             }
-            LumenPanel("总是允许的操作", code: "ALLOW LIST") {
-                VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
-                    if audit.alwaysAllowed.isEmpty {
-                        Text(L10n.text("还没有设为总是允许或不再提醒的操作。在询问弹窗里点「总是允许」，或在通知上点「不再提醒」后会出现在这里。"))
-                            .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
-                            .fixedSize(horizontal: false, vertical: true)
-                    } else {
-                        ForEach(audit.alwaysAllowed.filter { $0.holds() }) { rule in
-                            HStack(spacing: Lumen.Metrics.s3) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(rule.tool + " · " + L10n.text(rule.title)).font(Lumen.Typo.dense())
-                                    if !rule.rule.isEmpty {
-                                        Text(rule.rule).font(Lumen.Typo.mono(10)).foregroundStyle(Lumen.Palette.textFaint)
-                                            .lineLimit(1).truncationMode(.middle)
+            LumenPanel("自动放行", symbol: "checkmark.shield") {
+                let rules = audit.alwaysAllowed.filter { $0.holds() }
+                if rules.isEmpty {
+                    Text(L10n.text("目前没有自动放行的操作。"))
+                        .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
+                } else {
+                    DisclosureGroup(L10n.format("查看 %{0} 项自动放行", arguments: [String(rules.count)]), isExpanded: $showAllowed) {
+                        VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
+                            ForEach(rules) { rule in
+                                HStack(spacing: Lumen.Metrics.s3) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(rule.tool + " · " + L10n.text(rule.title)).font(Lumen.Typo.dense())
+                                        if !rule.rule.isEmpty {
+                                            Text(rule.rule).font(Lumen.Typo.mono(10)).foregroundStyle(Lumen.Palette.textFaint)
+                                                .lineLimit(1).truncationMode(.middle)
+                                        }
+                                        if let until = rule.until {
+                                            Text(L10n.format("放行到 %{0}", arguments: [until.formatted(.dateTime.hour().minute().locale(Locale(identifier: L10n.isEnglish ? "en_US" : "zh_CN")))]))
+                                                .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
+                                        }
                                     }
-                                    if let until = rule.until {
-                                        Text(L10n.format("放行到 %{0}", arguments: [until.formatted(.dateTime.hour().minute().locale(Locale(identifier: L10n.isEnglish ? "en_US" : "zh_CN")))]))
-                                            .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
-                                    }
+                                    Spacer()
+                                    Button(L10n.text(rule.rule.isEmpty ? "恢复提醒" : "恢复询问")) { audit.removeAlwaysAllow(rule) }
+                                        .lumenButton(.secondary, compact: true)
                                 }
-                                Spacer()
-                                Button(L10n.text(rule.rule.isEmpty ? "恢复提醒" : "恢复询问")) { audit.removeAlwaysAllow(rule) }
-                                    .lumenButton(.secondary, compact: true)
+                                .padding(.vertical, 3)
                             }
                         }
+                        .padding(.top, Lumen.Metrics.s2)
                     }
+                    .font(Lumen.Typo.dense())
                 }
             }
-            LumenPanel("保护范围（高级）", code: "PROTECTION") {
+            DisclosureGroup(isExpanded: $showAdvanced) {
+              VStack(alignment: .leading, spacing: Lumen.Metrics.s3) {
+            LumenPanel("保护范围", symbol: "slider.horizontal.3") {
                 VStack(alignment: .leading, spacing: Lumen.Metrics.s3) {
                     Text(L10n.text("只对 AI 以及它启动的命令生效，其他程序不受影响。"))
                         .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textMuted)
@@ -590,7 +598,7 @@ struct LumenAIAuditSettingsView: View {
                     }
                 }
             }
-            LumenPanel("AI 调用监视", code: "AGENT HOOKS") {
+            LumenPanel("AI 调用记录", symbol: "waveform.path") {
                 VStack(alignment: .leading, spacing: Lumen.Metrics.s2) {
                     Text(L10n.text("选择要记录调用信息的 AI 工具。接入后需重启对应程序生效。"))
                         .font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textMuted)
@@ -611,6 +619,17 @@ struct LumenAIAuditSettingsView: View {
                     }
                 }
             }
+              }
+              .padding(.top, Lumen.Metrics.s2)
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.text("高级选项")).font(Lumen.Typo.heading()).foregroundStyle(Lumen.Palette.text)
+                    Text(L10n.text("保护范围、例外程序和 AI 调用记录")).font(Lumen.Typo.caption()).foregroundStyle(Lumen.Palette.textFaint)
+                }
+            }
+            .padding(12)
+            .background(Lumen.Palette.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Lumen.Palette.hairline, lineWidth: 1))
         }
         .onAppear { exceptions = audit.protection.exceptions.joined(separator: "\n") }
         .alert(L10n.text("开启自动拦截？"), isPresented: $confirmEnforce) {
