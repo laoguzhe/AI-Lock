@@ -1,20 +1,6 @@
 import Foundation
 import Darwin
 
-struct AnalyzedFile: Identifiable {
-    let url: URL
-    let size: Int64
-    var id: String { url.path }
-}
-
-struct StorageCategory: Identifiable {
-    let name: String
-    let size: Int64
-    let count: Int
-    var id: String { name }
-}
-
-
 enum FilesystemPath {
     /// Resolve ancestors while keeping a changed leaf itself, including a new symlink.
     static func eventLocation(_ url: URL) -> URL {

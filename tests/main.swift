@@ -230,23 +230,6 @@ let saturated = overflowTracker.sample(["a": counters(.max), "b": counters(.max)
 expect(saturated.download == UInt64.max && saturated.received == UInt64.max, "extreme counters and rates saturate safely")
 
 
-let scanRoot = root.appendingPathComponent("scan")
-try FileManager.default.createDirectory(at: scanRoot, withIntermediateDirectories: true)
-for index in 1...12 {
-    try Data(repeating: UInt8(index), count: index * 8192).write(to: scanRoot.appendingPathComponent("\(index).pdf"))
-}
-try Data(repeating: 1, count: 100000).write(to: scanRoot.appendingPathComponent(".hidden"))
-try FileManager.default.createSymbolicLink(at: scanRoot.appendingPathComponent("alias"), withDestinationURL: outside)
-let scan = FileScanService.scan(root: scanRoot, threshold: 1, limit: 3)
-expect(scan.scannedFiles == 12 && scan.matchingFiles == 12 && scan.largestFiles.count == 3, "one scan counts all ordinary files while retaining only top K")
-expect(scan.largestFiles.map { $0.url.lastPathComponent } == ["12.pdf", "11.pdf", "10.pdf"], "bounded heap retains the largest files in order")
-expect(scan.categories.first?.count == 12 && scan.categories.first?.name == "文档", "categories cover all scanned files independently of top K")
-expect(FileScanService.scan(root: scanRoot, threshold: .max).matchingFiles == 0, "large-file threshold does not alter category totals")
-let cancelled = ScanCancellation(); cancelled.cancel()
-expect(FileScanService.scan(root: scanRoot, cancellation: cancelled).cancelled, "cancelled scan performs no enumeration")
-expect(FileScanService.scan(root: file).error != nil, "invalid scan root reports an error rather than empty success")
-expect(FileScanService.scan(root: scanRoot, limit: 0).largestFiles.isEmpty, "category-only scan has bounded zero file results")
-
 let catalogRoot = root.appendingPathComponent("applications")
 let nestedApp = catalogRoot.appendingPathComponent("Utilities/测试应用.app")
 try FileManager.default.createDirectory(at: nestedApp.appendingPathComponent("Contents"), withIntermediateDirectories: true)
@@ -324,21 +307,6 @@ RunLoop.main.run(until: Date().addingTimeInterval(0.4))
 expect(liveDirectory.events.count == afterStop, "directory monitor stops delivering after shutdown")
 
 
-let latestScanService = FileActivityService(scanner: { directory, _, _ in
-    if directory.lastPathComponent == "old" { Thread.sleep(forTimeInterval: 0.06) }
-    var result = FileScanSnapshot(); result.scannedFiles = directory.lastPathComponent == "old" ? 1 : 2
-    return result
-})
-latestScanService.start(root: root.appendingPathComponent("old"))
-latestScanService.start(root: root.appendingPathComponent("new"))
-RunLoop.main.run(until: Date().addingTimeInterval(0.15))
-if case let .ready(result) = latestScanService.state { expect(result.scannedFiles == 2, "older scan completion cannot replace the latest request") }
-else { expect(false, "latest scan state") }
-latestScanService.start(root: root.appendingPathComponent("old")); latestScanService.cancel()
-RunLoop.main.run(until: Date().addingTimeInterval(0.1))
-if case .cancelled = latestScanService.state { expect(true, "cancelled scan cannot publish a late result") }
-else { expect(false, "cancelled scan state") }
-
 var unidentified = connections
 unidentified[2].processStartTime = Date(timeIntervalSince1970: 100)
 let stalePorts = NetworkObservation(connections: unidentified, sampledAt: .now, age: 1)
@@ -355,39 +323,6 @@ defer { corruptHistoryDefaults.removePersistentDomain(forName: corruptHistorySui
 let invalidPoint = NetworkHistoryPoint(timestamp: historyMinute, bytesPerSecond: 10, observedSeconds: 1e100)
 corruptHistoryDefaults.set(try JSONEncoder().encode([invalidPoint]), forKey: "network.history.1h.v2")
 expect(NetworkHistory(defaults: corruptHistoryDefaults, now: historyMinute.addingTimeInterval(30)).points.isEmpty, "corrupt persisted observation duration cannot reach chart integer conversion")
-
-let refreshLock = NSLock()
-var refreshCount = 0
-let refreshActivity = FileActivityService(scanner: { _, _, _ in
-    refreshLock.lock(); refreshCount += 1; refreshLock.unlock()
-    Thread.sleep(forTimeInterval: 0.03)
-    return FileScanSnapshot()
-})
-let directoryAnalysisTest = DirectoryAnalysisController(activity: refreshActivity, delay: 0.02)
-directoryAnalysisTest.start(root: root)
-let refreshEvent = DirectoryActivityEvent(id: 1, date: .now, path: root.appendingPathComponent("changed").path, kind: "修改", needsRescan: false)
-for _ in 0..<100 { directoryAnalysisTest.receive([refreshEvent]) }
-let coalescingDeadline = Date().addingTimeInterval(5)
-while Date() < coalescingDeadline {
-    refreshLock.lock(); let count = refreshCount; refreshLock.unlock()
-    if count >= 2, case .ready = refreshActivity.state { break }
-    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
-}
-refreshLock.lock(); let coalescedCount = refreshCount; refreshLock.unlock()
-expect(coalescedCount == 2, "directory changes during a scan produce one follow-up scan without cancelling current work")
-directoryAnalysisTest.receive([DirectoryActivityEvent(id: 2, date: .now, path: "/unrelated", kind: "事件丢失", needsRescan: true)])
-let recoveryDeadline = Date().addingTimeInterval(5)
-while Date() < recoveryDeadline {
-    refreshLock.lock(); let count = refreshCount; refreshLock.unlock()
-    if count >= 3, case .ready = refreshActivity.state { break }
-    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
-}
-refreshLock.lock(); let recoveredCount = refreshCount; refreshLock.unlock()
-expect(recoveredCount == 3, "dropped event notification schedules a complete recovery scan")
-directoryAnalysisTest.receive([refreshEvent]); directoryAnalysisTest.stop()
-RunLoop.main.run(until: Date().addingTimeInterval(0.1))
-refreshLock.lock(); let stoppedCount = refreshCount; refreshLock.unlock()
-expect(stoppedCount == 3 && directoryAnalysisTest.root == nil, "stopping directory analysis invalidates pending recovery work")
 
 let catalogLock = NSLock()
 var catalogScans = 0
@@ -437,40 +372,6 @@ expect(auditLines.count == 4 && auditLines.contains(where: { ($0["count"] as? In
 let failingAuditWriter = BoundedAuditWriter { _ in throw NSError(domain: "fixture", code: 1) }
 failingAuditWriter.submit(["kind": "fixture"]); failingAuditWriter.flush()
 expect(failingAuditWriter.outputFailed, "audit output failure stops the writer without blocking the event producer")
-
-let indexedRoot = root.appendingPathComponent("indexed")
-try FileManager.default.createDirectory(at: indexedRoot, withIntermediateDirectories: true)
-let indexedA = indexedRoot.appendingPathComponent("a.png")
-let indexedB = indexedRoot.appendingPathComponent("b%_.txt")
-try Data(repeating: 1, count: 16384).write(to: indexedA)
-try Data(repeating: 2, count: 8192).write(to: indexedB)
-let directoryIndex = DirectoryIndex(directory: root.appendingPathComponent("directory-index"))
-let indexInitial = directoryIndex.update(root: indexedRoot, events: nil, threshold: 0)
-let indexBaseline = FileScanService.scan(root: indexedRoot, threshold: 0)
-expect(indexInitial.error == nil && indexInitial.scannedFiles == indexBaseline.scannedFiles && indexInitial.largestFiles.map { $0.url.resolvingSymlinksInPath().path } == indexBaseline.largestFiles.map { $0.url.resolvingSymlinksInPath().path }, "persistent index initially matches single-pass file analysis")
-try FileManager.default.removeItem(at: indexedB)
-let indexDelete = directoryIndex.update(root: indexedRoot, events: [DirectoryActivityEvent(id: 42, date: .now, path: indexedB.path, kind: "删除", needsRescan: false)], threshold: 0)
-expect(indexDelete.scannedFiles == 1 && indexDelete.largestFiles.first?.url.resolvingSymlinksInPath().path == indexedA.resolvingSymlinksInPath().path && !indexDelete.indexWasRebuilt, "incremental index deletes only the changed path including SQL wildcard characters")
-expect(DirectoryIndex(directory: root.appendingPathComponent("directory-index")).resumeCursor(root: indexedRoot) == 42, "reopened directory index restores its committed event cursor")
-let indexedC = indexedRoot.appendingPathComponent("renamed.txt")
-try FileManager.default.moveItem(at: indexedA, to: indexedC)
-let renameEvents = [indexedA, indexedC].map { DirectoryActivityEvent(id: 43, date: .now, path: $0.path, kind: "重命名", needsRescan: false) }
-let indexRename = directoryIndex.update(root: indexedRoot, events: renameEvents, threshold: 0)
-expect(indexRename.scannedFiles == 1 && indexRename.largestFiles.first?.url.resolvingSymlinksInPath().path == indexedC.resolvingSymlinksInPath().path, "incremental index updates both sides of a directory rename")
-let cancelledIndexToken = ScanCancellation(); cancelledIndexToken.cancel()
-let indexCancelled = directoryIndex.update(root: indexedRoot, events: [DirectoryActivityEvent(id: 44, date: .now, path: indexedC.path, kind: "修改", needsRescan: false)], cancellation: cancelledIndexToken)
-expect(indexCancelled.cancelled && directoryIndex.resumeCursor(root: indexedRoot) == 43, "cancelled index transaction cannot advance the replay cursor")
-let rebuildIndex = directoryIndex.update(root: indexedRoot, events: [DirectoryActivityEvent(id: 45, date: .now, path: indexedRoot.path, kind: "丢事件", needsRescan: true)], threshold: 0)
-expect(rebuildIndex.indexWasRebuilt && rebuildIndex.scannedFiles == 1 && directoryIndex.resumeCursor(root: indexedRoot) == 45, "dropped events force a complete committed directory rebuild")
-let oldIndexedRoot = root.appendingPathComponent("old-indexed")
-try FileManager.default.moveItem(at: indexedRoot, to: oldIndexedRoot)
-try FileManager.default.createDirectory(at: indexedRoot, withIntermediateDirectories: true)
-try Data("replacement".utf8).write(to: indexedRoot.appendingPathComponent("fresh"))
-expect(directoryIndex.resumeCursor(root: indexedRoot) == nil, "replaced root identity invalidates persisted directory replay")
-let replacedIndex = directoryIndex.update(root: indexedRoot, events: [], threshold: 0)
-expect(replacedIndex.indexWasRebuilt && replacedIndex.largestFiles.first?.url.lastPathComponent == "fresh", "root replacement rebuilds rows instead of reusing stale paths")
-
-
 
 let udp = NetworkInspector.parse("p12\ncDNS\nf3\nPUDP\nn127.0.0.1:53\nf4\nPUDP\nn127.0.0.1:6000->8.8.8.8:53\nf5\nPTCP\nn*:8080\nTST=LISTEN\n")
 expect(udp.count == 3 && udp[0].protocolName == "UDP" && udp[0].state == "UNCONNECTED", "UDP unconnected endpoint is not a TCP listener")

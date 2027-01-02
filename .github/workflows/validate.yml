@@ -17,8 +17,6 @@ jobs:
         run: swift test
       - name: Isolated regressions
         run: ./tests/run.sh
-      - name: Directory index integration
-        run: ./tests/index-integration/run.sh
       - name: TCP and UDP fixture snapshot
         run: ./tests/network-snapshot/run.sh
       - name: Profile capability validation

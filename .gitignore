@@ -17,6 +17,7 @@ build/
 core
 core.*
 /.kilo/
+/.claude/
 
 # Local credentials, signing material, and environment-specific secrets
 .env

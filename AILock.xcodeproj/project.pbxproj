@@ -13,6 +13,10 @@
 		"AA20261011A1000000000002" = { "isa" = "PBXBuildFile"; "fileRef" = "AA20261011A1000000000001"; };
 		"AA20261011A1000000000003" = { "isa" = "PBXResourcesBuildPhase"; "buildActionMask" = "2147483647"; "files" = ("AA20261011A1000000000002", "AA20261014B1000000000004",); "runOnlyForDeploymentPostprocessing" = "0"; };
 		"AA20261014B1000000000005" = { "isa" = "PBXShellScriptBuildPhase"; "buildActionMask" = "2147483647"; "files" = (); "inputFileListPaths" = (); "inputPaths" = ("$(SRCROOT)/icon.png",); "name" = "Copy Menu Bar Status Icon"; "outputFileListPaths" = (); "outputPaths" = ("$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/StatusIcon.png",); "runOnlyForDeploymentPostprocessing" = "0"; "shellPath" = "/bin/sh"; "shellScript" = "set -e\ncp \"$SRCROOT/icon.png\" \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/StatusIcon.png\"\n"; };
+		"AA20270102A1000000000001" = { "isa" = "PBXFileReference"; "path" = "NetworkProxyResolver.swift"; "lastKnownFileType" = "sourcecode.swift"; "sourceTree" = "<group>"; };
+		"AA20270102A1000000000002" = { "isa" = "PBXBuildFile"; "fileRef" = "AA20270102A1000000000001"; };
+		"AA20270102A1000000000003" = { "isa" = "PBXFileReference"; "path" = "UpdateService.swift"; "lastKnownFileType" = "sourcecode.swift"; "sourceTree" = "<group>"; };
+		"AA20270102A1000000000004" = { "isa" = "PBXBuildFile"; "fileRef" = "AA20270102A1000000000003"; };
 		"AA20261011A1000000000008" = { "isa" = "PBXFileReference"; "path" = "AIUsageTracker.swift"; "lastKnownFileType" = "sourcecode.swift"; "sourceTree" = "<group>"; };
 		"AA20261011A1000000000009" = { "isa" = "PBXBuildFile"; "fileRef" = "AA20261011A1000000000008"; };
 		"AA20261011A1000000000010" = { "isa" = "PBXFileReference"; "path" = "MediaAccessMonitor.swift"; "lastKnownFileType" = "sourcecode.swift"; "sourceTree" = "<group>"; };
@@ -29,10 +33,6 @@
         "AB32A00F947683DEE98A45E4" = { "isa" = "PBXBuildFile"; "fileRef" = "AB32A00F947683DEE98A45E3"; };
 		"AB32A00F947683DEE98A45E1" = { "isa" = "PBXFileReference"; "path" = "Localization.swift"; "lastKnownFileType" = "sourcecode.swift"; "sourceTree" = "<group>"; };
 		"AB32A00F947683DEE98A45E2" = { "isa" = "PBXBuildFile"; "fileRef" = "AB32A00F947683DEE98A45E1"; };
-		"F39CED12C5C1C90E58A05674" = {
-			"isa" = "PBXBuildFile";
-			"fileRef" = "0DADF8F5C96FE6948995BFBA";
-		};
 		"68C841AC26F75EFB6C290484" = {
 			"path" = "DashboardWindow.swift";
 			"isa" = "PBXFileReference";
@@ -85,6 +85,8 @@
 			"children" = (
 				"4C569A908E753948E6FCCA69",
 				"AA20261011A1000000000008",
+				"AA20270102A1000000000003",
+				"AA20270102A1000000000001",
 				"AA20261012A1000000000001",
 				"AA20261011A1000000000010",
 				"3D5C111F0440BD85446A0676",
@@ -95,8 +97,6 @@
                 "AA20261014B1000000000003",
 				"AA20261010D1A600000000011",
                 "AA20261010D1A600000000001",
-				"8E046561869AEC82A1A18E32",
-				"EFAEE71B2607E3A1C7719E36",
 				"96ACFADF49F96AC9570DC17C",
 				"F9385397E8B3088CD42F808F",
 				"A7BD35B3215E02AE1CB19E8F",
@@ -108,12 +108,10 @@
 				"65FFAF6338F1D8C40AEF81DC",
 				"46107BC2AD414F3AB904E139",
 				"57379DEB65A10C109E238136",
-				"0DADF8F5C96FE6948995BFBA",
 				"D65D5C6A409443F2C3DABF8A",
 				"AB32A00F947683DEE98A45E1",
                 "AB32A00F947683DEE98A45E3",
 				"C6DDF1953BA0B0C056C7E51B",
-				"507ECA777695197E27454A9C",
 				"DC57D81D2F96D2499C17ADDB",
 				"BECC53D767D299D977B9FD44",
 				"F590049322CFDD7458642990",
@@ -128,10 +126,6 @@
 				"E1000000000000000000000D",
 			);
 			"sourceTree" = "<group>";
-		};
-		"11D20C0071952B66935CCBF1" = {
-			"isa" = "PBXBuildFile";
-			"fileRef" = "EFAEE71B2607E3A1C7719E36";
 		};
 		"A7BD35B3215E02AE1CB19E8F" = {
 			"path" = "NetworkHistory.swift";
@@ -163,10 +157,6 @@
 			"isa" = "PBXBuildFile";
 			"fileRef" = "F9385397E8B3088CD42F808F";
 		};
-		"4B66E6CCC4794F8397735E7F" = {
-			"isa" = "PBXBuildFile";
-			"fileRef" = "8E046561869AEC82A1A18E32";
-		};
 		"BC1DF98722179E27F3699904" = {
 			"isa" = "PBXBuildFile";
 			"fileRef" = "B863503108FC792079EFA0E5";
@@ -188,10 +178,6 @@
 			"isa" = "PBXFileReference";
 			"lastKnownFileType" = "sourcecode.swift";
 			"sourceTree" = "<group>";
-		};
-		"C2AD78E8F51EE42A1AF03AED" = {
-			"isa" = "PBXBuildFile";
-			"fileRef" = "507ECA777695197E27454A9C";
 		};
 		"6CFDA3266CD10AFFBE4E2AC4" = {
 			"isa" = "PBXBuildFile";
@@ -224,18 +210,6 @@
 		"0C86B279E8EE702F1F30FD83" = {
 			"isa" = "PBXBuildFile";
 			"fileRef" = "46107BC2AD414F3AB904E139";
-		};
-		"EFAEE71B2607E3A1C7719E36" = {
-			"path" = "FileActivityService.swift";
-			"isa" = "PBXFileReference";
-			"lastKnownFileType" = "sourcecode.swift";
-			"sourceTree" = "<group>";
-		};
-		"8E046561869AEC82A1A18E32" = {
-			"path" = "FileScanService.swift";
-			"isa" = "PBXFileReference";
-			"lastKnownFileType" = "sourcecode.swift";
-			"sourceTree" = "<group>";
 		};
 		"467BD4EDB7DBCADC4C5F5EC9" = {
 			"isa" = "XCBuildConfiguration";
@@ -328,12 +302,6 @@
 		"E55D5A8F2AC1D6456D7A1F01" = {
 			"isa" = "PBXBuildFile";
 			"fileRef" = "1DD55081916D094DEEB0A2BA";
-		};
-		"507ECA777695197E27454A9C" = {
-			"path" = "FilesModuleController.swift";
-			"isa" = "PBXFileReference";
-			"lastKnownFileType" = "sourcecode.swift";
-			"sourceTree" = "<group>";
 		};
 		"69AD7189F09CD0CF35320D81" = {
 			"path" = "ProcessMonitor.swift";
@@ -433,12 +401,6 @@
 			"isa" = "PBXBuildFile";
 			"fileRef" = "A7BD35B3215E02AE1CB19E8F";
 		};
-		"0DADF8F5C96FE6948995BFBA" = {
-			"path" = "DirectoryIndex.swift";
-			"isa" = "PBXFileReference";
-			"lastKnownFileType" = "sourcecode.swift";
-			"sourceTree" = "<group>";
-		};
 		"46807DE643CF11FD9EEEEBE3" = {
 			"isa" = "XCBuildConfiguration";
 			"name" = "Debug";
@@ -476,10 +438,10 @@
 				"09269D3D6C691B50D2A093E2",
 				"7A4C9019BF16C076E40F6066",
 				"AA20261011A1000000000009",
+				"AA20270102A1000000000004",
+				"AA20270102A1000000000002",
 				"AA20261011A1000000000011",
 				"E64B8A525ED69E36F73F9AEB",
-				"4B66E6CCC4794F8397735E7F",
-				"11D20C0071952B66935CCBF1",
 				"578712A20C508A19920D73A1",
 				"13993594284E555E73CFCCBF",
 				"89B67832C6FCA118B6979B10",
@@ -492,12 +454,10 @@
 				"0C86B279E8EE702F1F30FD83",
 				"ECAAFC774F205D0228692090",
 				"480A2BE277EA4CA76A5CFA75",
-				"F39CED12C5C1C90E58A05674",
 				"E0B665B4530934C31E7EA791",
 				"AB32A00F947683DEE98A45E2",
                 "AB32A00F947683DEE98A45E4",
 				"E37326ABB2C77A0614D1CC22",
-				"C2AD78E8F51EE42A1AF03AED",
 				"3C33067FF3D0CD5E61A31DBC",
 				"08D5A3C7556BB61985EFD8E6",
 				"19B3B58B728927D695D18252",

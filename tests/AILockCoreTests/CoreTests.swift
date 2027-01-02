@@ -78,42 +78,6 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(tracker.observe(type: 1, sequence: 8), 2)
         XCTAssertEqual(tracker.observe(type: 1, sequence: 0), 0)
     }
-    func testIndexTransactionAndReplayIdentity() throws {
-        let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
-        let watched = root.appendingPathComponent("watched")
-        try FileManager.default.createDirectory(at: watched, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let file = watched.appendingPathComponent("test.txt")
-        try Data("test".utf8).write(to: file)
-        let index = DirectoryIndex(directory: root.appendingPathComponent("index"))
-        let initial = index.update(root: watched, events: nil, threshold: 0)
-        XCTAssertNil(initial.error); XCTAssertEqual(initial.scannedFiles, 1)
-        let event = DirectoryActivityEvent(id: 10, date: .now, path: file.path, kind: "修改", needsRescan: false)
-        XCTAssertNil(index.update(root: watched, events: [event]).error)
-        XCTAssertEqual(index.resumeCursor(root: watched), 10)
-        let cancelled = ScanCancellation(); cancelled.cancel()
-        XCTAssertTrue(index.update(root: watched, events: nil, cancellation: cancelled).cancelled)
-        XCTAssertEqual(index.resumeCursor(root: watched), 10)
-        try FileManager.default.removeItem(at: file)
-        XCTAssertEqual(index.update(root: watched, events: [event], threshold: 0).scannedFiles, 0)
-    }
-
-    func testIndexDoesNotKeepFileReplacedWithExternalSymlink() throws {
-        let base = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
-        let root = base.appendingPathComponent("watched")
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: base) }
-        let file = root.appendingPathComponent("file.txt"), outside = base.appendingPathComponent("outside.txt")
-        try Data([1]).write(to: file); try Data([2]).write(to: outside)
-        let index = DirectoryIndex(directory: base.appendingPathComponent("index"))
-        XCTAssertEqual(index.update(root: root, events: nil, threshold: 0).scannedFiles, 1)
-        try FileManager.default.removeItem(at: file)
-        try FileManager.default.createSymbolicLink(at: file, withDestinationURL: outside)
-        let result = index.update(root: root, events: [DirectoryActivityEvent(id: 20, date: .now, path: file.path, kind: "修改", needsRescan: false)], threshold: 0)
-        XCTAssertNil(result.error); XCTAssertEqual(result.scannedFiles, 0)
-        XCTAssertEqual(index.resumeCursor(root: root), 20)
-    }
-
     func testModuleOrderAndFontMigration() {
         let suite = "ailock.core-tests." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
