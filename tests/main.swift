@@ -200,8 +200,13 @@ expect(ProcessBulkCloser.close([], gracePeriod: 0, verificationPeriod: 0).isEmpt
 
 let networkMonitor = ProcessNetworkMonitor()
 networkMonitor.start(); networkMonitor.start()
-RunLoop.main.run(until: Date().addingTimeInterval(3.2))
-let liveRates = networkMonitor.currentRates()
+// A loaded machine can take far longer than the usual three seconds to deliver the first two frames.
+let liveDeadline = Date().addingTimeInterval(30)
+var liveRates = networkMonitor.currentRates()
+while liveRates.isEmpty && Date() < liveDeadline {
+    RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+    liveRates = networkMonitor.currentRates()
+}
 networkMonitor.stop()
 expect(!liveRates.isEmpty && liveRates.values.allSatisfy { $0.down.isFinite && $0.up.isFinite && $0.down >= 0 && $0.up >= 0 }, "live nettop sampling returns finite nonnegative rates")
 networkMonitor.stop()
